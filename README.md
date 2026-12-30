@@ -25,7 +25,10 @@ adults, err := shamir.Fetch[[]User](ctx, client, "app",
 | Package | Has |
 |---|---|
 | `shamir` | the client: login, requests, results, errors |
-| `query` | builders of reads, filters, expressions, writes, calls and batches |
+| `query` | builders of reads, filters, expressions, writes, calls, batches, cursors and subscriptions |
+| `ddl` | builders of databases, repositories, tables, indexes, schema rules, history, functions and validators |
+| `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys and sessions |
+| `migration` | builders of the migrations of an application, with their checksums |
 | `receipt` | the answers of administrative operations as Go types |
 | `value` | record ids, exact decimals and other values that Go has no type for |
 

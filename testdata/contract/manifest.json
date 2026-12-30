@@ -21,6 +21,7 @@
     "crates/net/shamir-connect/test-vectors/resumption_ticket_roundtrip.json": "3ec38592cf39863c672ac3da18b3c4e56f43c7b2ffcd5b4446987dc7237f5074",
     "crates/net/shamir-connect/test-vectors/scram_flow_default.json": "a0dad163416b2a8a5f4f2fb46695e8a6a9443ea8b82b63b72e298febc0e96899",
     "crates/net/shamir-connect/test-vectors/session_frames_v1.json": "7797dcddb65b82497065de9dcde9e4a2be551be25a20c1df3dde889391e0554f",
+    "crates/query/shamir-query-builder/tests/fixtures/schema_migration_canonical_vectors.json": "45fad40fbe20bb3502ba2e823ea6a2805a1d83acca22f41901f0241a1904971c",
     "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json": "104614bbf9738f1b09b273c546d12757a46d39b86799aeaff4b06a27295224c2",
     "docs/guide-docs/client-server-protocol-spec/future-replies.txt": "24e8d0d8976a9f73b2a5c2e332911b5142dc9d6cb787c42b0cdb08b3ace0c2f9",
     "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json": "6917fa4f36fd47540615196ff429129f8964c132a083b81759bdd2beee8d1ce8"

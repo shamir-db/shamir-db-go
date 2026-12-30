@@ -24,7 +24,7 @@ const languageVersion = 5
 //	func refuse(place, reason string) error           { return &query.Error{Place: place, Reason: reason} }
 //	func init()                                       { form.Register(refuse, func(r Request) form.Request { return r.body }) }
 type Request struct {
-	part Part
+	part Hidden[Part]
 	// op and db are what a log may show.
 	op, db string
 }
@@ -36,7 +36,14 @@ func NewRequest(op string, fill func(o *Object)) Request {
 	o.Set("op", op)
 	fill(&o)
 	db, _ := memberOf(o.members, "db").(string)
-	return Request{part: o.Part(), op: op, db: db}
+	return Request{part: Hide(o.Part()), op: op, db: db}
+}
+
+func (r Request) given() Part {
+	if r.part.IsEmpty() {
+		return Part{Err: Refuse("the request is empty: a variable of the type Request was never set")}
+	}
+	return r.part.Get()
 }
 
 // Version adds the version of the query language, for a request that has one.
@@ -61,11 +68,9 @@ func (r Request) Show(state fmt.State, name string) {
 
 // Lower gives the request to the client, without a way through text.
 func (r Request) Lower(refuse Refusal) (*named.Request, error) {
-	root, _ := r.part.Tree.(value.Object)
-	err := r.part.Err
-	if err == nil && root == nil {
-		err = Refuse("the request is empty: a variable of the type Request was never set")
-	}
+	part := r.given()
+	root, _ := part.Tree.(value.Object)
+	err := part.Err
 	var lowered *named.Request
 	if err == nil {
 		lowered, err = named.New(root)
@@ -81,7 +86,7 @@ func (r Request) Named(refuse Refusal) ([]byte, error) {
 	if _, err := r.Lower(refuse); err != nil {
 		return nil, err
 	}
-	text, err := tree.Write(r.part.Tree)
+	text, err := tree.Write(r.given().Tree)
 	if err != nil {
 		return nil, r.explain(err, refuse)
 	}
@@ -97,7 +102,7 @@ func (r Request) explain(err error, refuse Refusal) error {
 	case errors.As(err, &mistake):
 		return refuse(strings.Join(mistake.Steps, ": "), mistake.Reason)
 	case errors.As(err, &refused):
-		return refuse(strings.Join(words(r.part.Tree, refused.Path), ": "), refused.Message)
+		return refuse(strings.Join(words(r.given().Tree, refused.Path), ": "), refused.Message)
 	}
 	return refuse("", err.Error())
 }

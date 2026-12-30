@@ -3,6 +3,7 @@ package query
 import (
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
@@ -379,12 +380,20 @@ type ComputedField struct {
 	err      error
 }
 
+// fieldFunctions are the functions that Computed takes. With any other the filter would hold
+// for no record.
+var fieldFunctions = []string{"lower", "upper", "trim", "length"}
+
 // Computed compares a function of the field instead of the field itself: `lower`,
-// `upper`, `trim`, `length`, or the name of a registered scalar function. An index on the
-// same function answers it, without one the table is scanned. The server takes no
-// further arguments yet, although the request has a place for them.
+// `upper`, `trim` or `length`. An index on the same function answers it, without one the
+// table is scanned. Any other function is compared by Fn:
+// Fn("strings/reverse", Field("name")).Eq("ada"). The server takes no further arguments
+// yet, although the request has a place for them.
 func (f FieldPath) Computed(function string, args ...any) ComputedField {
-	c := ComputedField{field: f, function: function, err: form.Name(function, "a function")}
+	c := ComputedField{field: f, function: function}
+	if !slices.Contains(fieldFunctions, function) {
+		c.err = form.Refuse("%s is not one of %s: another function is compared by Fn", tree.Quote(function), strings.Join(fieldFunctions, ", "))
+	}
 	items, err := form.Values(args, "argument")
 	if c.err == nil {
 		c.err = err

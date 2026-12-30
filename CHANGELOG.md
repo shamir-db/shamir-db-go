@@ -32,6 +32,12 @@
   server are named in `Reply.Unread`.
 - One type of error, `*shamir.Error`, with the code, the place in the request and whether
   the request was applied, not applied, or nobody knows.
+- Packages `ddl`, `admin` and `migration`: builders of everything that `query` does not
+  build. An operation that destroys something is refused by the server unless its step
+  `Confirm` was called. The checksum of a migration is computed here and is the same as in
+  the other clients.
+- `query.GetRecordRequest`, one record by its id without a batch.
+- `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
 
 ### Fixed
 - The kinds of the operations of a schema migration were read one number too low.
