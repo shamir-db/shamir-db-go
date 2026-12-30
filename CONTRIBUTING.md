@@ -46,6 +46,22 @@ about it. CI fails when the committed file is not the generated one; the artifac
 `generated-wire-tables` has the right one. The numeric codec (`internal/wire`) and the named requests
 (`internal/named`) read these tables, so neither has numbers of its own.
 
+## Builders of requests
+
+Package `query` makes requests, and `internal/named/form` turns the values of a caller
+into parts of one; a package with more operations implements `query.Operation` and uses
+both. In the place of a mistake a word with a capital letter is the call of that name, one
+without is a parameter, and a name of the caller is quoted. `form.Speak` gives the words of
+an operation, so that a refusal of `internal/named` is placed in them too. A public type of
+request wraps `form.Request` and is made known to the client by `form.Register`. Neither a
+refusal nor `%v` of a builder shows a value: refusals quote names only, and each type has a
+`Format`.
+
+A case of `tests/query` has the name that the same request has in
+`named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
+names every operation, variant and member of the package's scope that no case uses. A
+case that only shows a form which the server refuses is marked with the reason.
+
 ## Server contract drift
 
 The server repository at `https://github.com/shamir-db/shamir-db` is the source
