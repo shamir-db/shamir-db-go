@@ -308,28 +308,44 @@ func TestKeeperGivesUp(t *testing.T) {
 	}
 }
 
-// TestKeeperSendsCredentialsOnce: the server counts wrong passwords and locks the
+// refused checks one call of Link that fails with a password that was sent once, and
+// returns when a new try is possible.
+func refused(t testing.TB, k *keeper.Keeper, target error) time.Time {
+	t.Helper()
+	_, err := k.Link(patient(t))
+	wantStage(t, "a refused password", err, link.StageProof, target)
+	wantSpent(t, "a refused password", err, true)
+	var r *keeper.RefusedError
+	if !errors.As(err, &r) {
+		t.Errorf("a refused password: %v", err)
+		return time.Time{}
+	}
+	return r.Again
+}
+
+// passworded is kept with a password.
+func passworded(t testing.TB, server *peer.Server, c link.Config, attempts int, password string) (*keeper.Keeper, *clock) {
+	t.Helper()
+	k, clock := kept(t, server, c, attempts)
+	if err := k.SetCredentials(withPassword(password)); err != nil {
+		t.Fatal(err)
+	}
+	return k, clock
+}
+
+// TestKeeperSendsAPasswordOnce: the server counts wrong passwords and locks the
 // account for everybody.
-func TestKeeperSendsCredentialsOnce(t *testing.T) {
-	refusedTwice := func(t *testing.T, k *keeper.Keeper, target error) {
-		t.Helper()
-		for range 2 {
-			_, err := k.Link(patient(t))
-			wantStage(t, "refused credentials", err, link.StageProof, target)
-		}
-	}
-	withCredentials := func(t *testing.T, server *peer.Server, c link.Config, with link.Credentials) *keeper.Keeper {
-		t.Helper()
-		k, _ := kept(t, server, c, 0)
-		if err := k.SetCredentials(with); err != nil {
-			t.Fatal(err)
-		}
-		return k
-	}
+func TestKeeperSendsAPasswordOnce(t *testing.T) {
 	noGoroutinesLeft(t, "a wrong password", func(t *testing.T) {
 		server, c := served(t, address.TLS, nil)
-		k := withCredentials(t, server, c, withPassword("another password"))
-		refusedTwice(t, k, fault.ErrLoginRefused)
+		k, clock := passworded(t, server, c, 0, "another password")
+		for range 2 {
+			if again := refused(t, k, fault.ErrLoginRefused); !again.IsZero() {
+				t.Errorf("a refusal ends at %v", again)
+			}
+		}
+		clock.set(clock.Now().Add(24*time.Hour), 0)
+		refused(t, k, fault.ErrLoginRefused)
 		wantEvents(t, server, "password refused")
 		if err := k.SetCredentials(nil); !errors.Is(err, fault.ErrLocal) {
 			t.Errorf("no credentials: %v", err)
@@ -340,25 +356,113 @@ func TestKeeperSendsCredentialsOnce(t *testing.T) {
 		mustEcho(t, mustLink(t, k), "a")
 		wantEvents(t, server, "password refused", "password")
 	})
+	// The server counts no keys, and it refuses so an account with all its sessions
+	// at work.
 	noGoroutinesLeft(t, "a key", func(t *testing.T) {
 		server, c := served(t, address.TLS, nil)
-		wrong := link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()}
-		refusedTwice(t, withCredentials(t, server, c, wrong), fault.ErrLoginRefused)
-		wantEvents(t, server, "key refused")
+		k, _ := kept(t, server, c, 0)
+		if err := k.SetCredentials(link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			_, err := k.Link(patient(t))
+			wantStage(t, "a refused key", err, link.StageProof, fault.ErrLoginRefused)
+		}
+		wantEvents(t, server, "key refused", "key refused")
 	})
 	// The refusal looks like a slow network, and there was a link before.
 	noGoroutinesLeft(t, "a refusal that comes late", func(t *testing.T) {
 		server, c := served(t, address.TLS, cutOn)
 		c.AnswerTimeout = 50 * time.Millisecond
-		k, _ := kept(t, server, c, 0)
+		k, clock := kept(t, server, c, 0)
 		mustCut(t, mustLink(t, k))
 		server.ForgetSession()
 		server.Delay(200 * time.Millisecond)
 		if err := k.SetCredentials(withPassword("another password")); err != nil {
 			t.Fatal(err)
 		}
-		refusedTwice(t, k, fault.ErrTransport)
+		if again := refused(t, k, fault.ErrTransport); !again.Equal(clock.Now().Add(6 * time.Minute)) {
+			t.Errorf("a new try at %v, now it is %v", again, clock.Now())
+		}
+		refused(t, k, fault.ErrTransport)
 		wantEvents(t, server, "key", "reconnect refused", "reconnect refused", "reconnect refused", "password refused")
+	})
+}
+
+// TestKeeperSendsAPasswordOnceMore: the connection broke, and nobody knows what the
+// server thought of the password.
+func TestKeeperSendsAPasswordOnceMore(t *testing.T) {
+	noGoroutinesLeft(t, "the server comes back", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		k, clock := passworded(t, server, c, 0, peer.Password)
+		server.Drop(1)
+		again := refused(t, k, fault.ErrTransport)
+		if !again.Equal(clock.Now().Add(6 * time.Minute)) {
+			t.Fatalf("a new try at %v, now it is %v", again, clock.Now())
+		}
+		clock.set(again.Add(-time.Second), 0)
+		refused(t, k, fault.ErrTransport)
+		wantEvents(t, server, "password dropped")
+		clock.set(again, 0)
+		mustEcho(t, mustLink(t, k), "a")
+		wantEvents(t, server, "password dropped", "password")
+	})
+	noGoroutinesLeft(t, "and goes again", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		k, clock := passworded(t, server, c, 0, peer.Password)
+		server.Drop(2)
+		clock.set(refused(t, k, fault.ErrTransport), 0)
+		if again := refused(t, k, fault.ErrTransport); !again.IsZero() {
+			t.Errorf("a third try at %v", again)
+		}
+		clock.set(clock.Now().Add(24*time.Hour), 0)
+		refused(t, k, fault.ErrTransport)
+		wantEvents(t, server, "password dropped", "password dropped")
+		// The same password again is a decision of the caller.
+		if err := k.SetCredentials(withPassword(peer.Password)); err != nil {
+			t.Fatal(err)
+		}
+		mustEcho(t, mustLink(t, k), "a")
+	})
+}
+
+// TestKeeperTakesNewCredentials while the old ones are being refused, on the only
+// try there is.
+func TestKeeperTakesNewCredentials(t *testing.T) {
+	noGoroutinesLeft(t, "meanwhile", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		server.Delay(100 * time.Millisecond)
+		k, _ := passworded(t, server, c, 1, "another password")
+		results := make(chan error, 1)
+		go func() {
+			_, err := k.Link(patient(t))
+			results <- err
+		}()
+		wantEvents(t, server, "password refused")
+		if err := k.SetCredentials(withPassword(peer.Password)); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-results; err != nil {
+			t.Errorf("a refusal of the old password for the new one: %v", err)
+		}
+		wantEvents(t, server, "password refused", "password")
+	})
+}
+
+// TestKeeperAfterARotation: the password was accepted, so it is sent again as soon
+// as somebody has agreed to the new key of the server.
+func TestKeeperAfterARotation(t *testing.T) {
+	noGoroutinesLeft(t, "a new key", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		k, _ := passworded(t, server, c, 0, peer.Password)
+		old := server.Pin()
+		server.Rotate(t)
+		_, err := k.Link(patient(t))
+		wantStage(t, "a new key", err, link.StageAccepted, fault.ErrPinMismatch)
+		if err := c.Trust.Pins.Save(context.Background(), c.Endpoint.Authority(), &old, server.Pin()); err != nil {
+			t.Fatal(err)
+		}
+		mustEcho(t, mustLink(t, k), "a")
 	})
 }
 

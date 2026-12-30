@@ -189,14 +189,10 @@ func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
 	case l.queue <- r:
 		given = true
 	case <-l.over:
-		l.take(r.id)
-		if l.sessionOver.Load() && l.idle() {
-			// The reader waits for replies to others, and there are none.
-			l.end(l.Err())
-		}
+		l.withdraw(r)
 		return nil, notApplied(l.Err())
 	case <-ctx.Done():
-		l.take(r.id)
+		l.withdraw(r)
 		return nil, notApplied(canceled(ctx.Err()))
 	}
 	select {
@@ -229,6 +225,15 @@ func (l *Link) register(body []byte) (*request, error) {
 	r := &request{id: l.lastID, body: body, reply: make(chan reply, 1)}
 	l.waiting[r.id] = r
 	return r, nil
+}
+
+// withdraw takes a request back that the writer has not got.
+func (l *Link) withdraw(r *request) {
+	l.take(r.id)
+	if err := l.Err(); err != nil && l.sessionOver.Load() && l.idle() {
+		// The reader waits for replies to others, and there are none.
+		l.end(err)
+	}
 }
 
 // take removes a request and makes room for another one.

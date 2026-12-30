@@ -113,14 +113,24 @@ func mustAsk(t testing.TB, l *link.Link, body []byte, err error, want uint64) ms
 	return members
 }
 
-func mustRequest(t testing.TB, l *link.Link, text string, want uint64) {
+func mustRequest(t testing.TB, l *link.Link, text string, want uint64) msgpack.Map {
 	t.Helper()
 	request, err := named.Parse([]byte(text))
 	if err != nil {
 		t.Fatal(err)
 	}
 	encoded, err := request.Encode(nil)
-	mustAsk(t, l, encoded.Body, err, want)
+	return mustAsk(t, l, encoded.Body, err, want)
+}
+
+// endAll ends every session of the account and returns how many there were beside
+// the one it makes for that.
+func endAll(t testing.TB, c link.Config) uint64 {
+	t.Helper()
+	l := mustOpen(t, c, withPassword(adminPassword))
+	ended := member[uint64](t, mustRequest(t, l, `{"op": "logout", "other_sessions": true}`, replySessionsEnded), 0)
+	l.EndSession()
+	return ended - 1
 }
 
 func mustPing(t testing.TB, l *link.Link) {
@@ -308,6 +318,7 @@ func TestLargeRequest(t *testing.T) {
 // leads through a relay of the test, which can be cut.
 func TestReconnectAfterACut(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		endAll(t, c)
 		relay := newRelay(t, c.Endpoint)
 		k, err := keeper.New(keeper.Config{Link: trusting(relay.endpoint), Credentials: withPassword(adminPassword)})
 		if err != nil {
@@ -339,10 +350,10 @@ func TestReconnectAfterACut(t *testing.T) {
 			t.Error("a session was continued after its logout")
 		}
 		mustPing(t, last)
-		// This one is left to Close, which logs out.
-		state := mustState(t, last)
+		// This one is left to Close, which logs out. Only the server knows it.
 		k.Close()
-		_, err = link.Resume(patient(t), trusting(relay.endpoint), state)
-		wantFault(t, "a session after the keeper was closed", err, fault.ErrPrimaryLoginRequired)
+		if left := endAll(t, c); left != 0 {
+			t.Errorf("%d sessions outlive the keeper", left)
+		}
 	})
 }

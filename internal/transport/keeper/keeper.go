@@ -33,6 +33,9 @@ const (
 	// idleLimit is when the server ends a session that makes no request. After it
 	// one try is enough.
 	idleLimit = 15 * time.Minute
+	// forgetful is longer than the 5 minutes after which the server forgets how many
+	// wrong passwords it got.
+	forgetful = 6 * time.Minute
 )
 
 // Config says how the link is kept.
@@ -73,9 +76,12 @@ type Keeper struct {
 	attempt *attempt
 	with    link.Credentials
 	// version counts the credentials, so that a refusal is never held against newer
-	// ones. refused is why with must not be sent again.
+	// ones. refused is why with is not sent again.
 	version uint64
-	refused error
+	refused *RefusedError
+	// unanswered says that with was sent once and the connection broke before an
+	// answer.
+	unanswered bool
 
 	// Only the attempt at work uses what follows, and Close after it.
 
@@ -94,10 +100,34 @@ type attempt struct {
 	done chan struct{}
 	link *link.Link
 	err  error
+	// refused says that err is a refusal of the credentials version.
+	refused bool
+	version uint64
 
 	mu   sync.Mutex
 	last error
 }
+
+// RefusedError is what Link returns while it does not send the password. Err, a
+// *link.OpenError, is how it was refused.
+type RefusedError struct {
+	Err error
+	// Again is when Link will send it once more. It is zero when only SetCredentials
+	// helps.
+	Again time.Time
+}
+
+// Error describes the refusal and when a new try is possible.
+func (e *RefusedError) Error() string {
+	if e.Again.IsZero() {
+		return e.Err.Error() + "; the password is not sent again before other credentials are set"
+	}
+	return e.Err.Error() + "; nobody knows whether the server took the password: a new try is possible at " +
+		e.Again.Format(time.RFC3339) + ", or with other credentials"
+}
+
+// Unwrap returns the refusal.
+func (e *RefusedError) Unwrap() error { return e.Err }
 
 // New returns a keeper that has not connected yet.
 func New(c Config) (*Keeper, error) {
@@ -148,43 +178,65 @@ func sleep(ctx context.Context, d time.Duration) error {
 // everything a pause can heal is tried again. A changed server and a faulty
 // configuration never are.
 //
-// Credentials are sent until the server refuses them, once: from then on Link
-// returns that refusal without a connection, until SetCredentials. For a password
-// anything else than its acceptance is a refusal, also a connection that broke or
-// a deadline that passed after the password was sent: the server counts wrong ones
-// and locks the account.
+// A password is sent until the server refuses it, once: the server counts wrong
+// ones and locks the account, for everybody in the same network. From then on Link
+// returns a *RefusedError without a connection, until SetCredentials. When the
+// connection broke after the password was sent, or its time was over, before the
+// server had said anything, nobody knows whether it was a refusal: then Link sends
+// the password once more, but not before the server has forgotten its count, 6
+// minutes later. RefusedError.Again says when.
+//
+// A server that dies closes TCP without TLS and local connections like one that
+// refuses: there, only SetCredentials helps, also with the same password.
+//
+// A refused key is an error too, but it is sent again at the next call: the server
+// does not count it, and it refuses so an account whose sessions are all at work.
 func (k *Keeper) Link(ctx context.Context) (*link.Link, error) {
-	k.mu.Lock()
-	if k.closed {
+	for {
+		k.mu.Lock()
+		if k.closed {
+			k.mu.Unlock()
+			return nil, link.ErrClosed
+		}
+		if k.current != nil {
+			select {
+			case <-k.current.Over():
+			default:
+				defer k.mu.Unlock()
+				return k.current, nil
+			}
+		}
+		a := k.attempt
+		if a == nil && k.refused != nil {
+			if k.refused.Again.IsZero() || k.config.Now().Before(k.refused.Again) {
+				defer k.mu.Unlock()
+				return nil, k.refused
+			}
+			k.refused = nil
+		}
+		if a == nil {
+			a = &attempt{done: make(chan struct{})}
+			k.attempt = a
+			k.work.Add(1)
+			go k.run(a, k.current)
+		}
 		k.mu.Unlock()
-		return nil, link.ErrClosed
-	}
-	if k.current != nil {
 		select {
-		case <-k.current.Over():
-		default:
-			defer k.mu.Unlock()
-			return k.current, nil
+		case <-a.done:
+			if !k.outdated(a) {
+				return a.link, a.err
+			}
+		case <-ctx.Done():
+			return nil, a.givenUp(ctx.Err())
 		}
 	}
-	a := k.attempt
-	if a == nil && k.refused != nil {
-		defer k.mu.Unlock()
-		return nil, k.refused
-	}
-	if a == nil {
-		a = &attempt{done: make(chan struct{})}
-		k.attempt = a
-		k.work.Add(1)
-		go k.run(a, k.current)
-	}
-	k.mu.Unlock()
-	select {
-	case <-a.done:
-		return a.link, a.err
-	case <-ctx.Done():
-		return nil, a.givenUp(ctx.Err())
-	}
+}
+
+// outdated reports that a was refused credentials that others have replaced.
+func (k *Keeper) outdated(a *attempt) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return a.refused && a.version != k.version
 }
 
 // SetCredentials replaces the credentials, for example after a password change. A
@@ -195,7 +247,7 @@ func (k *Keeper) SetCredentials(with link.Credentials) error {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.with, k.refused = with, nil
+	k.with, k.refused, k.unanswered = with, nil, false
 	k.version++
 	return nil
 }
@@ -206,16 +258,22 @@ func (k *Keeper) credentials() (with link.Credentials, version uint64) {
 	return k.with, k.version
 }
 
-// refuse remembers that the credentials version were refused. It returns false
-// when there are newer ones.
-func (k *Keeper) refuse(version uint64, err error) bool {
+// refuse remembers that the credentials version were refused with err, and returns
+// what Link says from now on. It returns nil when there are newer ones.
+func (k *Keeper) refuse(a *attempt, version uint64, err error) error {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	if k.version != version {
-		return false
+		return nil
 	}
-	k.refused = err
-	return true
+	refused := &RefusedError{Err: err}
+	if healing(err) && !k.unanswered {
+		k.unanswered = true
+		refused.Again = k.config.Now().Add(forgetful)
+	}
+	k.refused = refused
+	a.refused, a.version = true, version
+	return refused
 }
 
 // Close logs out, ends the link and the attempt at work, and waits for both. The
@@ -252,6 +310,9 @@ func (k *Keeper) run(a *attempt, old *link.Link) {
 	k.opened = k.opened || a.err == nil
 	k.mu.Lock()
 	k.current, k.attempt = a.link, nil
+	if a.err == nil {
+		k.unanswered = false
+	}
 	k.mu.Unlock()
 	close(a.done)
 }
@@ -315,23 +376,11 @@ func (k *Keeper) open(a *attempt) (*link.Link, error) {
 				return nil, link.ErrClosed
 			}
 		}
-		with, version := k.credentials()
-		l, err := link.Open(k.ctx, k.config.Link, with)
+		l, err := k.logIn(a)
 		if err == nil {
 			return k.keep(l), nil
 		}
-		if k.ctx.Err() != nil {
-			return nil, link.ErrClosed
-		}
-		a.note(err)
 		last = err
-		if spent(err) {
-			if k.refuse(version, err) {
-				return nil, err
-			}
-			// Others were set meanwhile.
-			continue
-		}
 		if !k.again(err) {
 			return nil, err
 		}
@@ -339,8 +388,36 @@ func (k *Keeper) open(a *attempt) (*link.Link, error) {
 	return nil, last
 }
 
+// logIn sends the credentials there are, and when those are refused and others were
+// set meanwhile, the others.
+func (k *Keeper) logIn(a *attempt) (*link.Link, error) {
+	for {
+		with, version := k.credentials()
+		l, err := link.Open(k.ctx, k.config.Link, with)
+		if err == nil {
+			return l, nil
+		}
+		if k.ctx.Err() != nil {
+			return nil, link.ErrClosed
+		}
+		a.note(err)
+		if !spent(err) {
+			return nil, err
+		}
+		if refused := k.refuse(a, version, err); refused != nil {
+			return nil, refused
+		}
+		if err := k.config.Pace.wait(k.ctx, k.config.Now(), k.config.Sleep); err != nil {
+			return nil, link.ErrClosed
+		}
+	}
+}
+
 // again reports whether another login after a pause may succeed.
 func (k *Keeper) again(err error) bool {
+	if spent(err) || errors.Is(err, link.ErrClosed) {
+		return false
+	}
 	if stageOf(err) == link.StageSilent {
 		// The server throttles without a word, or has locked the account for a while.
 		return unanswered(err)

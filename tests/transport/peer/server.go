@@ -39,14 +39,17 @@ type Server struct {
 	account *crypto.PasswordKeys
 	user    *credential.Ed25519
 
-	mu     sync.Mutex
-	away   int
-	babble int
-	silent int
-	late   time.Duration
-	grant  *frame.Grant
-	holder holder
-	events []string
+	mu sync.Mutex
+	// previous has signed key, if the server has changed its key in the proper way.
+	previous ed25519.PrivateKey
+	drop     int
+	away     int
+	babble   int
+	silent   int
+	late     time.Duration
+	grant    *frame.Grant
+	holder   holder
+	events   []string
 }
 
 // holder is how the client proves the session.
@@ -91,6 +94,51 @@ func (s *Server) ReplaceKey(t testing.TB) {
 	defer s.mu.Unlock()
 	s.key = key
 }
+
+// Rotate gives the server another identity that the one before has signed.
+func (s *Server) Rotate(t testing.TB) {
+	t.Helper()
+	s.mu.Lock()
+	previous := s.key
+	s.mu.Unlock()
+	s.ReplaceKey(t)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.previous = previous
+}
+
+// rotation returns the elements of the change to public: the previous key, the end
+// of the overlap and the proof. They are nil without a change.
+func (s *Server) rotation(public [32]byte) (previous ed25519.PrivateKey, items []any) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.previous == nil {
+		return nil, nil
+	}
+	old, until := [32]byte(s.previous[32:]), uint64(time.Now().Add(time.Hour).UnixNano())
+	return s.previous, []any{old[:], until, ed25519.Sign(s.previous, identity.RotationTranscript(old, public, until))}
+}
+
+// Drop makes the server cut the next connections when they have sent a password,
+// right or wrong, as one that crashes.
+func (s *Server) Drop(connections int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.drop = connections
+}
+
+func (s *Server) drops() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.drop == 0 {
+		return false
+	}
+	s.drop--
+	return true
+}
+
+// errDropped ends a connection without a farewell.
+var errDropped = errors.New("the server is gone")
 
 // Pin is the pin of the server.
 func (s *Server) Pin() identity.Pin {
@@ -162,7 +210,7 @@ func (s *Server) ForgetSession() {
 
 // Events are what happened so far: away, another program, silent, logout, and
 // password, key and reconnect, the last three with " refused" behind them where the
-// server refused.
+// login came to nothing, and password with " dropped".
 func (s *Server) Events() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -249,6 +297,11 @@ func (s *Server) serve(c *Conn) {
 		return
 	}
 	name, session, err := s.login(c, first)
+	if errors.Is(err, errDropped) {
+		s.note(name + " dropped")
+		c.Cut()
+		return
+	}
 	if err != nil {
 		s.note(name + " refused")
 		if name == "password" {
@@ -340,13 +393,24 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 	nonce := [32]byte(items[1].([]byte))
 	challenge := frame.Challenge{Salt: salt, KDF: kdf, ServerNonce: random32(), ServerKey: public}
 	signature := ed25519.Sign(key, identity.ChallengeTranscript(challenge, nonce, c.Binding))
+	chain := []byte{}
+	previous, change := s.rotation(public)
+	if change != nil {
+		var err error
+		if chain, err = msgpack.Encode(change); err != nil {
+			return nil, err
+		}
+	}
 	if err := send(c, salt[:], uint64(kdf.MemoryKB), uint64(kdf.Time), uint64(kdf.Parallelism), uint64(kdf.Version),
-		challenge.ServerNonce[:], public[:], signature, []byte{}); err != nil {
+		challenge.ServerNonce[:], public[:], signature, chain); err != nil {
 		return nil, err
 	}
 	answer, err := receive(c)
 	if err != nil {
 		return nil, err
+	}
+	if s.drops() {
+		return nil, errDropped
 	}
 	message := identity.AuthMessage(items[0].(string), challenge, nonce, c.Binding, frame.LoginVersion)
 	if want := s.account.Proof(message); items[0] != Account || !bytes.Equal(answer[0].([]byte), want[:]) {
@@ -354,8 +418,14 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 	}
 	ok := frame.AuthOK{ServerKey: public, SessionID: random32(), ExpiresAtNS: deadline()}
 	mac := crypto.HMAC(s.account.Server.Bytes(), message)
-	if err := send(c, mac[:], public[:], ed25519.Sign(key, identity.FinalTranscript(ok, message, c.Binding)), ok.SessionID[:],
-		ok.ExpiresAtNS, []byte{}, uint64(0), uint64(5), nil, nil, []any{}); err != nil {
+	transcript := identity.FinalTranscript(ok, message, c.Binding)
+	var hint any
+	if change != nil {
+		// The previous key takes part in this very login.
+		hint = []any{change[0], ed25519.Sign(previous, transcript), change[1], change[2]}
+	}
+	if err := send(c, mac[:], public[:], ed25519.Sign(key, transcript), ok.SessionID[:],
+		ok.ExpiresAtNS, []byte{}, uint64(0), uint64(5), hint, nil, []any{}); err != nil {
 		return nil, err
 	}
 	activation := frame.ActivationChallenge{Challenge: random32(), ExpiresAtNS: deadline(), SessionID: ok.SessionID}

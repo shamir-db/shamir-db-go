@@ -76,14 +76,22 @@ func wantOutcome(t testing.TB, what string, err error, outcome link.Outcome, tar
 	}
 }
 
-// wantStage also checks Spent: only credentials that were sent and refused are.
+// wantStage also checks Spent: only a password that was sent and not accepted is.
 func wantStage(t testing.TB, what string, err error, stage link.Stage, target error) *fault.Error {
 	t.Helper()
 	var opening *link.OpenError
-	if !errors.As(err, &opening) || opening.Stage != stage || opening.Spent != (stage == link.StageProof) {
+	if !errors.As(err, &opening) || opening.Stage != stage || opening.Spent && stage != link.StageProof {
 		t.Errorf("%s: got %v at %+v, want stage %d", what, err, opening, stage)
 	}
 	return wantFault(t, what, err, target)
+}
+
+func wantSpent(t testing.TB, what string, err error, spent bool) {
+	t.Helper()
+	var opening *link.OpenError
+	if !errors.As(err, &opening) || opening.Spent != spent {
+		t.Errorf("%s: spent is not %v: %+v", what, spent, opening)
+	}
 }
 
 func TestLogins(t *testing.T) {
@@ -141,8 +149,10 @@ func TestLoginRefused(t *testing.T) {
 		server, c := served(t, kind, nil)
 		_, err := link.Open(patient(t), c, withPassword("another password"))
 		wantStage(t, "a wrong password", err, link.StageProof, fault.ErrLoginRefused)
+		wantSpent(t, "a wrong password", err, true)
 		_, err = link.Open(patient(t), c, link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()})
 		wantStage(t, "an unknown key", err, link.StageProof, fault.ErrLoginRefused)
+		wantSpent(t, "an unknown key", err, false)
 
 		server.Silence(1)
 		_, err = link.Open(patient(t), c, withKey(server))
@@ -257,7 +267,8 @@ func TestLoginIsGivenUp(t *testing.T) {
 func TestLateRefusal(t *testing.T) {
 	noGoroutinesLeft(t, "late", func(t *testing.T) {
 		server, c := served(t, address.Plain, nil)
-		c.LoginTimeout = 700 * time.Millisecond
+		// Connection, challenge and Argon2id have to fit in, on a busy machine too.
+		c.LoginTimeout = 3 * time.Second
 		server.Delay(c.LoginTimeout)
 		_, err := link.Open(patient(t), c, withPassword("another password"))
 		wantStage(t, "a refusal after the time of the login", err, link.StageProof, fault.ErrLoginRefused)
@@ -269,6 +280,32 @@ func TestLateRefusal(t *testing.T) {
 		_, err := link.Open(patient(t), c, withPassword("another password"))
 		if wantStage(t, "a password without an answer", err, link.StageProof, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("the cause is lost: %v", err)
+		}
+		wantSpent(t, "a password without an answer", err, true)
+	})
+}
+
+// TestRotation: the server accepts the password, and only then the client says no.
+func TestRotation(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		old := server.Pin()
+		server.Rotate(t)
+		_, err := link.Open(patient(t), c, withPassword(peer.Password))
+		f := wantStage(t, "a new key", err, link.StageAccepted, fault.ErrPinMismatch)
+		if f.Server == nil || f.Server.Rotation == nil || f.Server.Rotation.NewPin != [32]byte(server.Pin()) {
+			t.Errorf("the change of the key: %+v", f.Server)
+		}
+		wantSpent(t, "a new key", err, false)
+
+		c.Trust.AcceptRotation = true
+		l, err := link.Open(patient(t), c, withPassword(peer.Password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(l.Close)
+		if pin, err := c.Trust.Pins.Pin(context.Background(), c.Endpoint.Authority()); err != nil || pin == nil || *pin != server.Pin() || *pin == old {
+			t.Errorf("the pin after the change: %v, %v", pin, err)
 		}
 	})
 }

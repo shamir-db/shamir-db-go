@@ -129,6 +129,7 @@ func (p *passwordLogin) onAuthOK(_ context.Context, in []byte) ([]byte, error) {
 	if !p.keys.VerifyServer(p.message, ok.ServerProof) {
 		return nil, identity.Refuse(fault.CodeServerProof, step, "the server does not know the account's keys", ok.ServerKey)
 	}
+	p.accept()
 	if p.rotation != nil {
 		now, err := p.now.nowNS()
 		if err != nil {

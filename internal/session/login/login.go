@@ -61,10 +61,11 @@ type Handshake struct {
 	wipe    func()
 	session *Session
 
-	mu      sync.Mutex
-	running bool
-	over    bool
-	aborted bool
+	mu       sync.Mutex
+	running  bool
+	over     bool
+	aborted  bool
+	accepted bool
 }
 
 // Start returns the first frame.
@@ -136,6 +137,21 @@ func (h *Handshake) Abort() {
 
 // Done reports whether the session is open.
 func (h *Handshake) Done() bool { return h.Session() != nil }
+
+// Accepted reports that the server has accepted the password or the key and proved
+// itself in turn. It stays so when the exchange fails after that, for example on a
+// change of the server's key: the credentials are right.
+func (h *Handshake) Accepted() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.accepted
+}
+
+func (h *Handshake) accept() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.accepted = true
+}
 
 // Session returns the session once Done, else nil.
 func (h *Handshake) Session() *Session {

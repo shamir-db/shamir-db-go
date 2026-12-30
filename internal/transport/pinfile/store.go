@@ -75,7 +75,17 @@ func (s *Store) Pin(ctx context.Context, server string) (*identity.Pin, error) {
 		return nil, err
 	}
 	pins, err := s.read(ctx)
-	if err != nil {
+	if errors.Is(err, errMissing) && s.wasUsed() {
+		// Windows may say so of a file that is replaced at this moment. Whoever holds
+		// the lock replaces none.
+		var unlock func()
+		if unlock, err = s.lock(ctx); err != nil {
+			return nil, err
+		}
+		defer unlock()
+		pins, err = s.read(ctx)
+	}
+	if err != nil && !errors.Is(err, errMissing) {
 		return nil, err
 	}
 	if pin, known := pins[server]; known {
@@ -97,7 +107,7 @@ func (s *Store) Save(ctx context.Context, server string, previous *identity.Pin,
 	}
 	defer unlock()
 	pins, err := s.read(ctx)
-	if err != nil {
+	if err != nil && !errors.Is(err, errMissing) {
 		return err
 	}
 	stored, known := pins[server]
@@ -120,6 +130,18 @@ func checkName(server string) error {
 	return nil
 }
 
+// errMissing says that there is no file. It is not an error of the store.
+var errMissing = errors.New("there is no store yet")
+
+// wasUsed reports whether somebody has saved a pin here: the lock file stays.
+func (s *Store) wasUsed() bool {
+	_, err := os.Stat(s.lockPath())
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
+func (s *Store) lockPath() string { return s.path + ".lock" }
+
+// read returns no pins and errMissing when there is no file.
 func (s *Store) read(ctx context.Context) (map[string]identity.Pin, error) {
 	// A file that is not there means an unknown server: nobody else may have
 	// removed it.
@@ -128,7 +150,7 @@ func (s *Store) read(ctx context.Context) (map[string]identity.Pin, error) {
 	}
 	file, err := open(ctx, s.path)
 	if errors.Is(err, fs.ErrNotExist) {
-		return map[string]identity.Pin{}, nil
+		return map[string]identity.Pin{}, errMissing
 	}
 	if err != nil {
 		return nil, unusable("the file can not be opened", err)
@@ -224,7 +246,7 @@ func (s *Store) lock(ctx context.Context) (unlock func(), err error) {
 	within, cancel := context.WithTimeout(ctx, s.patience)
 	defer cancel()
 	for {
-		unlock, err = tryLock(s.path + ".lock")
+		unlock, err = tryLock(s.lockPath())
 		if err != nil {
 			return nil, unusable("the lock file can not be used", err)
 		}

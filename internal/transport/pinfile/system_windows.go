@@ -12,7 +12,12 @@ import (
 
 func writableByOthers(fs.FileInfo) bool { return false }
 
-func checkDirectory(string) error { return nil }
+// checkDirectory finds a directory that is away, for example on a share: the file
+// in it would seem to be missing.
+func checkDirectory(path string) error {
+	_, err := os.Stat(path)
+	return err
+}
 
 // syncDirectory does nothing: the system has no such call for a program without
 // special rights.

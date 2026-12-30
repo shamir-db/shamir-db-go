@@ -96,21 +96,25 @@ func TestStoreTogether(t *testing.T) {
 	var all sync.WaitGroup
 	for i := range writers {
 		all.Go(func() {
+			name, pin := fmt.Sprintf("server %d", i), identity.Pin{byte(i + 1)}
 			own, err := New(s.path)
 			if err == nil {
-				err = own.Save(context.Background(), fmt.Sprintf("server %d", i), nil, identity.Pin{byte(i)})
+				err = own.Save(context.Background(), name, nil, pin)
 			}
 			if err != nil {
 				t.Errorf("writer %d: %v", i, err)
+				return
 			}
-			if _, err := own.Pin(context.Background(), "server 0"); err != nil {
-				t.Errorf("reader %d: %v", i, err)
+			// Others replace the file meanwhile: a pin that is there never seems to be
+			// missing.
+			for range 5 {
+				wantPin(t, own, name, &pin)
 			}
 		})
 	}
 	all.Wait()
 	for i := range writers {
-		wantPin(t, s, fmt.Sprintf("server %d", i), &identity.Pin{byte(i)})
+		wantPin(t, s, fmt.Sprintf("server %d", i), &identity.Pin{byte(i + 1)})
 	}
 }
 
@@ -181,7 +185,8 @@ func TestStoreRefuses(t *testing.T) {
 
 func TestStoreIsLocked(t *testing.T) {
 	s := newStore(t)
-	unlock, err := tryLock(s.path + ".lock")
+	mustSave(t, s, "known", nil, identity.Pin{2})
+	unlock, err := tryLock(s.lockPath())
 	if err != nil || unlock == nil {
 		t.Fatalf("the lock: %v", err)
 	}
@@ -193,6 +198,7 @@ func TestStoreIsLocked(t *testing.T) {
 	}
 	// Reading needs no lock, and the store has a patience of its own.
 	wantPin(t, s, "a", nil)
+	wantPin(t, s, "known", &identity.Pin{2})
 	s.patience = 20 * time.Millisecond
 	err = s.Save(context.Background(), "a", nil, identity.Pin{1})
 	var f *fault.Error
@@ -202,6 +208,31 @@ func TestStoreIsLocked(t *testing.T) {
 	unlock()
 	s.patience = lockPatience
 	mustSave(t, s, "a", nil, identity.Pin{1})
+}
+
+// TestStoreWithoutItsFile: a store that was used and has no file may be one whose
+// file is being replaced. Only the lock tells.
+func TestStoreWithoutItsFile(t *testing.T) {
+	s := newStore(t)
+	unlock, err := tryLock(s.lockPath())
+	if err != nil || unlock == nil {
+		t.Fatalf("the lock: %v", err)
+	}
+	s.patience = 20 * time.Millisecond
+	if pin, err := s.Pin(context.Background(), "a"); pin != nil || !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("a missing file while another program works: %v, %v", pin, err)
+	}
+	unlock()
+	s.patience = lockPatience
+	wantPin(t, s, "a", nil)
+
+	missing, err := New(filepath.Join(filepath.Dir(s.path), "missing", "pins.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pin, err := missing.Pin(context.Background(), "a"); pin != nil || !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("a directory that is away: %v, %v", pin, err)
+	}
 }
 
 // TestStoreAfterACrash has what a program leaves that ended between the new file

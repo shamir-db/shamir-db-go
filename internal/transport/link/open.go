@@ -49,6 +49,10 @@ type Config struct {
 	// example for room in a queue, has to stop when l.Over is closed. It must not
 	// call Do, Close, LogOut or EndSession of l, nor Link or Close of its keeper.
 	// Without it pushes are dropped.
+	//
+	// The order is that of one link. When the server ends a session, the old link
+	// reads on for a while and the next one works already: both may call Push at the
+	// same time, each on its own goroutine.
 	Push func(l *Link, p frame.Push)
 
 	// LoginTimeout bounds the opening of the channel and the login, up to the proof
@@ -161,7 +165,8 @@ const (
 	// it. So ends a login with a wrong password.
 	StageProof
 	// StageAccepted: the server had accepted the proof, and the session did not
-	// come, or its server could not be remembered.
+	// come, or the server has a new key nobody agreed to, or it could not be
+	// remembered.
 	StageAccepted
 )
 
@@ -170,10 +175,12 @@ const (
 // old key signed it, the change.
 type OpenError struct {
 	Stage Stage
-	// Spent says that these credentials must not be sent again: a key was refused,
-	// or a password was sent and not accepted, whatever that looked like. The
-	// server counts wrong passwords, by account and network, and locks both after
-	// 50, also for those who have the right one.
+	// Spent says that a password was sent and not accepted, whatever that looked
+	// like, so that it must not be sent again as if nothing had happened. The server
+	// counts wrong ones, by account and network, forgets them after 5 minutes
+	// without another, and locks both after 50, also for those who have the right
+	// password. Refused keys are not counted, and a refusal may be a passing one: the
+	// account has 16 sessions at work.
 	Spent bool
 	Err   error
 }
@@ -223,7 +230,7 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 		return with.handshake(c, binding, trust)
 	})
 	if failed != nil {
-		failed.Spent = failed.Stage == StageProof && (with.derives() || errors.Is(failed.Err, fault.ErrLoginRefused))
+		failed.Spent = failed.Stage == StageProof && with.derives()
 		return nil, failed
 	}
 	l := start(c, ch, session, false)
@@ -323,7 +330,7 @@ func (x exchange) run(ctx, within context.Context, ch channel.Channel, h *login.
 		x.derived()
 		// The last frame has the secrets of the session.
 		clear(in)
-		if err == nil && stage == StageProof {
+		if stage == StageProof && (err == nil || h.Accepted()) {
 			stage = StageAccepted
 		}
 	}
