@@ -4,6 +4,7 @@ import (
 	"errors"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
@@ -15,7 +16,7 @@ import (
 func (w *walk) field(name string, at *tree.Place, in scope) (uint64, error) {
 	id, err := w.names.Field(in.repo, name, in.use, at)
 	var refusal *tree.Error
-	if in.subscribed && errors.As(err, &refusal) {
+	if in.subscribed && errors.As(err, &refusal) && refusal.Kind == tree.KindName {
 		return 0, at.Fail(tree.KindName, "field %s cannot be used in a subscription: no record has it yet (write one record with it first, or subscribe as an account that may write): %s", tree.Quote(name), refusal.Message)
 	}
 	return id, err
@@ -113,9 +114,22 @@ func (w *walk) aggregateField(node any, at *tree.Place, in scope) (any, error) {
 	return one(w.num.aggregateField, path), nil
 }
 
-func (w *walk) recordID(node any, at *tree.Place, _ scope) (any, error) { return textOf(node, at) }
+func (w *walk) recordID(node any, at *tree.Place, _ scope) (any, error) {
+	text, err := textOf(node, at)
+	if err != nil {
+		return nil, err
+	}
+	if _, ok := ids.ParseRecord(text); !ok {
+		return nil, at.Refuse("%s is not a record id", tree.Quote(text))
+	}
+	return text, nil
+}
 
 func (w *walk) filter(node any, at *tree.Place, in scope) (any, error) {
+	in, err := in.deeper(maxNesting, at)
+	if err != nil {
+		return nil, err
+	}
 	m, err := membersOf(node, at)
 	if err != nil {
 		return nil, err
@@ -129,8 +143,16 @@ var expressions = []string{"$ref", "$query", "$fn", "$expr", "$cond", "$param", 
 
 func isExpression(name string) bool { return slices.Contains(expressions, name) }
 
+// isExecutable: `$ref` does not run on its own, because a stored value is no copy of a
+// field.
+func isExecutable(name string) bool { return name != "$ref" && isExpression(name) }
+
 // filterValue lowers a literal or an expression.
 func (w *walk) filterValue(node any, at *tree.Place, in scope) (any, error) {
+	in, err := in.deeper(maxNesting, at)
+	if err != nil {
+		return nil, err
+	}
 	in.outputs = false
 	view, err := tree.Look(node, at)
 	if err != nil {
@@ -194,7 +216,7 @@ func (w *walk) expression(node any, m tree.Members, at *tree.Place, in scope) (a
 	}
 	for name := range m.All() {
 		if name != kind && (kind != "$query" || name != "path") {
-			return nil, at.Key(name).Refuse("%q takes no such member", kind)
+			return nil, at.Key(name).Refuse(`%q takes no such member; stored data with this key is written {"$map": ...}`, kind)
 		}
 	}
 	inner, _ := m.Get(kind)
@@ -309,10 +331,14 @@ func (w *walk) insertedRow(node any, at *tree.Place, in scope) (any, error) {
 	if _, ok := lowered.(msgpack.Map); !ok {
 		return nil, at.Refuse("a record is a map of field names, not %s", tree.KindOf(node))
 	}
-	return w.pack(lowered)
+	return msgpack.Packed{Value: lowered}, nil
 }
 
 func (w *walk) data(node any, written bool, at *tree.Place, in scope) (any, error) {
+	in, err := in.deeper(maxData, at)
+	if err != nil {
+		return nil, err
+	}
 	view, err := tree.Look(node, at)
 	if err != nil {
 		return nil, err
@@ -350,46 +376,32 @@ func (w *walk) data(node any, written bool, at *tree.Place, in scope) (any, erro
 		}
 		return items, nil
 	case tree.Object:
-		if written && hasExpression(view.Members) {
+		reserved, executable := reservedName(view.Members)
+		switch {
+		case executable && written:
 			return w.operand(node, view.Members, at, in)
-		}
-		if err := refuseTag(view.Members, written, at); err != nil {
-			return nil, err
+		case reserved != "":
+			return nil, refuseReserved(reserved, written, at)
 		}
 	}
 	return w.fields(view.Members, written, view.At, in)
 }
 
-// hasExpression: `$ref` alone is none, because a stored value is no copy of a field.
-func hasExpression(m tree.Members) bool {
+// reservedName is a name that keeps a map from being data: the one of a map that begins
+// with `$`, or any that makes an expression, whatever stands beside it.
+func reservedName(m tree.Members) (reserved string, executable bool) {
 	for name := range m.All() {
-		if name != "$ref" && isExpression(name) {
-			return true
+		if isExecutable(name) {
+			return name, true
 		}
 	}
-	return false
+	if name, _, single := m.Single(); single && strings.HasPrefix(name, "$") {
+		return name, false
+	}
+	return "", false
 }
 
-func (w *walk) operand(node any, m tree.Members, at *tree.Place, in scope) (any, error) {
-	in.operand = insideOperand
-	in.outputs = false
-	lowered, err := w.expression(node, m, at, in)
-	if err != nil {
-		return nil, err
-	}
-	packed, err := w.pack(lowered)
-	if err != nil {
-		return nil, err
-	}
-	return msgpack.Ext{Type: extOperand, Data: packed}, nil
-}
-
-// refuseTag refuses a map with one name that looks like a tag.
-func refuseTag(m tree.Members, written bool, at *tree.Place) error {
-	name, _, _ := m.Single()
-	if name == "" || name[0] != '$' {
-		return nil
-	}
+func refuseReserved(name string, written bool, at *tree.Place) error {
 	reason := "is no tag"
 	switch {
 	case isExpression(name) && written:
@@ -397,17 +409,37 @@ func refuseTag(m tree.Members, written bool, at *tree.Place) error {
 	case isExpression(name):
 		reason = "is an expression, and only a value may stand here"
 	}
-	return at.Refuse(`%s %s; a map with this one key is written {"$map": ...}`, tree.Quote(name), reason)
+	return at.Refuse(`%s %s; data with this key is written {"$map": ...}`, tree.Quote(name), reason)
+}
+
+// operand lowers an expression that is stored. Its nesting is counted anew.
+func (w *walk) operand(node any, m tree.Members, at *tree.Place, in scope) (any, error) {
+	in.operand = insideOperand
+	in.outputs = false
+	in.nesting = 1
+	lowered, err := w.expression(node, m, at, in)
+	if err != nil {
+		return nil, err
+	}
+	return msgpack.PackedExt{Type: extOperand, Value: lowered}, nil
 }
 
 // fields lowers a map: its names are field names.
 func (w *walk) fields(m tree.Members, written bool, at *tree.Place, in scope) (any, error) {
 	entries := make(msgpack.Map, 0, m.Len())
+	unknown, hasUnknown := "", false
 	for name, node := range m.All() {
 		at := at.Key(name)
 		id, err := w.field(name, at, in)
 		if err != nil {
 			return nil, err
+		}
+		if id == NeverIssued {
+			if hasUnknown {
+				// Both would have the one id that matches nothing.
+				return nil, at.Fail(tree.KindName, "nobody has written the fields %s and %s: only one of a map may be unknown", tree.Quote(unknown), tree.Quote(name))
+			}
+			unknown, hasUnknown = name, true
 		}
 		lowered, err := w.data(node, written, at, in)
 		if err != nil {

@@ -22,6 +22,8 @@ type columns struct {
 	sources [][]string
 	// group are the slots of the grouping keys.
 	group []uint64
+	// names are the labels by their slots.
+	names []string
 }
 
 // groupSlots are the output slots of the grouping keys.
@@ -85,8 +87,9 @@ func defaultLabel(kind string, item any) string {
 	return "expr"
 }
 
-// columnsOf reads the columns of a query. What is wrong with an item is said when the
-// item itself is lowered.
+// columnsOf reads the columns of a query. Two columns of one label are refused, because
+// a reply could not name them, and so is a column beside the whole record. What else is
+// wrong with an item is said when the item itself is lowered.
 func columnsOf(query tree.Members, at *tree.Place) (*columns, error) {
 	c := &columns{visible: map[string]uint64{}, labels: map[string]uint64{}}
 	selection, _ := query.Get("select")
@@ -99,7 +102,10 @@ func columnsOf(query tree.Members, at *tree.Place) (*columns, error) {
 		c.all = true
 		c.sources = append(c.sources, nil)
 	} else {
-		c.all = slices.ContainsFunc(items, func(item any) bool { return kindOf(item) == "all" })
+		all := slices.IndexFunc(items, func(item any) bool { return kindOf(item) == "all" })
+		if c.all = all >= 0; c.all && len(items) > 1 {
+			return nil, at.Key("select").Key("items").Index(all).Refuse(`"all" is the whole record and stands alone, without other columns`)
+		}
 	}
 	for i, item := range items {
 		kind := kindOf(item)
@@ -120,6 +126,7 @@ func columnsOf(query tree.Members, at *tree.Place) (*columns, error) {
 		}
 		c.visible[label] = uint64(i)
 		c.labels[label] = uint64(i)
+		c.names = append(c.names, label)
 	}
 	grouping, _ := query.Get("group_by")
 	keys, _ := tree.ItemsOf(get(grouping, "fields"))
@@ -150,6 +157,7 @@ func (c *columns) addKeys(keys []any) {
 				c.visible[label] = next
 			}
 			c.labels[label] = next
+			c.names = append(c.names, label)
 		}
 		next++
 	}
@@ -223,20 +231,58 @@ const (
 	inTurns
 )
 
-// placeOf is where the path into the result of an operation begins.
-func placeOf(entry any) place {
+// target is an operation as the start of a path. Its entry may be of any size and not
+// checked yet, so it is read once and not for every reference or step.
+type target struct {
+	where place
+	// repo is the repository of its field names.
+	repo string
+	// columns are the slots of its output columns, by their labels.
+	columns map[string]uint64
+	// nested are the operations of its body, by their aliases.
+	nested map[string]nestedTarget
+}
+
+type nestedTarget struct {
+	slot   uint64
+	target *target
+}
+
+// targetOf reads an operation that others refer to.
+func (w *walk) targetOf(entry any) *target {
 	m, _ := tree.MembersOf(entry)
-	body, nested := bodyOf(m)
-	if nested && isObject(get(body, "queries")) {
-		if m.Has("batch") {
-			return inResults
+	if known := w.targets[m.Identity()]; known != nil {
+		return known
+	}
+	t := &target{where: inRecords, repo: repositoryOrMain(entry), nested: map[string]nestedTarget{}}
+	w.targets[m.Identity()] = t
+	body, _ := bodyOf(m)
+	operations, isBody := tree.MembersOf(get(body, "queries"))
+	switch {
+	case isBody && m.Has("batch"):
+		t.where = inResults
+	case isBody:
+		t.where = inTurns
+	case m.Has("call"):
+		t.where = inValue
+	}
+	slot := uint64(0)
+	for name, inner := range operations.All() {
+		if slot == maxEntries {
+			break
 		}
-		return inTurns
+		if _, known := t.nested[base(name)]; !known {
+			t.nested[base(name)] = nestedTarget{slot: slot, target: w.targetOf(inner)}
+		}
+		slot++
 	}
-	if m.Has("call") {
-		return inValue
+	if m.Has("from") {
+		// A query whose columns are wrong is refused where it stands.
+		if read, err := columnsOf(m, nil); err == nil && !read.all {
+			t.columns = read.labels
+		}
 	}
-	return inRecords
+	return t
 }
 
 // step is one step of a path: `[]`, `[3]` or `.name`.
@@ -292,18 +338,20 @@ func (w *walk) reference(node any, m tree.Members, at *tree.Place, in scope) (an
 // steps lowers a path into the result of an operation.
 func (w *walk) steps(path string, entry any, at *tree.Place, in scope) ([]any, error) {
 	steps := []any{}
-	where := placeOf(entry)
+	from := w.targetOf(entry)
+	where := from.where
 	for rest := path; rest != ""; {
 		next, after, ok := nextStep(rest)
 		if !ok {
 			return nil, at.Refuse("the path is malformed at %s", tree.Quote(rest))
 		}
 		rest = after
-		if next.isAll || next.isIndex {
-			if next.isAll {
-				steps = append(steps, w.num.stepAll)
-			} else {
-				steps = append(steps, one(w.num.stepIndex, next.index))
+		var lowered any
+		switch {
+		case next.isAll || next.isIndex:
+			lowered = w.num.stepAll
+			if next.isIndex {
+				lowered = one(w.num.stepIndex, next.index)
 			}
 			switch where {
 			case inTurns:
@@ -311,83 +359,63 @@ func (w *walk) steps(path string, entry any, at *tree.Place, in scope) ([]any, e
 			case inRecords:
 				where = inRow
 			}
-			continue
-		}
-		switch {
 		case where == inResults || where == inTurns:
-			nested, ok := nestedOperation(entry, next.name)
+			nested, ok := from.nested[base(next.name)]
 			if !ok {
 				return nil, at.Refuse("there is no nested operation %s", tree.Quote(next.name))
 			}
-			steps = append(steps, one(w.num.stepResult, nested.slot))
-			entry = nested.entry
-			where = placeOf(entry)
+			lowered = one(w.num.stepResult, nested.slot)
+			from = nested.target
+			where = from.where
 		case where == inRecords && next.name == "records":
 			// The records are what the path begins with anyway.
+			continue
 		case where == inRecords && next.name == "count":
-			steps = append(steps, w.num.stepCount)
+			lowered = w.num.stepCount
 			where = inValue
 		default:
-			step, err := w.nameStep(next.name, where, entry, at, in)
-			if err != nil {
+			var err error
+			if lowered, err = w.nameStep(next.name, where, from, at, in); err != nil {
 				return nil, err
 			}
-			steps = append(steps, step)
 			where = inValue
 		}
+		if err := w.countStep(lowered, at); err != nil {
+			return nil, err
+		}
+		steps = append(steps, lowered)
 	}
 	return steps, nil
 }
 
+// countStep counts a step as the values that it is on the wire. Nobody limits one path;
+// what the server limits is the request, and many paths hold as much as a long one.
+func (w *walk) countStep(step any, at *tree.Place) error {
+	w.stepValues++
+	if _, isMap := step.(msgpack.Map); isMap {
+		// The map, its key and its value.
+		w.stepValues += 2
+	}
+	if w.stepValues > msgpack.MaxRequestValues {
+		return at.Fail(tree.KindLimit, "a request holds at most %d values, the steps of its paths included", msgpack.MaxRequestValues)
+	}
+	return nil
+}
+
 // nameStep lowers a name inside of a record: a column, the record id or a field.
-func (w *walk) nameStep(name string, where place, entry any, at *tree.Place, in scope) (any, error) {
+func (w *walk) nameStep(name string, where place, from *target, at *tree.Place, in scope) (any, error) {
 	if where == inRow {
-		if slot, ok := w.labelsOf(entry)[name]; ok {
+		if slot, ok := from.columns[name]; ok {
 			return one(w.num.stepColumn, slot), nil
 		}
 		if name == "_id" {
 			return w.num.stepIdentity, nil
 		}
 	}
-	in.repo = repositoryOrMain(entry)
+	in.repo = from.repo
 	id, err := w.field(name, at, in)
 	if err != nil {
 		return nil, err
 	}
 	return one(w.num.stepField, id), nil
-}
-
-// labelsOf are the columns of an operation that is read by others.
-func (w *walk) labelsOf(entry any) map[string]uint64 {
-	m, _ := tree.MembersOf(entry)
-	if labels, known := w.labels[m.First()]; known {
-		return labels
-	}
-	var labels map[string]uint64
-	if m.Has("from") {
-		// A query whose columns are wrong is refused where it stands.
-		if read, err := columnsOf(m, nil); err == nil && !read.all {
-			labels = read.labels
-		}
-	}
-	w.labels[m.First()] = labels
-	return labels
-}
-
-// nestedOperation finds an operation of a nested body by its alias.
-func nestedOperation(entry any, name string) (found operation, ok bool) {
-	m, _ := tree.MembersOf(entry)
-	body, _ := bodyOf(m)
-	operations, _ := tree.MembersOf(get(body, "queries"))
-	for alias, inner := range operations.All() {
-		if found.slot >= maxOperations {
-			break
-		}
-		if base(alias) == base(name) {
-			found.entry = inner
-			return found, true
-		}
-		found.slot++
-	}
-	return operation{}, false
 }

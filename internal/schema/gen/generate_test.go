@@ -105,6 +105,48 @@ func TestCorrectionsThatNoLongerApply(t *testing.T) {
 	}
 }
 
+// A form or a number that the dictionary gives up is not passed over.
+func TestShapesAndReservedNumbersNeedADecision(t *testing.T) {
+	const spare = ": the codec has forgotten it\nspare Row 4"
+	for name, test := range map[string]struct {
+		change [2]string
+		lines  string
+		words  string
+	}{
+		"shape of a type":              {[2]string{`"kind": "newtype", "impl": "derived", "fields": [{"name": "0", "type": "[u8; 16]"`, `"kind": "newtype", "impl": "derived", "wire_shape": {"as": "bin16"}, "fields": [{"name": "0", "type": "[u8; 16]"`}, "", `RecordId has the wire shape {"as": "bin16"}`},
+		"shape of a type, plain":       {[2]string{`"Mode": {`, `"Mode": {"wire_shape": 1, `}, ": r\nplain Mode", "Mode has the wire shape"},
+		"shape of a type, described":   {[2]string{`"Mode": {`, `"Mode": {"wire_shape": 1, `}, ": r\ntype enum Mode\n- 0 on unit", ""},
+		"shape of a type, a rule":      {[2]string{`"Mode": {`, `"Mode": {"wire_shape": 1, `}, ": r\nrule Mode", ""},
+		"shape of a type, retired":     {[2]string{`"Row": {`, `"Row": {"wire_shape": {"never": ["note"]}, `}, ": r\nretire Row 1", ""},
+		"shape of a member":            {[2]string{`{"name": "id",`, `{"wire_shape": "text", "name": "id",`}, "", "Row 0 has the wire shape"},
+		"shape of a member, retired":   {[2]string{`{"name": "id",`, `{"wire_shape": "text", "name": "id",`}, ": r\nretire Row 1", "Row 0 has the wire shape"},
+		"shape of a member, set":       {[2]string{`{"name": "id",`, `{"wire_shape": "text", "name": "id",`}, ": r\nset Row 0 id String", ""},
+		"shape of a variant":           {[2]string{`{"name": "On",`, `{"wire_shape": "text", "name": "On",`}, "", "Mode::on has the wire shape"},
+		"shape of a variant, set":      {[2]string{`{"name": "On",`, `{"wire_shape": "text", "name": "On",`}, ": r\nvariant Mode - 0 on newtype | 0 0 bool", ""},
+		"shape in a variant":           {[2]string{`{"name": "why",`, `{"wire_shape": "text", "name": "why",`}, "", "Mode::off 0 has the wire shape"},
+		"reserved member":              {[2]string{`"Row": {`, `"Row": {"reserved": [4], `}, "", "Row: member 4 is reserved: say"},
+		"reserved member, retired":     {[2]string{`"Row": {`, `"Row": {"reserved": [4], `}, ": r\nretire Row 4", ""},
+		"reserved member, spared":      {[2]string{`"Row": {`, `"Row": {"reserved": [4], `}, spare, ""},
+		"spared but not reserved":      {[2]string{`"Row": {`, `"Row": {"reserved": [5], `}, spare, "does not reserve 4"},
+		"reserved member that is used": {[2]string{`"Row": {`, `"Row": {"reserved": [2], `}, "", "Row: member 2 is reserved and used"},
+		"a fact that is new":           {[2]string{`"Row": {`, `"Row": {"bytes": 4, `}, "", `unknown field "bytes"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			changed := strings.Replace(small, test.change[0], test.change[1], 1)
+			if changed == small {
+				t.Fatal("the change does not apply")
+			}
+			_, err := generate([]byte(changed), test.lines)
+			if test.words == "" && err != nil {
+				t.Fatal(err)
+			}
+			if test.words != "" && (err == nil || !strings.Contains(err.Error(), test.words)) {
+				t.Fatalf("got %v, want a refusal with %q", err, test.words)
+			}
+		})
+	}
+}
+
 // Whoever writes a codec by hand has to say what it does.
 func TestHandWrittenTypesNeedADecision(t *testing.T) {
 	hand := strings.Replace(small, `"Row": {"kind": "struct", "impl": "derived"`, `"Row": {"kind": "struct", "impl": "hand_written"`, 1)

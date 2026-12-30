@@ -1,6 +1,7 @@
 package lower
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/schema"
@@ -13,12 +14,13 @@ func TestEveryTypeOfARequestHasAForm(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := closure{t: t, plan: p, seen: map[string]bool{}}
+	c := closure{t: t, plan: p, seen: map[string]bool{}, required: map[string]bool{}}
 	// Those below the first are reached through a function, not through a table.
 	for _, typ := range []*schema.Type{p.root, p.body, p.queryEntry, p.operations, p.filterExpr, p.cond, p.events} {
 		c.visit(typ, "a request")
 	}
 	c.members(p.filters.Name, nil, p.filters.Variants())
+	c.members(p.expressionType.Name, nil, p.expressionType.Variants())
 	for name := range valueFuncs() {
 		if !c.seen[name] {
 			t.Errorf("no request reaches %s, which has a function", name)
@@ -29,12 +31,24 @@ func TestEveryTypeOfARequestHasAForm(t *testing.T) {
 			t.Errorf("no request reaches %s, which has a function", name)
 		}
 	}
+	if want := map[string]bool{"DbRequest::kick_sessions.session": true, "ChgrpOp.group": true}; !maps.Equal(c.required, want) {
+		t.Errorf("the options that have to be written are %v, want %v", c.required, want)
+	}
 }
 
 type closure struct {
 	t    *testing.T
 	plan *plan
 	seen map[string]bool
+	// required are the options that a request has to write, `null` included.
+	required map[string]bool
+}
+
+// mayBeLeftOut are the options without a default that a request may lack, and what that
+// means: it narrows the request, or changes nothing.
+var mayBeLeftOut = map[string]string{
+	"for_user": "the user of the session",
+	"hmac":     "not confirmed: the server refuses what needs it",
 }
 
 func (c closure) visit(typ *schema.Type, from string) {
@@ -63,6 +77,14 @@ func (c closure) visit(typ *schema.Type, from string) {
 func (c closure) members(owner string, members []*schema.Member, variants []*schema.Variant) {
 	for _, member := range members {
 		c.ref(member.Type, owner+"."+member.Name)
+		if member.Type.Op != schema.OpOption || member.Default != nil {
+			continue
+		}
+		if !member.Optional {
+			c.required[owner+"."+member.Name] = true
+		} else if mayBeLeftOut[member.Name] == "" {
+			c.t.Errorf("%s.%s is an option without a default: does leaving it out do more than its author may have meant?", owner, member.Name)
+		}
 	}
 	for _, variant := range variants {
 		c.members(owner+"::"+variant.Name, variant.Members.All(), nil)

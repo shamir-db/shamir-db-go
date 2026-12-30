@@ -151,3 +151,36 @@ func TestDocumentWireRejectsInvalidMapsAndExtensions(t *testing.T) {
 		}
 	}
 }
+
+// An integer has one Go type whatever its sign is, and the extensions have names.
+func TestDocumentTypesAreThoseOfThisPackage(t *testing.T) {
+	encoded := func(value any) []byte {
+		data, err := msgpack.Encode(value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	parameter := encoded(msgpack.Map{{Key: uint64(12), Value: msgpack.Map{{Key: uint64(0), Value: uint64(1)}}}})
+	for _, test := range []struct{ wire, want any }{
+		{uint64(5), int64(5)},
+		{int64(-5), int64(-5)},
+		{uint64(math.MaxInt64), int64(math.MaxInt64)},
+		{uint64(math.MaxInt64 + 1), uint64(math.MaxInt64 + 1)},
+		{msgpack.Ext{Type: 1, Data: parameter}, Computed(parameter)},
+		{msgpack.Ext{Type: 2, Data: encoded([]any{uint64(3), uint64(300)})}, Reflected{Scope: 3, Field: 300}},
+	} {
+		got, err := DocumentFromWire(test.wire)
+		if err != nil || !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%v became %#v, %v, want %#v", test.wire, got, err, test.want)
+		}
+		if wire, err := DocumentToWire(test.want); err != nil || !reflect.DeepEqual(wire, test.wire) {
+			t.Errorf("%#v became %v, %v, want %v", test.want, wire, err, test.wire)
+		}
+	}
+	for _, wrong := range []any{Computed{0xc1}, Computed{0}, Reflected{Scope: 1}} {
+		if wire, err := DocumentToWire(wrong); err == nil {
+			t.Errorf("%#v became %v", wrong, wire)
+		}
+	}
+}

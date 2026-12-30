@@ -1,11 +1,13 @@
 package wire
 
 import (
+	"encoding/binary"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/internal/schema"
 )
 
 // checksByName are the types whose members depend on each other.
@@ -30,7 +32,34 @@ func checksByName() map[string]check {
 		"WireFault":          checkFault,
 		"ListIndexesReceipt": checkListIndexes,
 		"DictionaryEntries":  checkDictionary,
+		"InternerTouchOp":    checkTouch,
+		"BatchRequest":       checkBatch,
+		"Queries":            checkQueries,
+		"SubBatchOp":         checkSubBatch,
+		"ReadQuery":          checkReadQuery,
 	}
+}
+
+// checkCount: the server takes no more than so many entries of one list.
+func checkCount(count int, what string) error {
+	if count > maxEntries {
+		return beyond("a body has at most %d %s, not %d", maxEntries, what, count)
+	}
+	return nil
+}
+
+func checkBatch(num *numbers, value any) error {
+	return checkCount(len(itemsOf(memberOf(value, num.returnOnly))), "results")
+}
+
+func checkQueries(_ *numbers, value any) error {
+	queries, _ := value.(msgpack.Map)
+	return checkCount(len(queries), "operations")
+}
+
+func checkSubBatch(num *numbers, value any) error {
+	bindings, _ := memberOf(value, num.bindings).(msgpack.Map)
+	return checkCount(len(bindings), "bindings")
 }
 
 // itemsOf are the items of an array that its table has accepted.
@@ -53,6 +82,9 @@ func firstRepeated[K comparable](items []any, key func(item any) K) int {
 }
 
 func checkScopes(_ *numbers, value any) error {
+	if err := checkCount(len(itemsOf(value)), "scopes"); err != nil {
+		return err
+	}
 	repo := func(scope any) string {
 		name, _ := itemsOf(scope)[0].(string)
 		return name
@@ -297,7 +329,34 @@ func checkListIndexes(num *numbers, value any) error {
 	return nil
 }
 
+const (
+	// maxNameBytes is the longest field name of a dictionary.
+	maxNameBytes = 256
+	// maxTouched is how many names one operation registers.
+	maxTouched = 256
+	// maxDictionary is how many names one reply gives.
+	maxDictionary = 1 << 20
+)
+
+func isFieldName(name string) bool { return name != "" && len(name) <= maxNameBytes }
+
+func checkTouch(num *numbers, value any) error {
+	names := itemsOf(memberOf(value, num.touched))
+	if len(names) > maxTouched {
+		return refuse("at most %d names are registered at once, not %d", maxTouched, len(names))
+	}
+	for _, item := range names {
+		if name, _ := item.(string); !isFieldName(name) {
+			return refuse("a field name has 1 to %d bytes", maxNameBytes)
+		}
+	}
+	return nil
+}
+
 func checkDictionary(_ *numbers, value any) error {
+	if count := len(itemsOf(value)); count > maxDictionary {
+		return beyond("a dictionary has at most %d names, not %d", maxDictionary, count)
+	}
 	last := uint64(0)
 	names := map[string]struct{}{}
 	for i, item := range itemsOf(value) {
@@ -305,8 +364,8 @@ func checkDictionary(_ *numbers, value any) error {
 		field, _ := entry[0].(uint64)
 		name, _ := entry[1].(string)
 		_, twice := names[name]
-		if field <= last || name == "" || twice {
-			return inItem(refuse("the ids of a dictionary ascend, and its names are unique"), i)
+		if field <= last || !isFieldName(name) || twice {
+			return inItem(refuse("the ids of a dictionary ascend, and its names are unique and have 1 to %d bytes", maxNameBytes), i)
 		}
 		last = field
 		names[name] = struct{}{}
@@ -354,7 +413,8 @@ func checkLeaves(count int) error {
 }
 
 // readReplyFault reads the fault of an error reply. A code that is not known here is
-// kept and says nothing about the members beside it.
+// kept and says nothing about the members beside it; which members a known code has is
+// up to the server.
 func readReplyFault(w walker, value any, depth int) (any, error) {
 	return w.replyFault(value, depth, false)
 }
@@ -386,6 +446,8 @@ func (w walker) replyFault(value any, depth int, leaf bool) (any, error) {
 			continue
 		case member.Retired:
 			return nil, inMember(refuse("member %d is retired", number), member.Name)
+		case number == fault.faults && leaf:
+			return nil, inMember(refuse("a fault inside of a fault has none of its own"), member.Name)
 		case number == fault.code:
 			kept = append(kept, entry)
 			continue
@@ -396,7 +458,11 @@ func (w walker) replyFault(value any, depth int, leaf bool) (any, error) {
 		}
 		var err error
 		if number == fault.faults {
-			entry.Value, err = w.leafFaults(entry.Value, depth+1, leaf)
+			var leaves []any
+			if leaves, err = w.leafFaults(entry.Value, depth+1); err == nil && len(leaves) == 0 {
+				continue
+			}
+			entry.Value = leaves
 		} else {
 			w.tolerant = false
 			entry.Value, err = w.value(member.Type, entry.Value, depth+1)
@@ -406,27 +472,204 @@ func (w walker) replyFault(value any, depth int, leaf bool) (any, error) {
 		}
 		kept = append(kept, entry)
 	}
-	if !known {
-		return kept, nil
-	}
-	return kept, checkFault(&w.num, kept)
+	return kept, nil
 }
 
-func (w walker) leafFaults(value any, depth int, leaf bool) (any, error) {
+// leafFaults reads the faults inside of a fault. One with a code that is not known here
+// says nothing and is left out.
+func (w walker) leafFaults(value any, depth int) ([]any, error) {
 	leaves, ok := value.([]any)
-	if leaf || !ok {
-		return nil, refuse("expected an array of faults on one level, found %s", kindOf(value))
+	if !ok {
+		return nil, refuse("expected an array of faults, found %s", kindOf(value))
 	}
 	if err := checkLeaves(len(leaves)); err != nil {
 		return nil, err
 	}
-	kept := make([]any, len(leaves))
+	kept := make([]any, 0, len(leaves))
 	for i, item := range leaves {
 		read, err := w.replyFault(item, depth+1, true)
 		if err != nil {
 			return nil, inItem(err, i)
 		}
-		kept[i] = read
+		code, _ := memberOf(read, w.num.fault.code).(uint64)
+		if w.num.fault.codes.VariantAt(code) != nil {
+			kept = append(kept, read)
+		}
 	}
 	return kept, nil
+}
+
+// queryNumbers are those of a ReadQuery and of its clauses.
+type queryNumbers struct {
+	// target is the type that a clause names a field or an output column by.
+	target *schema.Type
+	// item, filter and order are the types of the clauses.
+	item, filter, order *schema.Type
+
+	selection, where, groupBy, orderBy uint64
+	having                             uint64
+	fieldItem, fieldPath               uint64
+}
+
+func readQueryNumbers(find *schema.Finder) queryNumbers {
+	return queryNumbers{
+		target:    find.Type("FieldTarget"),
+		item:      find.Type("SelectItem"),
+		filter:    find.Type("Filter"),
+		order:     find.Type("OrderBy"),
+		selection: find.Member("ReadQuery", "select"),
+		where:     find.Member("ReadQuery", "where"),
+		groupBy:   find.Member("ReadQuery", "group_by"),
+		orderBy:   find.Member("ReadQuery", "order_by"),
+		having:    find.Member("GroupBy", "having"),
+		fieldItem: find.Variant("SelectItem", "field"),
+		fieldPath: find.VariantMember("SelectItem", "field", "path"),
+	}
+}
+
+// slots are the output columns that a clause sees.
+type slots map[uint64]struct{}
+
+// checkReadQuery: only `having` and `order_by` name output columns, those that the
+// query has. A grouping key takes the column that selects it, or the next free one.
+func checkReadQuery(num *numbers, value any) error {
+	query := &num.query
+	visible := slots{}
+	selection, selected := lookup(value, query.selection)
+	items := itemsOf(memberOf(selection, num.selectItems))
+	// Without a selection the query selects whole records: one item.
+	next := uint64(1)
+	if selected {
+		next = uint64(len(items))
+	}
+	for i, item := range items {
+		if err := num.checkOutputs(query.item, item, nil); err != nil {
+			return err
+		}
+		if _, isColumn := item.(msgpack.Map); isColumn {
+			visible[uint64(i)] = struct{}{}
+		}
+	}
+	group := memberOf(value, query.groupBy)
+	if err := num.addGroups(items, group, next, visible); err != nil {
+		return err
+	}
+	for _, clause := range []struct {
+		typ     *schema.Type
+		value   any
+		visible slots
+	}{
+		{query.filter, memberOf(value, query.where), nil},
+		{query.filter, memberOf(group, query.having), visible},
+		{query.order, memberOf(value, query.orderBy), visible},
+	} {
+		if clause.value == nil {
+			continue
+		}
+		if err := num.checkOutputs(clause.typ, clause.value, clause.visible); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// addGroups checks the columns of the grouping keys and makes them visible; `next` is the
+// first one that no item has.
+func (num *numbers) addGroups(items []any, group any, next uint64, visible slots) error {
+	outputs := itemsOf(memberOf(group, num.groupOutputs))
+	if len(outputs) == 0 {
+		return nil
+	}
+	selected := map[string]uint64{}
+	for i, item := range items {
+		if number, payload := variantOf(item); number == num.query.fieldItem {
+			path := pathKey(memberOf(payload, num.query.fieldPath))
+			if _, known := selected[path]; !known {
+				selected[path] = uint64(i)
+			}
+		}
+	}
+	for i, field := range itemsOf(memberOf(group, num.groupFields)) {
+		slot, _ := outputs[i].(uint64)
+		column, known := selected[pathKey(field)]
+		if known && slot == column {
+			continue
+		}
+		if slot != next {
+			return refuse("grouping key %d has the output slot %d, not %d", i, next, slot)
+		}
+		visible[slot] = struct{}{}
+		next++
+	}
+	return nil
+}
+
+// pathKey tells field paths apart; an output or the record id is none.
+func pathKey(path any) string {
+	ids, isPath := path.([]any)
+	if !isPath {
+		return ""
+	}
+	var key []byte
+	for _, item := range ids {
+		id, _ := item.(uint64)
+		key = binary.BigEndian.AppendUint64(key, id)
+	}
+	return string(key)
+}
+
+// checkOutputs refuses an output column that a clause does not see.
+func (num *numbers) checkOutputs(typ *schema.Type, value any, visible slots) error {
+	switch {
+	case typ == num.query.target:
+		number, payload := variantOf(value)
+		if slot, isSlot := payload.(uint64); number == num.outputTarget && isSlot {
+			if _, seen := visible[slot]; !seen {
+				return refuse("the output column %d is not visible here", slot)
+			}
+		}
+		return nil
+	case typ.Flags.Rule:
+		return nil
+	case typ.Kind == schema.KindStruct:
+		return num.checkMembers(typ.Members, value, visible)
+	case typ.Kind == schema.KindNewtype:
+		return num.checkInside(typ.Members.All()[0].Type, value, visible)
+	}
+	number, payload := variantOf(value)
+	variant := typ.VariantAt(number)
+	switch {
+	case variant == nil || variant.Shape == schema.ShapeUnit:
+		return nil
+	case variant.Shape == schema.ShapeNewtype:
+		return num.checkInside(variant.Members.All()[0].Type, payload, visible)
+	}
+	return num.checkMembers(variant.Members, payload, visible)
+}
+
+func (num *numbers) checkMembers(members schema.Members, value any, visible slots) error {
+	for _, member := range members.All() {
+		if err := num.checkInside(member.Type, memberOf(value, member.Number), visible); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (num *numbers) checkInside(ref *schema.Ref, value any, visible slots) error {
+	switch {
+	case value == nil:
+		return nil
+	case ref.Op == schema.OpNamed:
+		return num.checkOutputs(ref.Type, value, visible)
+	case ref.Op == schema.OpOption:
+		return num.checkInside(ref.Item(), value, visible)
+	case ref.Op == schema.OpList:
+		for _, item := range itemsOf(value) {
+			if err := num.checkInside(ref.Item(), item, visible); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -73,35 +73,39 @@
 ---
 {8: {1: {0: "app", 1: "main", 2: 9007199254740993, 3: 100, 4: 250, 5: ["identity_fence"]}}}
 
-=== vector | dbrequest-wait-for-visibility
+=== request | wait_for_visibility
 {
     "op": "wait_for_visibility",
-    "query_version": 4,
+    "query_version": 5,
     "db": "db0",
     "repo": "main",
     "version": 42,
     "visibility_wait": {"mode": "bounded", "timeout_ms": 250}
 }
 ---
+{1: {0: 5, 1: "db0", 2: "main", 3: 42, 4: {1: {0: 250}}}}
 
-=== vector | dbrequest-tx-begin
+=== request | tx_begin
 {
     "op": "tx_begin",
+    "query_version": 5,
     "db": "db0",
     "repo": "main",
     "isolation": "serializable"
 }
 ---
+{4: {0: 5, 1: "db0", 2: "main", 3: 1}}
 
-=== vector | dbrequest-tx-commit-some-strict
+=== request | tx_commit
 {
     "op": "tx_commit",
-    "query_version": 4,
+    "query_version": 5,
     "db": "db0",
     "tx_handle": 9,
     "visibility_wait": {"mode": "strict"}
 }
 ---
+{6: {0: 5, 1: 0, 2: "db0", 3: 9}}
 
 === vector | dbrequest-tx-rollback
 {

@@ -371,8 +371,13 @@ func TestCheckOfAGoTree(t *testing.T) {
 func TestMembers(t *testing.T) {
 	node := object("a", int64(1), "b", int64(2), "c", nil)
 	m, ok := MembersOf(node)
-	if !ok || m.Len() != 3 || m.First() != &node[0] || !m.Has("c") || m.Has("d") {
+	if !ok || m.Len() != 3 || !m.Has("c") || m.Has("d") {
 		t.Errorf("not the members: %+v", m)
+	}
+	same, _ := MembersOf(node)
+	part, _ := MembersOf(node[:1])
+	if m.Identity() != same.Without("a").Identity() || m.Identity() == part.Identity() {
+		t.Error("an object is not told by its identity")
 	}
 	if _, _, single := m.Single(); single {
 		t.Error("three members are no single one")
@@ -391,7 +396,7 @@ func TestMembers(t *testing.T) {
 		if _, found := Get(other, "b"); found {
 			t.Errorf("%T has a member", other)
 		}
-		if members, ok := MembersOf(other); ok || members.First() != nil {
+		if members, ok := MembersOf(other); ok || members.Identity() != (Identity{}) {
 			t.Errorf("%T is an object", other)
 		}
 	}

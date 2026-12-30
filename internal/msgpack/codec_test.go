@@ -224,60 +224,8 @@ func TestEncodeRejectsWrongTypesAndNonnegativeSigned(t *testing.T) {
 	}
 }
 
-func TestDepthAndCountBounds(t *testing.T) {
-	deep := []byte{0xc0}
-	for i := 0; i < maxDepth; i++ {
-		deep = append([]byte{0x91}, deep...)
-	}
-	if _, err := Decode(deep); err != nil {
-		t.Fatalf("depth %d rejected: %v", maxDepth, err)
-	}
-	deep = append([]byte{0x91}, deep...)
-	if _, err := Decode(deep); err == nil {
-		t.Fatal("depth limit + 1 accepted")
-	}
-
-	// Oversized and implausible headers are rejected before attempting a
-	// container allocation or iterating its declared children.
-	for _, data := range [][]byte{
-		{0xdd, 0, 1, 0, 1}, // array32 count 65537, no children
-		{0xdf, 0, 1, 0, 1}, // map32 count 65537, no children
-		{0xdc, 0xff, 0xff}, // max array16 count, but no child bytes
-		{0xde, 0xff, 0xff}, // max map16 count, but no child bytes
-	} {
-		if _, err := Decode(data); err == nil {
-			t.Errorf("Decode(%x) unexpectedly succeeded", data)
-		}
-	}
-	if _, err := Encode(make([]any, maxValueCount)); err == nil {
-		t.Fatal("oversized encoded array accepted")
-	}
-	if _, err := Encode(Map(make([]Entry, maxValueCount/2))); err == nil {
-		t.Fatal("oversized encoded map accepted")
-	}
-}
-
-// A dictionary may have more than 65536 fields, and more than a million values.
-func TestLargeContainers(t *testing.T) {
-	entries := make([]any, 1<<19)
-	for i := range entries {
-		entries[i] = []any{uint64(i), "n"}
-	}
-	encoded, err := Encode(entries)
-	if err != nil {
-		t.Fatal(err)
-	}
-	decoded, err := Decode(encoded)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if items, ok := decoded.([]any); !ok || len(items) != len(entries) {
-		t.Fatalf("not the %d entries", len(entries))
-	}
-}
-
 func TestEncodeSizeBoundAndCycles(t *testing.T) {
-	if _, err := Encode([]byte(strings.Repeat("x", maxSize+1))); err == nil {
+	if _, err := Encode([]byte(strings.Repeat("x", MaxBytes+1))); err == nil {
 		t.Fatal("oversized binary value accepted")
 	}
 	cycle := make([]any, 1)

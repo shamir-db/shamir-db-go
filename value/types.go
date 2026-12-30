@@ -92,6 +92,18 @@ type Member struct {
 	Value any
 }
 
+// Reflected is a field name that a document of a reply holds as a value, because a
+// function has read the names of a record. Scope is the place of the repository in the
+// scope table of the request, Field the id of the name there.
+type Reflected struct {
+	Scope uint64
+	Field FieldID
+}
+
+// Computed is a value that the server computes for each record that it writes, as its
+// encoded expression.
+type Computed []byte
+
 // FieldID is a repository field identifier. Zero is not a valid field id.
 type FieldID uint64
 

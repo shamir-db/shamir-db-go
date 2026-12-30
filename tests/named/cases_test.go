@@ -127,7 +127,7 @@ func member(node any, number uint64) any {
 func dictionaries() named.Names {
 	fields := map[string]uint64{
 		"id": 1, "name": 2, "age": 3, "email": 4, "address": 5, "tags": 6, "total": 7, "body": 8, "$fn": 9, "$i64": 10,
-		"_version": 11, "_ts": 12, "city": 300, "zip": 70000,
+		"_version": 11, "_ts": 12, "records": 13, "count": 14, "_id": 15, "$query": 16, "path": 17, "note": 18, "city": 300, "zip": 70000,
 	}
 	second := map[string]uint64{}
 	for name, id := range fields {
@@ -161,11 +161,11 @@ func encode(t testing.TB, text string, names named.Names) []byte {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := request.Encode(names)
+	encoded, err := request.Encode(names)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return body
+	return encoded.Body
 }
 
 // numericVectors are the shared bytes, by their names.
@@ -199,10 +199,11 @@ func TestCases(t *testing.T) {
 			if repos := reposOf(request); c.repos != nil && !slices.Equal(repos, c.repos) {
 				t.Errorf("the scope table has %q, want %q", repos, c.repos)
 			}
-			body, err := request.Encode(dictionaries())
+			encoded, err := request.Encode(dictionaries())
 			if err != nil {
 				t.Fatal(err)
 			}
+			body := encoded.Body
 			decoded, err := wire.DecodeRequest(body)
 			if err != nil {
 				t.Fatalf("no request of the wire: %v", err)
@@ -251,8 +252,8 @@ func checkGoTree(t *testing.T, text string, parsed *named.Request, body []byte) 
 	if !reflect.DeepEqual(request.Wanted(), parsed.Wanted()) {
 		t.Errorf("of Go values: wants %+v, not %+v", request.Wanted(), parsed.Wanted())
 	}
-	if again, err := request.Encode(dictionaries()); err != nil || !bytes.Equal(again, body) {
-		t.Errorf("of Go values: got %x, %v, want %x", again, err, body)
+	if again, err := request.Encode(dictionaries()); err != nil || !bytes.Equal(again.Body, body) {
+		t.Errorf("of Go values: got %x, %v, want %x", again.Body, err, body)
 	}
 }
 
@@ -260,13 +261,19 @@ func checkGoTree(t *testing.T, text string, parsed *named.Request, body []byte) 
 func goTree(text string) (value.Object, error) {
 	parsed, err := tree.Parse([]byte(text))
 	if err == nil {
-		parsed, err = goValue(parsed)
+		parsed, err = goValue(parsed, "")
 	}
 	root, _ := parsed.(value.Object)
 	return root, err
 }
 
-func goValue(node any) (any, error) {
+// goValue converts the member `name`. The names of operations and bindings are free, so
+// an object of them is no tag whatever they are.
+func goValue(node any, name string) (any, error) {
+	if members, ok := tree.MembersOf(node); ok && (name == "queries" || name == "bind") {
+		object, _, err := goMembers(members)
+		return object, err
+	}
 	view, err := tree.Look(node, nil)
 	if err != nil {
 		return nil, err
@@ -287,7 +294,7 @@ func goValue(node any) (any, error) {
 	case tree.List, tree.Set:
 		items := make([]any, len(view.Items))
 		for i, item := range view.Items {
-			if items[i], err = goValue(item); err != nil {
+			if items[i], err = goValue(item, ""); err != nil {
 				return nil, err
 			}
 		}
@@ -296,14 +303,9 @@ func goValue(node any) (any, error) {
 		}
 		return items, nil
 	case tree.Object, tree.Map:
-		object := value.Object{}
-		entries := map[string]any{}
-		for name, inner := range view.Members.All() {
-			if inner, err = goValue(inner); err != nil {
-				return nil, err
-			}
-			object = append(object, value.Member{Name: name, Value: inner})
-			entries[name] = inner
+		object, entries, err := goMembers(view.Members)
+		if err != nil {
+			return nil, err
 		}
 		sorted := slices.IsSortedFunc(object, func(a, b value.Member) int { return strings.Compare(a.Name, b.Name) })
 		switch {
@@ -316,6 +318,20 @@ func goValue(node any) (any, error) {
 		return value.Object{{Name: "$map", Value: object}}, nil
 	}
 	return node, nil
+}
+
+func goMembers(members tree.Members) (value.Object, map[string]any, error) {
+	object := value.Object{}
+	entries := map[string]any{}
+	for name, node := range members.All() {
+		inner, err := goValue(node, name)
+		if err != nil {
+			return nil, nil, err
+		}
+		object = append(object, value.Member{Name: name, Value: inner})
+		entries[name] = inner
+	}
+	return object, entries, nil
 }
 
 // Every operation and every request has a case, and so has every variant that a text
@@ -391,6 +407,70 @@ func TestCoverageOfTheCases(t *testing.T) {
 				t.Errorf("%s::%s has no case", covered.typeName, variant.Name)
 			}
 		}
+	}
+}
+
+// notInTheForm are members that a named request writes in another way: the walk makes
+// them, or a path has them in it.
+var notInTheForm = []string{"output_slots", "scopes", "steps"}
+
+// Every member of a request is set by a case, as far as its name tells.
+func TestEveryMemberHasACase(t *testing.T) {
+	tables, err := schema.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	named := map[string]bool{}
+	var collect func(node any)
+	collect = func(node any) {
+		items, _ := tree.ItemsOf(node)
+		for _, item := range items {
+			collect(item)
+		}
+		members, _ := tree.MembersOf(node)
+		for name, inner := range members.All() {
+			named[name] = true
+			collect(inner)
+		}
+	}
+	for _, c := range loadCases(t) {
+		root, err := tree.Parse([]byte(c.request()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		collect(root)
+	}
+	seen := map[*schema.Type]bool{}
+	var visit func(ref *schema.Ref)
+	check := func(owner string, members schema.Members, isStruct bool) {
+		for _, member := range members.All() {
+			visit(member.Type)
+			if isStruct && !named[member.Name] && !slices.Contains(notInTheForm, member.Name) {
+				t.Errorf("%s.%s has no case", owner, member.Name)
+			}
+		}
+	}
+	visit = func(ref *schema.Ref) {
+		for _, arg := range ref.Args {
+			visit(arg)
+		}
+		typ := ref.Type
+		if typ == nil || seen[typ] || typ.Kind == schema.KindRule {
+			return
+		}
+		seen[typ] = true
+		check(typ.Name, typ.Members, typ.Kind == schema.KindStruct)
+		for _, variant := range typ.Variants() {
+			check(typ.Name+"::"+variant.Name, variant.Members, variant.Shape == schema.ShapeStruct)
+		}
+	}
+	root, err := tables.Ref("DbRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	visit(root)
+	if len(seen) < 150 {
+		t.Errorf("a request reaches only %d types", len(seen))
 	}
 }
 

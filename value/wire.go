@@ -15,9 +15,9 @@ const maxConversionDepth = 256
 
 // ToWire converts a public database value to the restricted MessagePack value
 // tree used by the internal wire codec. Integers stay exact: nonnegative
-// int64s use uint64 markers, uint64s remain unsigned, and a *big.Int is only a
-// uint64 when it is above MaxInt64 and no greater than MaxUint64; other big
-// integers use their exact decimal string form.
+// int64s use uint64 markers, uint64s remain unsigned, and a *big.Int is the same
+// number as either of them when it fits into 64 bits; larger ones use their exact
+// decimal string form.
 func ToWire(v any) (any, error) {
 	return toWire(v, 0)
 }
@@ -49,8 +49,10 @@ func toWire(v any, depth int) (any, error) {
 		if x == nil {
 			return nil, unsupported(v)
 		}
-		max := new(big.Int).SetUint64(math.MaxUint64)
-		if x.Sign() > 0 && x.Cmp(big.NewInt(math.MaxInt64)) > 0 && x.Cmp(max) <= 0 {
+		switch {
+		case x.IsInt64():
+			return toWire(x.Int64(), depth)
+		case x.IsUint64():
 			return x.Uint64(), nil
 		}
 		return x.String(), nil
@@ -395,16 +397,18 @@ func fromWireWithSchema(wire any, schema WireSchema, depth int) (any, error) {
 	case WireDecimal:
 		return DecimalFromWire(wire)
 	case WireBigInt, WireBigIntPointer:
-		value, ok := wire.(string)
 		integer := new(big.Int)
-		if ok {
+		switch value := wire.(type) {
+		case string:
 			if _, valid := integer.SetString(value, 10); !valid || integer.String() != value {
 				return nil, fmt.Errorf("value: invalid decimal big integer %q", value)
 			}
-		} else if unsigned, ok := wire.(uint64); ok {
-			integer.SetUint64(unsigned)
-		} else {
-			return mismatch("decimal string or uint64")
+		case uint64:
+			integer.SetUint64(value)
+		case int64:
+			integer.SetInt64(value)
+		default:
+			return mismatch("an integer or its decimal string")
 		}
 		if schema.Kind == WireBigIntPointer {
 			return integer, nil

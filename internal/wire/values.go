@@ -10,7 +10,7 @@ import (
 )
 
 // maxDocument is how deep a document value may be nested.
-const maxDocument = 64
+const maxDocument = maxNesting
 
 // The extensions of a document value.
 const (
@@ -27,8 +27,8 @@ func rulesByName() map[string]rule {
 		"LiteralDVal":      documentRule(document{}),
 		"WriteDVal":        documentRule(document{computed: true}),
 		"RowDVal":          documentRule(document{reflected: true}),
-		"InsertRow":        packedRule(document{computed: true}),
-		"RowMap":           packedRule(document{reflected: true}),
+		"InsertRow":        packedRule(document{computed: true}, msgpack.Decode),
+		"RowMap":           packedRule(document{reflected: true}, msgpack.DecodeAnyWidth),
 		"RowScalar":        readRowScalar,
 		"CatalogueLeaf":    readCatalogueLeaf,
 		"QueryValue":       readQueryValue,
@@ -52,16 +52,21 @@ func documentRule(form document) rule {
 	}
 }
 
-// packedRule reads a BIN that holds a document map.
-func packedRule(form document) rule {
+// packedRule reads a BIN that holds a document map: a row as it is stored, or one that
+// is not encoded yet.
+func packedRule(form document, decode func([]byte) (any, error)) rule {
 	return func(w walker, value any, depth int) (any, error) {
-		packed, ok := value.([]byte)
-		if !ok {
+		var row any
+		switch packed := value.(type) {
+		case []byte:
+			var err error
+			if row, err = decode(packed); err != nil {
+				return nil, refuse("the row cannot be read: %v", err)
+			}
+		case msgpack.Packed:
+			row = packed.Value
+		default:
 			return nil, refuse("expected a row packed as bytes, found %s", kindOf(value))
-		}
-		row, err := msgpack.Decode(packed)
-		if err != nil {
-			return nil, refuse("the row cannot be read: %v", err)
 		}
 		if _, ok := row.(msgpack.Map); !ok {
 			return nil, refuse("a row is a map of fields, not %s", kindOf(row))
@@ -73,7 +78,7 @@ func packedRule(form document) rule {
 // document reads a document value; nested counts its own arrays and maps.
 func (w walker) document(form document, value any, depth, nested int) error {
 	if nested > maxDocument {
-		return refuse("a document is nested deeper than %d", maxDocument)
+		return beyond("a document is nested deeper than %d", maxDocument)
 	}
 	switch value := value.(type) {
 	case nil, bool, uint64, int64, float32, float64, string, []byte:
@@ -103,10 +108,18 @@ func (w walker) document(form document, value any, depth, nested int) error {
 		return nil
 	case msgpack.Ext:
 		if value.Type == extComputed && form.computed {
-			return w.computed(value.Data, depth)
+			operand, err := msgpack.Decode(value.Data)
+			if err != nil {
+				return refuse("the operand cannot be read: %v", err)
+			}
+			return w.computed(operand, depth)
 		}
 		if value.Type == extReflected && form.reflected {
 			return reflected(value.Data)
+		}
+	case msgpack.PackedExt:
+		if value.Type == extComputed && form.computed {
+			return w.computed(value.Value, depth)
 		}
 	}
 	return refuse("%s has no place in this document", kindOf(value))
@@ -125,13 +138,9 @@ func fieldKey(key any) (uint64, error) {
 	return field, nil
 }
 
-// computed reads the operand inside of an extension.
-func (w walker) computed(data []byte, depth int) error {
-	operand, err := msgpack.Decode(data)
-	if err != nil {
-		return refuse("the operand cannot be read: %v", err)
-	}
-	w.owned, w.tolerant = false, false
+// computed reads the operand inside of an extension. Its nesting is counted anew.
+func (w walker) computed(operand any, depth int) error {
+	w = walker{codec: w.codec}
 	if _, err := w.named(w.num.operand, operand, depth+1); err != nil {
 		return err
 	}
@@ -208,7 +217,7 @@ func readRowScalar(w walker, value any, depth int) (any, error) {
 // readCatalogueLeaf reads a plain value of the catalogue, or a list of them.
 func readCatalogueLeaf(w walker, value any, depth int) (any, error) {
 	if depth > maxDepth+1 {
-		return nil, refuse("nested too deep")
+		return nil, beyond("nested deeper than %d levels", maxDepth)
 	}
 	switch value := value.(type) {
 	case nil, bool, float64, string:
@@ -231,7 +240,7 @@ func readCatalogueLeaf(w walker, value any, depth int) (any, error) {
 // readQueryValue reads a value without a type of its own: a map has names or field ids.
 func readQueryValue(w walker, value any, depth int) (any, error) {
 	if depth > maxDepth+1 {
-		return nil, refuse("nested too deep")
+		return nil, beyond("nested deeper than %d levels", maxDepth)
 	}
 	switch value := value.(type) {
 	case []any:
@@ -272,10 +281,10 @@ func readQueryValue(w walker, value any, depth int) (any, error) {
 }
 
 // readAnything reads the result of an operation: what it holds depends on the operation,
-// so only the keys of maps are checked.
+// so only the keys of maps are checked. Whoever knows the operation asks ReadTree.
 func readAnything(w walker, value any, depth int) (any, error) {
 	if depth > maxDepth+1 {
-		return nil, refuse("nested too deep")
+		return nil, beyond("nested deeper than %d levels", maxDepth)
 	}
 	switch value := value.(type) {
 	case []any:
@@ -388,8 +397,14 @@ func memberOf(value any, number uint64) any {
 
 // numbers are the numbers that the code of this package needs, by their names.
 type numbers struct {
-	// operand and path are the types that rules read inside of a value.
-	operand, path *schema.Type
+	// operand and path are the types that rules read inside of a value, the others
+	// those whose nesting is counted.
+	operand, path, filter, selectExpr, operation *schema.Type
+
+	// query are the members of a ReadQuery, see checkReadQuery.
+	query queryNumbers
+	// returnOnly, bindings and touched are lists that the server bounds.
+	returnOnly, bindings, touched uint64
 
 	outputTarget, identityTarget uint64
 
@@ -420,21 +435,19 @@ type numbers struct {
 	indexes    uint64
 }
 
-// faultNumbers are those of WireFault.
-type faultNumbers struct {
-	members schema.Members
-	codes   *schema.Type
-
-	code, repo, path, trace, column, faults uint64
-
-	ambiguousOutput, unknownScope uint64
-}
-
 func readNumbers(find *schema.Finder) numbers {
 	const operand = "FilterValue"
 	num := numbers{
-		operand: find.Type(operand),
-		path:    find.Type("IdPath"),
+		operand:    find.Type(operand),
+		path:       find.Type("IdPath"),
+		filter:     find.Type("Filter"),
+		selectExpr: find.Type("SelectExpr"),
+		operation:  find.Type("BatchOp"),
+
+		query:      readQueryNumbers(find),
+		returnOnly: find.Member("BatchRequest", "return_only"),
+		bindings:   find.Member("SubBatchOp", "bind"),
+		touched:    find.Member("InternerTouchOp", "names"),
 
 		outputTarget:   find.Variant("FieldTarget", "output"),
 		identityTarget: find.Variant("FieldTarget", "record_identity"),

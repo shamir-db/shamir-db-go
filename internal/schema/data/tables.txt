@@ -169,7 +169,7 @@ enum BatchOp
 - 92 reset_shape_stats newtype | 0 0 ResetShapeStatsReq
 - 93 list_journal_holds newtype | 0 0 ListJournalHoldsOp
 - 94 cancel_journal_hold newtype | 0 0 CancelJournalHoldOp
-struct BatchRequest | 0 id RequestId | 1 name tombstone | 2 transactional bool default | 3 isolation Option<IsolationLevel> default;skip=Option::is_none | 4 durability Option<RequestDurability> default;skip=Option::is_none | 5 index_visibility Option<IndexVisibility> default;skip=Option::is_none | 6 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 7 queries Queries | 8 return_all bool default | 9 return_only Option<Vec<OpAlias>> default;skip=Option::is_none | 10 limits BatchLimits default=BatchLimits::default | 11 interner_epochs tombstone | 12 result_encoding tombstone | 13 scopes Scopes optional;skip=Vec::is_empty;nonnil
+struct BatchRequest check | 0 id RequestId | 1 name tombstone | 2 transactional bool default | 3 isolation Option<IsolationLevel> default;skip=Option::is_none | 4 durability Option<RequestDurability> default;skip=Option::is_none | 5 index_visibility Option<IndexVisibility> default;skip=Option::is_none | 6 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 7 queries Queries | 8 return_all bool default | 9 return_only Option<Vec<OpAlias>> default;skip=Option::is_none | 10 limits BatchLimits default=BatchLimits::default | 11 interner_epochs tombstone | 12 result_encoding tombstone | 13 scopes Scopes optional;skip=Vec::is_empty;nonnil
 struct BatchResponse | 0 id RequestId | 1 results TMap<OpSlot,QueryResult> default | 2 execution_plan Vec<Vec<OpSlot>> | 3 edge_provenance TMap<OpSlot,TMap<OpSlot,EdgeKind>> default;skip=TMap::is_empty | 4 execution_time_us u64 | 5 transaction Option<TransactionInfo> default;skip=Option::is_none | 6 interner_delta tombstone
 struct BindValidatorOp | 0 bind_validator String | 1 db String | 2 repo String default=default_repo | 3 table String | 4 ops Vec<WriteOp> | 5 priority u16
 struct BindingDestination | 0 db String | 1 repo String
@@ -207,7 +207,7 @@ struct ChangesSinceResponse | 0 changes_since u64 | 1 events Vec<ChangesSinceEve
 struct CheckFunctionOp | 0 check_function CheckFunctionSpec
 struct CheckFunctionSpec | 0 lang Option<String> default;skip=Option::is_none | 1 wasm Option<String> default;skip=Option::is_none | 2 source Option<String> default;skip=Option::is_none | 3 optimize Option<String> default;skip=Option::is_none
 struct ChgrpAckReceipt | 0 resource ResourceRef | 1 group Option<u64>
-struct ChgrpOp | 0 chgrp ResourceRef | 1 group Option<u64> | 2 hmac Option<String> default;skip=Option::is_none
+struct ChgrpOp | 0 chgrp ResourceRef | 1 group Option<u64> required | 2 hmac Option<String> default;skip=Option::is_none
 struct ChmodAckReceipt | 0 resource ResourceRef | 1 mode u16
 struct ChmodOp | 0 chmod ResourceRef | 1 mode u16 | 2 hmac Option<String> default;skip=Option::is_none
 struct ChownAckReceipt | 0 resource ResourceRef | 1 owner u64
@@ -257,7 +257,7 @@ enum DbRequest tag=op
 - 30 add_auth_key struct | 0 for_user Option<String> | 1 challenge_id String | 2 public_key Vec<u8> | 3 signature Vec<u8>
 - 31 revoke_auth_key struct | 0 for_user Option<String> | 1 kid String
 - 32 logout struct | 0 other_sessions bool
-- 33 kick_sessions struct | 0 user String | 1 session Option<u64> | 2 hmac Option<String>
+- 33 kick_sessions struct | 0 user String | 1 session Option<u64> required | 2 hmac Option<String>
 - 34 open_rest_session struct | 0 authority String
 - 35 issue_rest_nonces struct | 0 count u32
 enum DbResponse tag=kind
@@ -495,7 +495,7 @@ struct InsertSelect | 0 fields Option<Vec<ReturningField>> default;skip=Option::
 rule InsertedRecord
 struct InternerDelta | 0 epoch u64 | 1 entries Vec<(u64,String)>
 struct InternerDumpOp | 0 interner_dump String | 1 since Option<u64> default;skip=Option::is_none;nonnil | 2 incarnation Option<Bin<16>> default;skip=Option::is_none;nonnil
-struct InternerTouchOp | 0 interner_touch String | 1 names Vec<String> | 2 incarnation Bin<16>
+struct InternerTouchOp check | 0 interner_touch String | 1 names Vec<String> | 2 incarnation Bin<16>
 enum IsolationLevel
 - 0 snapshot unit
 - 1 serializable unit
@@ -579,7 +579,7 @@ enum PushKind bare
 - 2 SlowConsumer unit
 - 3 Ready unit
 - 4 Closed unit
-newtype Queries | 0 0 TMap<OpSlot,QueryEntry>
+newtype Queries check | 0 0 TMap<OpSlot,QueryEntry>
 struct QueryEntry | 0 op BatchOp | 1 return_result bool default=default_return_all | 2 after Vec<OpAlias> default;skip=Vec::is_empty | 3 when Option<Filter> default;skip=Option::is_none | 4 abort_on_skip bool default;skip=is_false
 enum QueryRecord lenient
 - 0 export_start newtype | 0 0 ExportStartReceipt
@@ -615,7 +615,7 @@ enum ReactiveEventField bare
 - 1 op unit
 - 2 key unit
 - 3 commit_version unit
-struct ReadQuery | 0 from TableRef | 1 select Select default=default_select | 2 where Option<Filter> default;skip=Option::is_none | 3 group_by Option<GroupBy> default;skip=Option::is_none | 4 order_by Option<OrderBy> default;skip=Option::is_none | 5 pagination Pagination default;skip=Pagination::is_none | 6 count_total bool default;skip=is_false | 7 temporal Temporal default;skip=Temporal::is_latest | 8 with_version bool default;skip=is_false | 9 explain bool default;skip=is_false
+struct ReadQuery check | 0 from TableRef | 1 select Select default=default_select | 2 where Option<Filter> default;skip=Option::is_none | 3 group_by Option<GroupBy> default;skip=Option::is_none | 4 order_by Option<OrderBy> default;skip=Option::is_none | 5 pagination Pagination default;skip=Pagination::is_none | 6 count_total bool default;skip=is_false | 7 temporal Temporal default;skip=Temporal::is_latest | 8 with_version bool default;skip=is_false | 9 explain bool default;skip=is_false
 newtype RecordId | 0 0 Bin<16>
 rule RecordIdText
 struct RefStep | 0 op OpSlot | 1 steps Vec<NavStep>
@@ -650,8 +650,8 @@ struct ReplTableInfo | 0 table String | 1 incarnation [u8;16]
 enum ReplicatedChangeOp
 - 0 Put unit
 - 1 Delete unit
-struct ReplicatedEvent | 0 repo String | 1 commit_version u64 | 2 tx_id u64 | 3 actor Actor | 4 timestamp_ns u64 | 5 changes Vec<ReplicatedRecordChange> | 6 field_bindings Vec<(u64,String)> | 7 dictionary Option<[u8;16]> default;skip=Option::is_none
-struct ReplicatedRecordChange | 0 table String | 1 key Vec<u8> | 2 op ReplicatedChangeOp | 3 value Option<Vec<u8>> required | 4 incarnation Option<[u8;16]> default;skip=Option::is_none
+struct ReplicatedEvent lenient | 0 repo String | 1 commit_version u64 | 2 tx_id u64 | 3 actor Actor | 4 timestamp_ns u64 | 5 changes Vec<ReplicatedRecordChange> | 6 field_bindings Vec<(u64,String)> | 7 dictionary Option<[u8;16]> default;skip=Option::is_none
+struct ReplicatedRecordChange lenient | 0 table String | 1 key Vec<u8> | 2 op ReplicatedChangeOp | 3 value Option<Vec<u8>> required | 4 incarnation Option<[u8;16]> default;skip=Option::is_none
 enum ReplicationServe
 - 0 durable unit
 - 1 completed_reseed unit
@@ -857,7 +857,7 @@ enum SubAction
 - 0 pause unit
 - 1 resume unit
 - 2 set_profile newtype | 0 0 String
-struct SubBatchOp | 0 batch NestedBatch | 1 bind TMap<BindingSlot,FilterValue> default;skip=TMap::is_empty
+struct SubBatchOp check | 0 batch NestedBatch | 1 bind TMap<BindingSlot,FilterValue> default;skip=TMap::is_empty
 struct SubscribeGrant strict check | 0 subscription_grant bool | 1 sources_count u64 | 2 sub Option<u64> default;skip=Option::is_none;nonnil | 3 error Option<WireFault> default;skip=Option::is_none;nonnil
 struct SubscribeOp | 0 subscribe Vec<SubscriptionSource> | 1 deliver DeliverMode default | 2 initial bool default | 3 from_version Option<u64> default;skip=Option::is_none | 4 incarnations bool default;skip=std::ops::Not::not
 struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<SeedReceiptRow> default | 9 resync_from_receipt Option<SeedReceiptRow> default | 10 quarantined Option<bool> default | 11 last_terminal_reason Option<String> default | 12 status_message Option<String> default | 13 seed_resume_validated Option<bool> default

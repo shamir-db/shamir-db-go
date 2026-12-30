@@ -1,7 +1,7 @@
 package named
 
 import (
-	"math"
+	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/lower"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
@@ -40,13 +40,13 @@ type Names map[string]Dictionary
 
 // Dictionary is the dictionary of one repository: the instance that the ids belong to,
 // and the ids of the names. A name without an id is left out.
+//
+// Request.Encode only reads IDs, so requests may share it. Nobody may write to it
+// meanwhile: a cache that learns names gives a new map for them.
 type Dictionary struct {
 	Incarnation [16]byte
 	IDs         map[string]uint64
 }
-
-// neverIssued is the id that no dictionary gives: a name nobody has written, in a read.
-const neverIssued = math.MaxUint64
 
 // lookup answers the walk from what the caller has found.
 type lookup Names
@@ -63,7 +63,7 @@ func (names lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, e
 	case known:
 		return id, nil
 	case use == Read:
-		return neverIssued, nil
+		return lower.NeverIssued, nil
 	}
 	return 0, at.Fail(tree.KindName, "field %s of repository %s is not registered", tree.Quote(name), tree.Quote(repo))
 }
@@ -75,9 +75,16 @@ func (names lookup) Incarnation(repo string) ([16]byte, bool) {
 	return dictionary.Incarnation, known
 }
 
-func (names lookup) Draft() bool { return false }
+// maxNameBytes is the longest name that a dictionary takes.
+const maxNameBytes = 256
 
-// collector remembers the names and gives ids that are never sent.
+// registrable reports whether a dictionary takes a name.
+func registrable(name string) bool {
+	return name != "" && name != "*" && len(name) <= maxNameBytes && !strings.Contains(name, "\x00")
+}
+
+// collector remembers the names and gives ids that are never sent. Those of one
+// repository differ, so that the request can be checked with them.
 type collector struct {
 	repos map[string]*asked
 	order []string
@@ -100,22 +107,26 @@ func (c *collector) repo(name string) *asked {
 	return repo
 }
 
-func (c *collector) Field(repo, name string, use Use, _ *tree.Place) (uint64, error) {
-	c.Note(repo, name, use)
-	return 1, nil
+func (c *collector) Field(repo, name string, use Use, at *tree.Place) (uint64, error) {
+	if use == Write && !registrable(name) {
+		return 0, at.Refuse(`%s cannot name a field: a name has 1 to %d bytes, no NUL and is not "*"`, tree.Quote(name), maxNameBytes)
+	}
+	return c.remember(repo, name, use), nil
 }
 
-func (c *collector) Note(repo, name string, use Use) {
+func (c *collector) Note(repo, name string, use Use) { c.remember(repo, name, use) }
+
+// remember gives the number of a name among those of its repository, from 1.
+func (c *collector) remember(repo, name string, use Use) uint64 {
 	asked := c.repo(repo)
 	at, known := asked.index[name]
 	if !known {
-		asked.index[name] = len(asked.fields)
+		at = len(asked.fields)
+		asked.index[name] = at
 		asked.fields = append(asked.fields, WantedField{Name: name, Use: use})
-		return
 	}
 	asked.fields[at].Use = max(asked.fields[at].Use, use)
+	return uint64(at) + 1
 }
 
 func (c *collector) Incarnation(string) ([16]byte, bool) { return [16]byte{}, true }
-
-func (c *collector) Draft() bool { return true }

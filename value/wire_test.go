@@ -232,6 +232,30 @@ func TestFromWirePromotesUnsignedIntegersAndRejectsBadMaps(t *testing.T) {
 	}
 }
 
+// A number has one form, whatever Go type holds it.
+func TestBigIntegersHaveTheFormOfTheirNumber(t *testing.T) {
+	beyond := new(big.Int).Add(new(big.Int).SetUint64(math.MaxUint64), big.NewInt(1))
+	for _, test := range []struct {
+		value *big.Int
+		want  any
+	}{
+		{big.NewInt(5), uint64(5)},
+		{big.NewInt(-5), int64(-5)},
+		{big.NewInt(math.MinInt64), int64(math.MinInt64)},
+		{new(big.Int).SetUint64(math.MaxUint64), uint64(math.MaxUint64)},
+		{beyond, "18446744073709551616"},
+		{new(big.Int).Sub(big.NewInt(math.MinInt64), big.NewInt(1)), "-9223372036854775809"},
+	} {
+		wire, err := ToWire(test.value)
+		if err != nil || wire != test.want {
+			t.Errorf("%v became %#v, %v, want %#v", test.value, wire, err, test.want)
+		}
+		if again, err := FromWireWithSchema(wire, WireSchema{Kind: WireBigIntPointer}); err != nil || again.(*big.Int).Cmp(test.value) != 0 {
+			t.Errorf("%v came back as %v, %v", test.value, again, err)
+		}
+	}
+}
+
 func TestRustQueryValueNumericVectors(t *testing.T) {
 	const vectorPath = "../testdata/contract/crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
 	data, err := os.ReadFile(vectorPath)
