@@ -17,11 +17,15 @@ import (
 
 // secretForms are the ways a byte string could show up in a text.
 func secretForms(b []byte) []string {
-	return []string{
+	forms := []string{
 		string(b), hex.EncodeToString(b), strings.ToUpper(hex.EncodeToString(b)), base64.StdEncoding.EncodeToString(b),
 		base64.RawURLEncoding.EncodeToString(b), strings.Trim(fmt.Sprint(b), "[]"),
-		strings.Trim(fmt.Sprintf("%q", b), `"`), strings.Trim(fmt.Sprintf("%t", any(b)), "[]"),
 	}
+	// %t does not fit bytes and prints them all the same.
+	for _, verb := range "qt" {
+		forms = append(forms, strings.Trim(fmt.Sprintf("%"+string(verb), b), `"[]`))
+	}
+	return forms
 }
 
 func mustNotShow(t *testing.T, what string, secrets map[string][]byte, texts ...string) {
