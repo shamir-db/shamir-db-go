@@ -6,18 +6,11 @@
 //		ddl.CreateIndex("users", "by_email", ddl.Hash(query.Field("email"))),
 //	)
 //
-// A program has all of them in one Set and applies what its database lacks at every start:
-//
-//	var schema = migration.NewSet(first, second)
-//
-//	_, err := schema.Up(ctx, client, "shop")
-//
-// Set.Up waits for other programs that do the same, takes up what was interrupted, and finds
-// out what has become of a migration whose answer was lost. Set.Status and Set.Plan tell what
-// it would do.
+// A program has all of them in one Set of package migrate, and its method Up applies what the
+// database lacks at every start. This package only builds them, and needs no client for that.
 //
 // The database keeps a journal of what was applied. The operations Status, Plan and Apply are
-// for a program that wants to do it by itself: Plan and Apply say from which state they start,
+// for a program that does it without that: Plan and Apply say from which state they start,
 // and the server refuses them when the journal says otherwise. So such a program asks for the
 // Status first, applies one migration, and asks again. What it does when a reply was lost is
 // said at Apply.
@@ -32,7 +25,7 @@
 // always writes what others may leave out: the tokenizer of a full-text index, the metric of
 // a vector index and the language of a source. A migration of another client that was
 // applied without one of these has another checksum here. It stays out of Plan, which does
-// not need those that the database has.
+// not need those that the database has, and out of a Set, see migrate.NewSet.
 //
 // # What a migration can do
 //
@@ -163,6 +156,12 @@ func (m Migration) DependsOn(function string, others ...string) Migration {
 	m.held = form.Hide(made)
 	return m
 }
+
+// ID is what New was given, empty when nobody has made the migration.
+func (m Migration) ID() string { return m.held.Get().ID }
+
+// Ordinal is the number of the migration, 0 when nobody has made it.
+func (m Migration) Ordinal() uint64 { return m.held.Get().Ordinal }
 
 // Format shows the id and how many steps there are, and none of their values.
 func (m Migration) Format(state fmt.State, _ rune) {

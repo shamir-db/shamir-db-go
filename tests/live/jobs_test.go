@@ -10,6 +10,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/migrate"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
@@ -26,7 +27,7 @@ func TestProgramsThatMigrateAtOnce(t *testing.T) {
 		ddl.CreateTable("users"), ddl.CreateIndex("users", "by_email", ddl.Unique(email)))
 	orders := migration.New("orders", 2, "", ddl.CreateTable("orders"), ddl.CreateIndex("orders", "by_day", ddl.Sorted(query.Field("day"))))
 	rules := migration.New("rules", 3, "", ddl.SetTableSchema("users", ddl.Rule(email, ddl.String).Required()))
-	schema := migration.NewSet(users, orders, rules)
+	schema := migrate.NewSet(users, orders, rules)
 
 	owner := openAdmin(t)
 	db := newDatabase(t, owner)
@@ -65,13 +66,13 @@ func TestProgramsThatMigrateAtOnce(t *testing.T) {
 		t.Errorf("a second plan is %+v, %v", plan, err)
 	}
 	edited := migration.New("orders", 2, "", ddl.CreateTable("orders"))
-	_, err = migration.NewSet(users, edited, rules).Up(patient(t), owner, db, often)
-	wantRefusal(t, "an edited migration", err, migration.ErrChanged, shamir.NotApplied)
-	_, err = migration.NewSet(users, orders).Up(patient(t), owner, db, often)
-	wantRefusal(t, "an older program", err, migration.ErrAhead, shamir.NotApplied)
+	_, err = migrate.NewSet(users, edited, rules).Up(patient(t), owner, db, often)
+	wantRefusal(t, "an edited migration", err, migrate.ErrChanged, shamir.NotApplied)
+	_, err = migrate.NewSet(users, orders).Up(patient(t), owner, db, often)
+	wantRefusal(t, "an older program", err, migrate.ErrAhead, shamir.NotApplied)
 	further := migration.New("further", 5, "", ddl.CreateTable("further"))
-	_, err = migration.NewSet(further).Up(patient(t), owner, db, often)
-	wantRefusal(t, "a program without the number 4", err, migration.ErrGap, shamir.NotApplied)
+	_, err = migrate.NewSet(further).Up(patient(t), owner, db, often)
+	wantRefusal(t, "a program without the number 4", err, migrate.ErrGap, shamir.NotApplied)
 }
 
 // A step that the data refuses ends the migration. The database goes on, and the corrected
@@ -81,13 +82,13 @@ func TestMigrationThatIsCorrected(t *testing.T) {
 	db := newDatabase(t, client)
 	name := query.Field("name")
 	people := migration.New("people", 1, "", ddl.CreateTable("people"))
-	if applied, err := migration.NewSet(people).Up(patient(t), client, db, often); err != nil || len(applied) != 1 {
+	if applied, err := migrate.NewSet(people).Up(patient(t), client, db, often); err != nil || len(applied) != 1 {
 		t.Fatalf("applied are %+v, %v", applied, err)
 	}
 	mustRun(t, client, db, query.Insert("people", map[string]any{"name": "Ada"}, map[string]any{"name": "Ada"}))
 
 	wrong := migration.New("names", 2, "", ddl.CreateTable("pets"), ddl.CreateIndex("people", "by_name", ddl.Unique(name)))
-	applied, err := migration.NewSet(people, wrong).Up(patient(t), client, db, often)
+	applied, err := migrate.NewSet(people, wrong).Up(patient(t), client, db, often)
 	wantRefusal(t, "a unique index over the same name twice", err, shamir.ErrValidation, shamir.OutcomeUnknown)
 	var failure *shamir.Error
 	if len(applied) != 0 || !errors.As(err, &failure) || failure.Place != `migration "names"` {
@@ -96,7 +97,7 @@ func TestMigrationThatIsCorrected(t *testing.T) {
 	mustRun(t, client, db, query.Insert("pets", map[string]any{"name": "Rex"}))
 
 	right := migration.New("names", 2, "", ddl.CreateTable("pets"), ddl.CreateIndex("people", "by_name", ddl.Hash(name)))
-	if applied, err = migration.NewSet(people, right).Up(patient(t), client, db, often); err != nil || len(applied) != 1 || applied[0].ID != "names" {
+	if applied, err = migrate.NewSet(people, right).Up(patient(t), client, db, often); err != nil || len(applied) != 1 || applied[0].ID != "names" {
 		t.Errorf("applied are %+v, %v", applied, err)
 	}
 	if pets := count(t, client, db, "pets"); pets != 1 {
@@ -149,6 +150,13 @@ func TestWaitForAnIndex(t *testing.T) {
 	if err := client.WaitIndexChange(patient(t), db, "main", "users", dropped, often); err != nil {
 		t.Error(err)
 	}
+	refused := value.NewRecordID()
+	_, err = client.Run(patient(t), db, ddl.RenameIndex("users", "typo", "name").RequestID(refused))
+	if err == nil {
+		t.Error("an index that is not there was renamed")
+	}
+	err = client.WaitIndexChange(patient(t), db, "main", "users", refused, often)
+	wantRefusal(t, "a change that was refused", err, shamir.ErrJobFailed, shamir.OutcomeUnknown)
 	err = client.WaitIndexChange(patient(t), db, "main", "users", value.NewRecordID(), often)
 	wantRefusal(t, "a change that nobody has sent", err, shamir.ErrNotFound, shamir.OutcomeUnknown)
 }

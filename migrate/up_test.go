@@ -1,4 +1,4 @@
-package migration_test
+package migrate_test
 
 import (
 	"context"
@@ -12,6 +12,7 @@ import (
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/migrate"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
@@ -38,6 +39,7 @@ const (
 	faultChecksum      = 62
 	faultGap           = 63
 	faultPredecessor   = 64
+	faultReadReplica   = 65
 	faultPostcondition = 67
 	faultOtherIdentity = 68
 
@@ -53,7 +55,7 @@ var (
 	users    = migration.New("users", 1, "the accounts", ddl.CreateTable("users"))
 	orders   = migration.New("orders", 2, "", ddl.CreateTable("orders"))
 	invoices = migration.New("invoices", 3, "", ddl.CreateTable("invoices"))
-	all      = migration.NewSet(users, orders, invoices)
+	all      = migrate.NewSet(users, orders, invoices)
 )
 
 var errCut = errors.New("the test cuts the connection")
@@ -185,6 +187,8 @@ func (l *ledger) apply(e entry, head, fence uint64) (any, error) {
 		return l.result(e), nil
 	case l.flight != nil && l.live:
 		return peer.Refusal(faultInProgress), nil
+	case l.flight != nil && l.flight.id == e.id && l.flight.ordinal == e.ordinal && !isSame(*l.flight):
+		return peer.Refusal(faultChecksum), nil
 	case l.flight != nil && !isSame(*l.flight):
 		return peer.Refusal(faultPredecessor), nil
 	case head != last:
@@ -295,6 +299,11 @@ func start(t *testing.T, l *ledger, count int) []*shamir.Client {
 	t.Helper()
 	server := peer.NewServer(t)
 	server.Handle = peer.Numeric(l.answer)
+	return connect(t, server, count)
+}
+
+func connect(t *testing.T, server *peer.Server, count int) []*shamir.Client {
+	t.Helper()
 	listener := peer.Listen(t, peer.Kinds["plain"])
 	server.Serve(t, listener)
 	clients := make([]*shamir.Client, count)
@@ -310,7 +319,7 @@ func start(t *testing.T, l *ledger, count int) []*shamir.Client {
 	return clients
 }
 
-func up(t *testing.T, l *ledger, set migration.Set) ([]receipt.AppliedMigration, error) {
+func up(t *testing.T, l *ledger, set migrate.Set) ([]receipt.AppliedMigration, error) {
 	t.Helper()
 	return set.Up(patient(t), start(t, l, 1)[0], "shop", often)
 }
@@ -356,12 +365,12 @@ func TestUp(t *testing.T) {
 
 	// A database that has the first ones already, for a program that has lost them.
 	l = newLedger(hasUsers, hasOrders)
-	if applied, err = up(t, l, migration.NewSet(orders, invoices)); err != nil {
+	if applied, err = up(t, l, migrate.NewSet(orders, invoices)); err != nil {
 		t.Error(err)
 	}
 	wantApplied(t, applied, "invoices")
 	// A program without migrations has nothing to do, and an empty database is no mistake.
-	if applied, err = up(t, newLedger(), migration.NewSet()); err != nil || len(applied) != 0 {
+	if applied, err = up(t, newLedger(), migrate.NewSet()); err != nil || len(applied) != 0 {
 		t.Errorf("without migrations there is %+v, %v", applied, err)
 	}
 }
@@ -446,6 +455,51 @@ func TestAnotherProgramWasFaster(t *testing.T) {
 	}
 }
 
+// Another version of the program was faster, and the database fits this one no more. That is
+// what the error says, not that somebody else was at work.
+func TestAnotherVersionWasFaster(t *testing.T) {
+	changed := entry{"users", 1, hasOrders.sum}
+	for name, test := range map[string]struct {
+		set  migrate.Set
+		ran  []entry
+		code shamir.Code
+		says string
+	}{
+		"a newer one":          {migrate.NewSet(users), []entry{hasUsers, hasOrders}, migrate.ErrAhead, "2 migrations"},
+		"with another content": {all, []entry{changed}, migrate.ErrChanged, `migration "users"`},
+	} {
+		for _, code := range []int{faultInProgress, faultPredecessor} {
+			l := newLedger()
+			l.run = func(entry) (any, error) {
+				for _, e := range test.ran {
+					l.runs(e)
+				}
+				return peer.Refusal(code), nil
+			}
+			_, err := up(t, l, test.set)
+			wantFailure(t, name, err, test.code, shamir.NotApplied, test.says)
+			if tries := l.count("apply"); tries != 1 {
+				t.Errorf("%s: %d migrations were sent", name, tries)
+			}
+		}
+	}
+	// The other one is still at work when this program gives up.
+	l := newLedger()
+	ctx, leave := context.WithCancel(patient(t))
+	defer leave()
+	l.run = func(entry) (any, error) {
+		l.begin(hasUsers, true)
+		return peer.Refusal(faultInProgress), nil
+	}
+	l.told = func(string) {
+		if l.live {
+			leave()
+		}
+	}
+	_, err := all.Up(ctx, start(t, l, 1)[0], "shop", often)
+	wantFailure(t, "a program that gives up", err, shamir.ErrCanceled, shamir.OutcomeUnknown, `migration "users"`)
+}
+
 // A server was stopped in the middle of a migration, or before it had let go of the database.
 func TestInterruptedMigration(t *testing.T) {
 	l := newLedger(hasUsers)
@@ -470,11 +524,31 @@ func TestInterruptedMigration(t *testing.T) {
 	l = newLedger(hasUsers)
 	l.begin(entry{"another", 2, hasOrders.sum}, false)
 	applied, err = up(t, l, all)
-	wantFailure(t, "an unknown migration", err, migration.ErrInDoubt, shamir.OutcomeUnknown, `"another"`)
+	wantFailure(t, "an unknown migration", err, migrate.ErrInDoubt, shamir.OutcomeUnknown, `"another"`)
 	wantApplied(t, applied)
 	if tries := l.count("apply"); tries != 0 {
 		t.Errorf("%d migrations were sent", tries)
 	}
+
+	// Nor can one that has it with another content, and the server says so each time.
+	l = newLedger(hasUsers)
+	l.begin(entry{"orders", 2, hasUsers.sum}, false)
+	_, err = up(t, l, all)
+	wantFailure(t, "an edited migration", err, migrate.ErrChanged, shamir.OutcomeUnknown, "a program with the original content")
+	if tries := l.count("apply"); tries != 1 {
+		t.Errorf("%d migrations were sent, want 1", tries)
+	}
+}
+
+// A read replica tells nothing about migrations.
+func TestReadReplica(t *testing.T) {
+	server := peer.NewServer(t)
+	server.Handle = peer.Numeric(func(*peer.Asked) (any, error) { return peer.Refusal(faultReadReplica), nil })
+	client := connect(t, server, 1)[0]
+	_, err := all.Up(patient(t), client, "shop", often)
+	wantFailure(t, "Up", err, migrate.ErrReadReplica, shamir.NotApplied, "")
+	_, err = all.Status(patient(t), client, "shop")
+	wantFailure(t, "Status", err, migrate.ErrReadReplica, shamir.NotApplied, "")
 }
 
 // The answer to a migration is lost: the journal tells what has become of it.
@@ -551,7 +625,7 @@ func TestStoppedHalfWay(t *testing.T) {
 		fault, tries int
 		code         shamir.Code
 	}{
-		{faultInDoubt, 3, migration.ErrInDoubt},
+		{faultInDoubt, 3, migrate.ErrInDoubt},
 		// Its effects are not those that it has to have: an answer that never changes.
 		{faultPostcondition, 1, "schema_migration_postcondition_failed"},
 	} {
@@ -640,16 +714,16 @@ func TestSetThatDoesNotFit(t *testing.T) {
 	changed := migration.New("orders", 2, "", ddl.CreateTable("orders"), ddl.CreateTable("parts"))
 	for name, test := range map[string]struct {
 		has  []entry
-		set  migration.Set
+		set  migrate.Set
 		code shamir.Code
 		says string
 	}{
-		"another content":    {[]entry{hasUsers, hasOrders}, migration.NewSet(users, changed), migration.ErrChanged, `migration "orders"`},
-		"another id":         {[]entry{hasUsers, {"parts", 2, hasOrders.sum}}, all, migration.ErrChanged, `"parts"`},
-		"more in the server": {[]entry{hasUsers, hasOrders}, migration.NewSet(users), migration.ErrAhead, "2 migrations"},
-		"no migrations":      {[]entry{hasUsers}, migration.NewSet(), migration.ErrAhead, "1 migrations"},
-		"a gap":              {[]entry{hasUsers}, migration.NewSet(invoices), migration.ErrGap, "number 3"},
-		"a gap at first":     {nil, migration.NewSet(orders, invoices), migration.ErrGap, "number 2"},
+		"another content":    {[]entry{hasUsers, hasOrders}, migrate.NewSet(users, changed), migrate.ErrChanged, `migration "orders"`},
+		"another id":         {[]entry{hasUsers, {"parts", 2, hasOrders.sum}}, all, migrate.ErrChanged, `"parts"`},
+		"more in the server": {[]entry{hasUsers, hasOrders}, migrate.NewSet(users), migrate.ErrAhead, "2 migrations"},
+		"no migrations":      {[]entry{hasUsers}, migrate.NewSet(), migrate.ErrAhead, "1 migrations"},
+		"a gap":              {[]entry{hasUsers}, migrate.NewSet(invoices), migrate.ErrGap, "number 3"},
+		"a gap at first":     {nil, migrate.NewSet(orders, invoices), migrate.ErrGap, "number 2"},
 	} {
 		l := newLedger(test.has...)
 		client := start(t, l, 1)[0]
@@ -689,13 +763,13 @@ func TestStatusAndPlan(t *testing.T) {
 	if plan.Migration.ID != "orders" || plan.Predecessor.ID != "users" || !slices.Equal(plan.Checksum, hasOrders.sum) {
 		t.Errorf("the plan is %+v", plan)
 	}
-	if plan, err = migration.NewSet(users).Plan(patient(t), client, "shop"); plan != nil || err != nil {
+	if plan, err = migrate.NewSet(users).Plan(patient(t), client, "shop"); plan != nil || err != nil {
 		t.Errorf("without a further migration there is the plan %+v, %v", plan, err)
 	}
 	for _, test := range []struct {
 		live bool
 		code shamir.Code
-	}{{true, migration.ErrInProgress}, {false, migration.ErrInDoubt}} {
+	}{{true, migrate.ErrInProgress}, {false, migrate.ErrInDoubt}} {
 		l.mu.Lock()
 		l.begin(hasOrders, test.live)
 		l.mu.Unlock()
@@ -711,14 +785,15 @@ func TestStatusAndPlan(t *testing.T) {
 // Mistakes are found without a server, and every method tells them.
 func TestMistakesInASet(t *testing.T) {
 	for name, test := range map[string]struct {
-		set  migration.Set
+		set  migrate.Set
 		want string
 	}{
-		"a gap":       {migration.NewSet(users, invoices), "query: migration 1: it is number 3 and stands behind number 1: the numbers have no gaps"},
-		"no order":    {migration.NewSet(orders, users), "query: migration 1: it is number 1 and stands behind number 2: the numbers have no gaps"},
-		"the same id": {migration.NewSet(users, migration.New("users", 2, "")), "query: migration 1: another one has the same id"},
-		"a mistake":   {migration.NewSet(users, migration.New("bad", 2, "", ddl.CreateTable(""))), "query: migration 1: step 0: CreateTable: a table has no name"},
-		"none":        {migration.NewSet(migration.Migration{}), "query: migration 0: the migration is empty: it is made by New"},
+		"a gap":       {migrate.NewSet(users, invoices), "query: migration 1: it is number 3 and stands behind number 1: the numbers have no gaps"},
+		"no order":    {migrate.NewSet(orders, users), "query: migration 1: it is number 1 and stands behind number 2: the numbers have no gaps"},
+		"the same id": {migrate.NewSet(users, migration.New("users", 2, "")), "query: migration 1: another one has the same id"},
+		"a mistake":   {migrate.NewSet(users, migration.New("bad", 2, "", ddl.CreateTable(""))), "query: migration 1: step 0: CreateTable: a table has no name"},
+		"none":        {migrate.NewSet(migration.Migration{}), "query: migration 0: the migration is empty: it is made by New"},
+		"no NewSet":   {migrate.Set{}, "query: nobody has made this Set: NewSet does, also one without migrations"},
 	} {
 		err := test.set.Check()
 		var mistake *query.Error
@@ -728,10 +803,10 @@ func TestMistakesInASet(t *testing.T) {
 		_, err = test.set.Up(patient(t), nil, "shop")
 		wantFailure(t, name, err, shamir.ErrInvalid, shamir.NotApplied, "")
 	}
-	if err := all.Check(); err != nil {
+	if err := errors.Join(all.Check(), migrate.NewSet().Check()); err != nil {
 		t.Error(err)
 	}
-	if got := fmt.Sprintf("%v %+v", all, all); got != "migration.Set{3 migrations} migration.Set{3 migrations}" {
+	if got := fmt.Sprintf("%v %+v", all, all); got != "migrate.Set{3 migrations} migrate.Set{3 migrations}" {
 		t.Errorf("printed as %s", got)
 	}
 }

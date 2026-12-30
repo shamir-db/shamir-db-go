@@ -38,7 +38,9 @@ type passwordLogin struct {
 	keys      *crypto.PasswordKeys
 	message   []byte
 	serverKey [32]byte
-	rotation  *fault.Rotation
+	// rotation leads from the pin to the key of the server, change says that one is under way.
+	rotation, change *fault.Rotation
+
 	sessionID [32]byte
 	upgrade   bool
 	holder    credential.Holder
@@ -97,6 +99,7 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 	if p.rotation, err = identity.CheckChallenge(c, p.nonce, p.binding, p.trust, now); err != nil {
 		return nil, err
 	}
+	p.change = identity.UnderWay(c.ServerKey, c.Rotation, now)
 	if crypto.Zero(c.ServerNonce[:]) {
 		return nil, fault.New(fault.Protocol, fault.CodeLayout, step, "the nonce of the server is zero")
 	}
@@ -186,7 +189,7 @@ func (p *passwordLogin) onGrant(_ context.Context, in []byte) ([]byte, error) {
 		return nil, err
 	}
 	p.open(newSession(sessionFacts{
-		account: p.account, pin: identity.PinOf(p.serverKey), binding: p.binding, queryVersion: version, upgrade: p.upgrade,
+		account: p.account, pin: identity.PinOf(p.serverKey), change: p.change, binding: p.binding, queryVersion: version, upgrade: p.upgrade,
 	}, grant, p.holder.Clone(), &life{}))
 	return nil, nil
 }

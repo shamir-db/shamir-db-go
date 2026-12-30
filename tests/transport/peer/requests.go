@@ -207,13 +207,17 @@ func (a *Asked) Answer(reply any) error {
 }
 
 // Last sends the reply to a request that has ended the session, as the real server does it: it
-// reads nothing more and lets the client close first.
-func (a *Asked) Last(reply any) error {
+// answers nothing more and lets the client close first. A client that does not know of the end
+// sends a frame instead: before the server closes then, it does what comes next.
+func (a *Asked) Last(reply any, next ...func()) error {
 	a.server.ForgetSession()
 	if err := a.Answer(reply); err != nil {
 		return err
 	}
 	_, _ = a.Read()
+	for _, do := range next {
+		do()
+	}
 	return errors.New("the session is over")
 }
 

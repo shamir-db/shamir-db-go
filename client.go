@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/dictionary"
@@ -34,10 +36,11 @@ type Client struct {
 	begun    uint64
 	// account is that of the session, for SetCredentials.
 	account string
-	// with is what the next login is made with.
+	// with is what the next login is made with, and wipe clears it.
 	with link.Credentials
-	// wipe clears the credentials.
-	wipe    []func()
+	wipe func()
+	// awaited are the new passwords of changes whose answer may still come.
+	awaited []awaited
 	cursors cursors
 
 	transactions transactions
@@ -86,7 +89,7 @@ func Open(ctx context.Context, addr string, credentials Credentials, opts ...Opt
 		return nil, failed(err, outcome.Effects{}, NotApplied)
 	}
 	c := &Client{
-		limits: o.limits, account: account, with: with, wipe: []func(){wipe}, sessions: map[*link.Link]uint64{},
+		limits: o.limits, account: account, with: with, wipe: wipe, sessions: map[*link.Link]uint64{},
 		changing: make(chan struct{}, 1),
 	}
 	c.names = dictionary.New(c.control)
@@ -132,19 +135,30 @@ func (c *Client) opened(l *link.Link) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for old := range c.sessions {
-		select {
-		case <-old.Gone():
-			delete(c.sessions, old)
-		default:
+	maps.DeleteFunc(c.sessions, func(old *link.Link, _ uint64) bool { return isGone(old) })
+	c.awaited = slices.DeleteFunc(c.awaited, func(a awaited) bool {
+		if !isGone(a.link) {
+			return false
 		}
-	}
+		a.next.drop()
+		return true
+	})
 	if !l.Resumed() {
 		c.begun++
 		// They have ended with the session that has opened them.
 		c.cursors.clear()
 	}
 	c.sessions[l] = c.begun
+}
+
+// isGone reports whether nothing comes over a link any more.
+func isGone(l *link.Link) bool {
+	select {
+	case <-l.Gone():
+		return true
+	default:
+		return false
+	}
 }
 
 // sessionOf is the number of the session of a link, or 0 when it is long over.
@@ -172,10 +186,11 @@ func (c *Client) Close(ctx context.Context) error {
 	c.names.Close(errClosed())
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, wipe := range c.wipe {
-		wipe()
+	c.wipe()
+	for _, a := range c.awaited {
+		a.next.drop()
 	}
-	c.wipe = nil
+	c.awaited = nil
 	if err == nil || !first {
 		return nil
 	}
@@ -185,6 +200,9 @@ func (c *Client) Close(ctx context.Context) error {
 // SetCredentials replaces the credentials for the next login, for example with those of a
 // login key (LoginKey.Credentials), or after somebody else has changed the password. The
 // session at work goes on. The account stays the same. ChangePassword needs no such call.
+//
+// The client keeps the password or the key that the next login needs, until Close or until this
+// call: then it clears the former password as soon as no login at work uses it.
 func (c *Client) SetCredentials(credentials Credentials) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -195,13 +213,11 @@ func (c *Client) SetCredentials(credentials Credentials) error {
 	if err != nil {
 		return err
 	}
-	if err := c.exchange.SetCredentials(with); err != nil {
+	if err := c.exchange.SetCredentials(with, c.wipe); err != nil {
 		wipe()
 		return failed(err, outcome.Effects{}, NotApplied)
 	}
-	// The former ones may be at work in a login, so they are wiped at the end.
-	c.wipe = append(c.wipe, wipe)
-	c.with = with
+	c.with, c.wipe = with, wipe
 	return nil
 }
 

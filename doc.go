@@ -55,11 +55,14 @@
 // admin.LogoutRequest ends the own one, admin.LogoutEverywhereRequest all of the account, and a
 // superuser ends those of others with admin.KickSessionRequest and KickAllSessionsRequest.
 //
-// A session may end under a client: a change of the password ends every one of the account,
-// the end of a login key those that it has opened. Requests at work are answered or fail, the
+// A session may end under a client: a change of the password, of the rights or of the roles ends
+// every one of the account, the end of a login key those that it has opened. When a request of
+// this client may have done that to its own session, the client finds out before it sends
+// anything else over the connection. Requests at work are answered or fail, the
 // transactions, cursors and subscriptions of the session end, and the next request logs in
 // anew. When the server does not accept the credentials any more, every further call fails
-// with ErrLoginRefused until SetCredentials.
+// with ErrLoginRefused until SetCredentials. Client.Session tells of the session and of the pin
+// of its server.
 //
 // # Long jobs
 //
@@ -69,8 +72,8 @@
 // until the context ends; then the job goes on without them. Wait does the same with a
 // question of the program.
 //
-// The migrations of an application are such a job too: package migration has a Set of them,
-// and its method Up belongs into the start of a program.
+// The migrations of an application are such a job too: package migration builds them, package
+// migrate has a Set of them, and its method Up belongs into the start of a program.
 //
 // # Servers and pins
 //

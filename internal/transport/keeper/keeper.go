@@ -82,6 +82,8 @@ type Keeper struct {
 	// unanswered says that with was sent once and the connection broke before an
 	// answer.
 	unanswered bool
+	// former clear the credentials that were replaced while an attempt may use them.
+	former []func()
 
 	// Only the attempt at work uses what follows, and Close after it.
 
@@ -202,8 +204,19 @@ func (k *Keeper) Link(ctx context.Context) (*link.Link, error) {
 			select {
 			case <-k.current.Over():
 			default:
-				defer k.mu.Unlock()
-				return k.current, nil
+				unsure := k.current.Unsure()
+				if unsure == nil {
+					defer k.mu.Unlock()
+					return k.current, nil
+				}
+				k.mu.Unlock()
+				select {
+				case <-unsure:
+					continue
+				case <-ctx.Done():
+					return nil, fault.Wrap(fault.Local, fault.CodeCanceled, "connect",
+						"it is not known yet whether the session still lives", ctx.Err())
+				}
 			}
 		}
 		a := k.attempt
@@ -240,8 +253,10 @@ func (k *Keeper) outdated(a *attempt) bool {
 }
 
 // SetCredentials replaces the credentials, for example after a password change. A
-// link at work goes on. An attempt at work uses them from its next login on.
-func (k *Keeper) SetCredentials(with link.Credentials) error {
+// link at work goes on. An attempt at work uses them from its next login on. former
+// clears those from before: it is called when no login can use them any more, and not at
+// all when there is an error.
+func (k *Keeper) SetCredentials(with link.Credentials, former ...func()) error {
 	if with == nil {
 		return fault.New(fault.Local, fault.CodeInput, "connect", "credentials are missing")
 	}
@@ -249,7 +264,20 @@ func (k *Keeper) SetCredentials(with link.Credentials) error {
 	defer k.mu.Unlock()
 	k.with, k.refused, k.unanswered = with, nil, false
 	k.version++
+	k.former = append(k.former, former...)
+	if k.attempt == nil {
+		k.clearFormer()
+	}
 	return nil
+}
+
+// clearFormer clears the credentials that others have replaced. It needs the mutex, and no
+// attempt is at work.
+func (k *Keeper) clearFormer() {
+	for _, wipe := range k.former {
+		wipe()
+	}
+	k.former = nil
 }
 
 // Try asks the server whether it takes these credentials: it logs in with them over a
@@ -344,6 +372,7 @@ func (k *Keeper) run(a *attempt, old *link.Link) {
 	k.opened = k.opened || a.err == nil
 	k.mu.Lock()
 	k.current, k.attempt = a.link, nil
+	k.clearFormer()
 	if a.err == nil {
 		k.unanswered = false
 	}

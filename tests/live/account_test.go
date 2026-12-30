@@ -66,11 +66,11 @@ func TestChangeOfThePassword(t *testing.T) {
 			newUser(t, owner, name)
 			client, other := openClient(t, transport, name, firstPassword), openClient(t, transport, name, firstPassword)
 
-			err := client.ChangePassword(patient(t), "a wrong old password", secondPassword, shamir.KeepLoginKeys)
+			err := client.ChangePassword(patient(t), "a wrong old password", secondPassword, shamir.KeepActiveKeys)
 			wantRefusal(t, "a wrong old password", err, shamir.ErrAccessDenied, shamir.NotApplied)
 			mustPingClient(t, client)
 
-			if err := client.ChangePassword(patient(t), firstPassword, secondPassword, shamir.KeepLoginKeys); err != nil {
+			if err := client.ChangePassword(patient(t), firstPassword, secondPassword, shamir.KeepActiveKeys); err != nil {
 				t.Fatal(err)
 			}
 			// This client goes on, the other one has only the old password.
@@ -85,7 +85,7 @@ func TestChangeOfThePassword(t *testing.T) {
 			mustPingClient(t, another)
 
 			// The new one can be changed too, in the session that has begun with it.
-			if err := client.ChangePassword(patient(t), secondPassword, firstPassword, shamir.RevokeLoginKeys); err != nil {
+			if err := client.ChangePassword(patient(t), secondPassword, firstPassword, shamir.RevokeActiveKeys); err != nil {
 				t.Error(err)
 			}
 			mustPingClient(t, client)
@@ -117,7 +117,7 @@ func TestLoginKeyOfAUser(t *testing.T) {
 	const name = "go_keys"
 	owner := openAdmin(t)
 	newUser(t, owner, name)
-	client := openClient(t, "tls", name, firstPassword)
+	client := openClient(t, "tls", "Go_Keys", firstPassword)
 	signer, seed, err := shamir.GenerateSigner()
 	if err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestLoginKeyOfAUser(t *testing.T) {
 	mustPingClient(t, byKey)
 
 	// A program with a key keeps it when the password changes.
-	if err := byKey.ChangePassword(patient(t), firstPassword, secondPassword, shamir.KeepLoginKeys); err != nil {
+	if err := byKey.ChangePassword(patient(t), firstPassword, secondPassword, shamir.KeepActiveKeys); err != nil {
 		t.Fatal(err)
 	}
 	mustPingClient(t, byKey)
@@ -165,6 +165,23 @@ func TestLoginKeyOfAUser(t *testing.T) {
 	if ids := keysOf(t, byPassword); len(ids) != 0 {
 		t.Errorf("the keys of the user are %q", ids)
 	}
+
+	// A session that revokes its own key ends with it. The next request does not go over the
+	// dead connection.
+	if signer, _, err = shamir.GenerateSigner(); err != nil {
+		t.Fatal(err)
+	}
+	if key, err = byPassword.EnrollKey(patient(t), signer, "for its own end"); err != nil {
+		t.Fatal(err)
+	}
+	last, err := openWith(t, "tls", key.Credentials())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := last.Do(patient(t), admin.RevokeAuthKeyRequest(key.ID)); err != nil {
+		t.Fatal(err)
+	}
+	wantRefusal(t, "a request after the end of the own key", last.Ping(patient(t)), shamir.ErrLoginRefused, shamir.NotApplied)
 }
 
 // An administrator gives a key to a user who has lost his password. A user gives none to

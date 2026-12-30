@@ -1,4 +1,4 @@
-package migration
+package migrate
 
 import (
 	"bytes"
@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -13,7 +14,7 @@ import (
 // Up applies every migration of the Set that the database does not have, one after another. It
 // is made for the start of a program, every time and in every copy of it:
 //
-//	var schema = migration.NewSet(users, orders, invoices)
+//	var schema = migrate.NewSet(users, orders, invoices)
 //
 //	applied, err := schema.Up(ctx, client, "shop")
 //
@@ -27,17 +28,21 @@ import (
 // they were applied since; with an error too. An error names its migration in Error.Place.
 //
 // The database and its repositories are there already. When it does not fit the Set, the error
-// is ErrChanged, ErrGap or ErrAhead, and nothing is applied. When a step is refused, because a
+// is ErrChanged, ErrGap or ErrAhead, and nothing more is applied: also when it has become so
+// meanwhile, because a newer version of the program was faster. When a step is refused, because a
 // unique index finds two equal values for example, the error has the code of the refusal, and
 // the steps before it stay in effect: correct the migration and leave these steps as they are,
 // for the server does not run them again. ErrInDoubt is an error only when the database could
-// not be brought out of this state.
+// not be brought out of this state. An interrupted migration that has another content here is
+// ErrChanged with OutcomeUnknown: only a program with the original content can end it.
+//
+// On a read replica the error is ErrReadReplica at every start.
 //
 // An option changes how often the client asks while it waits. The user needs the rights to
 // manage the database and to do each of the steps.
 func (s Set) Up(ctx context.Context, client *shamir.Client, db string, options ...shamir.WaitOption) (applied []receipt.AppliedMigration, err error) {
-	if s.err != nil {
-		return nil, invalid(s.err)
+	if err := s.Check(); err != nil {
+		return nil, invalid(err)
 	}
 	r := &run{set: s, client: client, db: db, options: options}
 	err = r.up(ctx)
@@ -66,13 +71,17 @@ const maxTries = 3
 
 // attempt is a migration as it is applied next.
 type attempt struct {
-	migration Migration
-	head      Head
+	migration migration.Migration
+	head      migration.Head
 	fence     uint64
 }
 
 func (r *run) up(ctx context.Context) error {
-	if err := r.look(ctx, false); err != nil {
+	misfit, err := r.look(ctx, false)
+	if err == nil {
+		err = misfit
+	}
+	if err != nil {
 		return err
 	}
 	for tries := 0; ; {
@@ -85,14 +94,17 @@ func (r *run) up(ctx context.Context) error {
 		if failure != nil && (ctx.Err() != nil || isOwnMistake(failure)) {
 			return placed(next.migration, failure)
 		}
-		err = r.look(ctx, failure != nil)
-		if err == nil && failure == nil && !r.hasMoved(before) {
+		misfit, err := r.look(ctx, failure != nil)
+		if misfit == nil && err == nil && failure == nil && !r.hasMoved(before) {
 			// The server may need a moment to let the database go.
-			err = r.look(ctx, true)
+			misfit, err = r.look(ctx, true)
 		}
 		switch {
-		case err != nil && failure != nil:
-			// It says more: the migration may be at work.
+		case misfit != nil:
+			// What the database has by now counts more than what was wrong before.
+			return misfit
+		case err != nil && failure != nil && ctx.Err() == nil:
+			// Nobody could be asked, so the failure is all that is known.
 			return placed(next.migration, failure)
 		case err != nil:
 			return placed(next.migration, err)
@@ -113,8 +125,9 @@ func (r *run) up(ctx context.Context) error {
 }
 
 // look asks for the journal and waits while another program is at work. later leaves the pause
-// between two questions before the first one too.
-func (r *run) look(ctx context.Context, later bool) error {
+// between two questions before the first one too. misfit says that the database does not fit the
+// Set, err that nobody could be asked or that ctx has ended.
+func (r *run) look(ctx context.Context, later bool) (misfit, err error) {
 	j, err := shamir.Wait(ctx, func(ctx context.Context) (*journal, bool, error) {
 		if later {
 			later = false
@@ -137,9 +150,9 @@ func (r *run) look(ctx context.Context, later bool) error {
 		return j, j.Error != string(ErrInProgress), nil
 	}, r.options...)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return r.set.fits(j)
+	return r.set.fits(j), nil
 }
 
 // next is what has to be applied now, or nil when the database has everything.
@@ -157,7 +170,7 @@ func (r *run) next() (*attempt, error) {
 		}
 		return &attempt{migration: m, head: j.head(has - 1), fence: work.FenceGeneration}, nil
 	case work != nil:
-		if len(pending) == 0 || work.Ordinal != has+1 || pending[0].held.Get().ID != work.ID {
+		if len(pending) == 0 || work.Ordinal != has+1 || pending[0].ID() != work.ID {
 			return nil, r.inDoubt(work)
 		}
 		return &attempt{migration: pending[0], head: j.head(has), fence: work.FenceGeneration}, nil
@@ -178,7 +191,7 @@ func (r *run) inDoubt(work *receipt.MigrationAtWork) error {
 
 // apply sends one migration once.
 func (r *run) apply(ctx context.Context, a *attempt) *shamir.Error {
-	result, err := shamir.Fetch[receipt.MigrationResult](ctx, r.client, r.db, Apply(r.database, a.head, a.fence, a.migration))
+	result, err := shamir.Fetch[receipt.MigrationResult](ctx, r.client, r.db, migration.Apply(r.database, a.head, a.fence, a.migration))
 	var failure *shamir.Error
 	switch {
 	case errors.As(err, &failure):
@@ -186,17 +199,18 @@ func (r *run) apply(ctx context.Context, a *attempt) *shamir.Error {
 	case err != nil:
 		return &shamir.Error{Code: shamir.ErrProtocol, Message: err.Error(), Outcome: shamir.OutcomeUnknown, Err: err}
 	}
-	made := a.migration.held.Get()
 	sum, _ := a.migration.Checksum()
-	if result.ID != made.ID || result.Ordinal != made.Ordinal || !bytes.Equal(result.Checksum, sum[:]) || result.Status != statusApplied || result.Error != "" {
+	if result.ID != a.migration.ID() || result.Ordinal != a.migration.Ordinal() || !bytes.Equal(result.Checksum, sum[:]) || result.Status != statusApplied || result.Error != "" {
 		return &shamir.Error{Code: shamir.ErrProtocol, Message: "the server has answered with another migration than the one that was sent", Outcome: shamir.OutcomeUnknown}
 	}
 	return nil
 }
 
 // isOwnMistake reports an error that is not of the server and that another try does not heal.
+// ErrCanceled is none while the context of Up lives: the client has waited for a connection for
+// as long as one request may take.
 func isOwnMistake(failure *shamir.Error) bool {
-	return failure.Fault == nil && failure.Outcome == shamir.NotApplied && !failure.Retryable
+	return failure.Fault == nil && failure.Outcome == shamir.NotApplied && !failure.Retryable && failure.Code != shamir.ErrCanceled
 }
 
 // hasMoved reports whether the database is further than before.
@@ -223,7 +237,8 @@ func (r *run) another(failure *shamir.Error, before *journal) (again, counts boo
 	case predecessorMismatch, ErrGap:
 		// Another program was faster.
 		return true, !r.hasRun(before)
-	case postconditionFailed:
+	case postconditionFailed, ErrChanged:
+		// The same migration gets the same answer.
 		return false, false
 	}
 	// The answer is lost, or the run has stopped half way: the same once more goes on with it.
@@ -236,6 +251,10 @@ func (r *run) judged(failure *shamir.Error, before *journal) *shamir.Error {
 	case r.last.isHeld():
 		failure.Outcome = shamir.Applied
 		failure.Message = "the migration is in effect, but the server does not let go of the database, which takes no writes: it has to be started again"
+	case r.last.InFlight != nil && failure.Code == ErrChanged:
+		failure.Outcome = shamir.OutcomeUnknown
+		failure.Message = "the migration was interrupted, and what has begun has another content than this one: only a program with the original content can end it, " +
+			"so start that version first; the database takes no writes until then"
 	case r.last.InFlight != nil, r.last.Error != "":
 		failure.Outcome = shamir.OutcomeUnknown
 		failure.Message += "; the migration has stopped half way, and the database takes no writes until it is ended: the log of the server says why it cannot go on"

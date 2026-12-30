@@ -43,11 +43,15 @@ func WaitEvery(pause time.Duration) WaitOption {
 // and WaitVisible.
 //
 // ask gives done with the last state, and an error beside it when that is a failure. An error
-// without done says that nobody could be asked: after one that is Error.Retryable, such as a
-// broken connection, it is asked once more, and a second one in a row ends the waiting.
+// without done says that nobody could be asked. After one that is Error.Retryable, such as a
+// broken connection, it is asked again, and a second one before the next state ends the
+// waiting. ErrCanceled does not count while ctx lives: then only the time of one question is
+// over, Limits.Request or one of ask's own. So a server may be away for about two minutes,
+// which is how long the client tries to connect.
 //
 // Only ctx bounds the time. When it ends, the error is ErrCanceled with OutcomeUnknown, and
-// what was waited for goes on. The state is the last one that is known, with an error too.
+// what was waited for is left alone. The state is the last one that is known, with an error
+// too.
 func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, done bool, err error), options ...WaitOption) (T, error) {
 	w := waiting{every: waitPause}
 	for _, option := range options {
@@ -59,26 +63,31 @@ func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, do
 	if w.err != nil {
 		return last, w.err
 	}
+	// missed is why the last question has no answer, and failed that one has failed since the
+	// last state.
+	var missed error
 	for failed := false; ; {
 		state, done, err := ask(ctx)
 		switch {
 		case done:
 			return state, err
 		case ctx.Err() != nil:
-			return last, givenUp(ctx)
+			return last, givenUp(ctx, missed)
 		case err == nil:
-			last, failed = state, false
+			last, missed, failed = state, nil, false
+		case errors.Is(err, ErrCanceled):
+			missed = err
 		case failed || !isRetryable(err):
 			return last, err
 		default:
-			failed = true
+			missed, failed = err, true
 		}
 		timer := time.NewTimer(w.every)
 		select {
 		case <-timer.C:
 		case <-ctx.Done():
 			timer.Stop()
-			return last, givenUp(ctx)
+			return last, givenUp(ctx, missed)
 		}
 	}
 }
@@ -88,11 +97,12 @@ func isRetryable(err error) bool {
 	return errors.As(err, &failure) && failure.Retryable
 }
 
-func givenUp(ctx context.Context) error {
-	return &Error{
-		Code: ErrCanceled, Message: "the waiting was given up, and what was waited for goes on without it",
-		Outcome: OutcomeUnknown, Err: ctx.Err(),
+func givenUp(ctx context.Context, missed error) error {
+	failure := &Error{Code: ErrCanceled, Message: "the waiting was given up before its end was known", Outcome: OutcomeUnknown, Err: ctx.Err()}
+	if missed != nil {
+		failure.Message += "; the last question had no answer: " + missed.Error()
 	}
+	return failure
 }
 
 // ended is the failure of a job. left is what it has left behind.
@@ -195,44 +205,60 @@ func (c *Client) WaitIndex(ctx context.Context, db, repo, table, index string, o
 	return err
 }
 
-// WaitIndexChange waits for the end of a ddl.DropIndex or a ddl.RenameIndex whose answer was
-// lost. The id is the one that was given to its step RequestID.
+// WaitIndexChange waits for the end of a ddl.DropIndex or a ddl.RenameIndex of this user whose
+// answer was lost. The id is the one that was given to its step RequestID.
 //
 // One that has failed is ErrJobFailed with OutcomeUnknown, because both names of an index may
-// be left; the code of Error.Fault says why. ErrNotFound says that the server knows no change
-// with this id: it has never begun, or it was long ago.
+// be left; the code of Error.Fault says why. Without a Fault the server does not know the end:
+// it has begun the change, and no request of this user is at work on it any more. Then the
+// change was refused, for example because there is no such index, or it has stopped half way
+// and is ended by the next start of the server; ddl.ListIndexes shows what the table has.
+//
+// ErrNotFound says that the server knows no change with this id: it has never begun, or it was
+// long ago.
 func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id value.RecordID, options ...WaitOption) error {
+	// idle is the state in which the last question has found the change with nobody at work on it.
+	const never = "never asked"
+	idle := never
 	_, err := Wait(ctx, func(ctx context.Context) (none struct{}, done bool, err error) {
-		for isQuiet := false; ; isQuiet = true {
-			reply, err := c.Do(ctx, admin.DDLOpStatusRequest(db, repo, table, id))
-			if err != nil {
-				return none, false, err
-			}
-			work, err := Decode[receipt.IndexWork](reply)
-			if err != nil {
-				return none, false, err
-			}
-			if work.Status != nil {
-				switch state, fault := indexState(work.Status.State); state {
-				case "succeeded", "succeeded_via_crash_recovery":
-					return none, true, nil
-				case "in_progress":
-					return none, false, nil
-				case "failed":
-					code := Code(text(fault["code"]))
-					failure := ended(OutcomeUnknown, "the change of the index has failed (%s)", string(code))
-					failure.Fault = &Fault{Code: code}
-					return none, true, failure
-				}
-			}
-			if isQuiet {
-				return none, true, lostTrack("the server knows no change of an index of the table %q with the id %s", table, id)
-			}
-			// A change that waits for its turn is not known yet.
-			if isBusy, err := c.isAtWork(ctx, db, "admin:drop_index", "admin:rename_index"); err != nil || isBusy {
-				return none, false, err
-			}
+		reply, err := c.Do(ctx, admin.DDLOpStatusRequest(db, repo, table, id))
+		if err != nil {
+			return none, false, err
 		}
+		work, err := Decode[receipt.IndexWork](reply)
+		if err != nil {
+			return none, false, err
+		}
+		state, fault := "", map[string]any(nil)
+		if work.Status != nil {
+			state, fault = indexState(work.Status.State)
+		}
+		switch state {
+		case "succeeded", "succeeded_via_crash_recovery":
+			return none, true, nil
+		case "failed":
+			code := Code(text(fault["code"]))
+			failure := ended(OutcomeUnknown, "the change of the index has failed (%s)", string(code))
+			failure.Fault = &Fault{Code: code}
+			return none, true, failure
+		}
+		// It may wait for its turn and not be known yet. And it may end between these two
+		// answers: then the state is another one at the next question.
+		isBusy, err := c.isAtWork(ctx, db, "admin:drop_index", "admin:rename_index")
+		switch {
+		case err != nil:
+			return none, false, err
+		case isBusy:
+			idle = never
+			return none, false, nil
+		case idle != state:
+			idle = state
+			return none, false, nil
+		case state == "":
+			return none, true, lostTrack("the server knows no change of an index of the table %q with the id %s", table, id)
+		}
+		return none, true, ended(OutcomeUnknown, "the change of the index has begun, the server knows no end of it, and no request of this user is at work on it any more: "+
+			"it was refused, or it has stopped half way, which the next start of the server ends")
 	}, options...)
 	return err
 }
@@ -278,10 +304,17 @@ func indexState(v any) (state string, fault map[string]any) {
 // also the way to wait until a replica has caught up after ResumeSubscription, or after its
 // first copy was loaded, with the version of the leader at that moment.
 //
-// It is for a superuser. A subscription that is paused is ErrJobFailed, because nothing moves
-// it. ErrResyncRequired says that the replica cannot go on and needs a new first copy, which
-// the administrators of the two hosts make; ReplicaState.LastTerminalReason says why.
+// It is for a superuser. A subscription that is not at work is ErrJobFailed, because nothing
+// moves it before somebody has looked: one that is paused, and one that the server has stopped,
+// for example because the leader has another table of the same name. ErrResyncRequired says that
+// the replica cannot go on and needs a new first copy, which the administrators of the two
+// hosts make. ReplicaState has the SubscriptionState, and StatusMessage or LastTerminalReason
+// say more.
 func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint64, options ...WaitOption) (*receipt.ReplicaState, error) {
+	// The server follows a leader only for what is active. A subscription that is being made is
+	// pending for the time of one write, and stays so when that was interrupted.
+	const active, pending = "active", "pending_durable"
+	wasPending := false
 	return Wait(ctx, func(ctx context.Context) (*receipt.ReplicaState, bool, error) {
 		status, err := Fetch[receipt.Replication](ctx, c, db, admin.ReplicationStatus())
 		if err != nil {
@@ -294,8 +327,10 @@ func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint6
 			if row.RowKind != "repository" || row.Database != db || row.Repo != repo {
 				continue
 			}
-			if reached := unsignedOf(row.UpstreamBookmark); state == nil || reached > has {
-				state, has = row, reached
+			// The version is that of the repository, so it is the same in all of them.
+			has = max(has, unsignedOf(row.UpstreamBookmark))
+			if state == nil || state.SubscriptionState != active && row.SubscriptionState == active {
+				state = row
 			}
 		}
 		switch {
@@ -303,13 +338,22 @@ func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint6
 			return nil, true, lostTrack("no subscription of this server fills the repository %q of the database %q", repo, db)
 		case has >= version:
 			return state, true, nil
-		case state.SubscriptionState == string(ErrResyncRequired):
-			return state, true, &Error{Code: ErrResyncRequired, Outcome: NotApplied, Message: fmt.Sprintf("the replica has stopped at the version %d of its leader "+
-				"and needs a new first copy", has)}
-		case state.SubscriptionState == "paused":
-			return state, true, ended(NotApplied, "the subscription %q is paused at the version %d of its leader", state.Name, has)
+		case state.SubscriptionState == active:
+			wasPending = false
+			return state, false, nil
+		case state.SubscriptionState == pending && !wasPending:
+			wasPending = true
+			return state, false, nil
 		}
-		return state, false, nil
+		stopped := ended(NotApplied, "the subscription %q is %s, so the replica stays at the version %d of its leader", state.Name, state.SubscriptionState, has)
+		if state.SubscriptionState == string(ErrResyncRequired) {
+			stopped.Code = ErrResyncRequired
+			stopped.Message += " until it gets a new first copy"
+		}
+		if why := cmp.Or(state.StatusMessage, state.LastTerminalReason); why != "" {
+			stopped.Message += ": " + why
+		}
+		return state, true, stopped
 	}, options...)
 }
 

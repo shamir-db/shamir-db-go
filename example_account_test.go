@@ -17,7 +17,7 @@ func ExampleClient_ChangePassword() {
 	var client *shamir.Client // of shamir.Open with the old password
 	var old, fresh string     // from the user
 
-	err := client.ChangePassword(context.Background(), old, fresh, shamir.KeepLoginKeys)
+	err := client.ChangePassword(context.Background(), old, fresh, shamir.KeepActiveKeys)
 	var failure *shamir.Error
 	switch {
 	case err == nil:
@@ -27,7 +27,7 @@ func ExampleClient_ChangePassword() {
 	case errors.Is(err, shamir.ErrInvalidPassword):
 		fmt.Println("the new password is too weak:", err)
 	case errors.As(err, &failure) && failure.Outcome == shamir.OutcomeUnknown:
-		fmt.Println("try to log in with the new password, then with the old one")
+		fmt.Println("try to log in with the new password, then with the old one: this client keeps the old one until SetCredentials")
 	default:
 		log.Fatal(err)
 	}

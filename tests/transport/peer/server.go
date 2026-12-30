@@ -556,8 +556,16 @@ func (s *Server) keyLogin(c *Conn, items []any) (*Session, error) {
 	}
 	transcript := login.KeyChallengeTranscript(login.KeyHelloTranscript(hello, challenge, frame.Origin{}, c.Binding), challenge)
 	hash := crypto.SHA256(transcript)
+	var chain any
+	if _, change := s.rotation(public); change != nil {
+		encoded, err := msgpack.Encode(change)
+		if err != nil {
+			return nil, err
+		}
+		chain = encoded
+	}
 	if err := send(c, uint64(0x11), challenge.ConnectionNonce[:], challenge.ServerNonce[:], challenge.ChallengeID[:],
-		challenge.ExpiresAtNS, public[:], challenge.ServerVersion, nil, ed25519.Sign(key, transcript)); err != nil {
+		challenge.ExpiresAtNS, public[:], challenge.ServerVersion, chain, ed25519.Sign(key, transcript)); err != nil {
 		return nil, err
 	}
 	answer, err := receive(c)

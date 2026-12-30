@@ -108,6 +108,7 @@ func TestPauseOfWait(t *testing.T) {
 func TestErrorsWhileWaiting(t *testing.T) {
 	lost := &shamir.Error{Code: shamir.ErrConnection, Message: "lost", Outcome: shamir.NotApplied, Retryable: true}
 	refused := &shamir.Error{Code: shamir.ErrAccessDenied, Message: "refused", Outcome: shamir.NotApplied}
+	late := &shamir.Error{Code: shamir.ErrCanceled, Message: "no connection yet", Outcome: shamir.NotApplied}
 	type turn struct {
 		state string
 		done  bool
@@ -121,6 +122,8 @@ func TestErrorsWhileWaiting(t *testing.T) {
 		"one lost":              {[]turn{{"a", false, nil}, {"", false, lost}, {"b", true, nil}}, "b", nil},
 		"one lost, twice":       {[]turn{{"", false, lost}, {"a", false, nil}, {"", false, lost}, {"b", true, nil}}, "b", nil},
 		"two lost":              {[]turn{{"a", false, nil}, {"", false, lost}, {"", false, lost}, {"b", true, nil}}, "a", lost},
+		"away for long":         {[]turn{{"", false, lost}, {"", false, late}, {"", false, late}, {"", false, late}, {"b", true, nil}}, "b", nil},
+		"away for too long":     {[]turn{{"a", false, nil}, {"", false, lost}, {"", false, late}, {"", false, lost}, {"b", true, nil}}, "a", lost},
 		"a refusal":             {[]turn{{"a", false, nil}, {"", false, refused}, {"b", true, nil}}, "a", refused},
 		"a failure":             {[]turn{{"a", false, nil}, {"b", true, refused}}, "b", refused},
 		"a failure that passes": {[]turn{{"b", true, lost}, {"c", true, nil}}, "b", lost},
@@ -134,6 +137,29 @@ func TestErrorsWhileWaiting(t *testing.T) {
 		if state != test.state || !errors.Is(err, test.err) || (err == nil) != (test.err == nil) {
 			t.Errorf("%s: got %q, %v, want %q, %v", name, state, err, test.state, test.err)
 		}
+	}
+	// Whoever gives up hears why the last question had no answer.
+	ctx, leave := context.WithCancel(patient(t))
+	_, err := shamir.Wait(ctx, func(context.Context) (string, bool, error) {
+		if ctx.Err() == nil {
+			defer leave()
+		}
+		return "", false, late
+	}, often)
+	if failure := wantFailure(t, "a wait that is given up", err, shamir.ErrCanceled, shamir.OutcomeUnknown); strings.Contains(failure.Message, late.Message) {
+		t.Errorf("the first question was cut short, and the error says %v", failure)
+	}
+	asked := 0
+	ctx, leave = context.WithCancel(patient(t))
+	defer leave()
+	_, err = shamir.Wait(ctx, func(context.Context) (string, bool, error) {
+		if asked++; asked == 2 {
+			leave()
+		}
+		return "", false, late
+	}, often)
+	if failure := wantFailure(t, "a wait during an outage", err, shamir.ErrCanceled, shamir.OutcomeUnknown); !strings.Contains(failure.Message, late.Message) {
+		t.Errorf("the error does not say that nobody was there: %v", failure)
 	}
 }
 
@@ -330,20 +356,25 @@ func indexStatus(state any) any {
 }
 
 func TestWaitIndexChange(t *testing.T) {
-	inProgress := indexStatus(uint64(0))
+	inProgress, succeeded := indexStatus(uint64(0)), indexStatus(peer.Tree(1, peer.Tree(0, 5)))
 	quiet, busy := activity(""), activity("", [2]string{"app", "admin:drop_index"})
 	for name, test := range map[string]struct {
 		// states and activities are asked in turn.
 		states, activities []any
-		code               shamir.Code
+		code, fault        shamir.Code
 		asked              int
 	}{
-		"succeeded":                 {[]any{inProgress, indexStatus(peer.Tree(1, peer.Tree(0, 5)))}, []any{errCut}, "", 2},
-		"succeeded after a restart": {[]any{indexStatus(peer.Tree(2, peer.Tree(0, 5)))}, []any{errCut}, "", 1},
-		"not begun yet":             {[]any{indexStatus(nil), indexStatus(peer.Tree(1, peer.Tree(0, 5)))}, []any{busy}, "", 2},
-		"done between":              {[]any{indexStatus(nil), indexStatus(peer.Tree(1, peer.Tree(0, 5)))}, []any{quiet}, "", 2},
-		"failed":                    {[]any{indexStatus(peer.Tree(3, peer.Tree(0, peer.Tree(0, faultUniqueViolation))))}, []any{errCut}, shamir.ErrJobFailed, 1},
-		"not known":                 {[]any{indexStatus(nil)}, []any{quiet}, shamir.ErrNotFound, 2},
+		"succeeded":                 {[]any{inProgress, succeeded}, []any{busy}, "", "", 2},
+		"succeeded after a restart": {[]any{indexStatus(peer.Tree(2, peer.Tree(0, 5)))}, []any{errCut}, "", "", 1},
+		"not begun yet":             {[]any{indexStatus(nil), succeeded}, []any{busy}, "", "", 2},
+		"done between":              {[]any{inProgress, succeeded}, []any{quiet}, "", "", 2},
+		"begun and done between":    {[]any{indexStatus(nil), inProgress, succeeded}, []any{quiet}, "", "", 3},
+		"failed":                    {[]any{indexStatus(peer.Tree(3, peer.Tree(0, peer.Tree(0, faultUniqueViolation))))}, []any{errCut}, shamir.ErrJobFailed, shamir.ErrUniqueViolation, 1},
+		"not known":                 {[]any{indexStatus(nil)}, []any{quiet}, shamir.ErrNotFound, "", 2},
+		// The server writes no end for these (shamir-db, admin_ddl/admin_index_ops.rs).
+		"refused":           {[]any{inProgress}, []any{quiet}, shamir.ErrJobFailed, "", 2},
+		"stopped half way":  {[]any{inProgress}, []any{busy, busy, quiet}, shamir.ErrJobFailed, "", 4},
+		"at work in pauses": {[]any{inProgress, inProgress, inProgress, succeeded}, []any{quiet, busy, quiet}, "", "", 4},
 	} {
 		t.Run(name, func(t *testing.T) {
 			states, activities := scripted(test.states...), scripted(test.activities...)
@@ -362,7 +393,7 @@ func TestWaitIndexChange(t *testing.T) {
 			} else if test.code != "" {
 				wantFailure(t, "the end", err, test.code, shamir.OutcomeUnknown)
 			}
-			if test.code == shamir.ErrJobFailed && !errors.Is(err, shamir.ErrUniqueViolation) {
+			if test.fault != "" && !errors.Is(err, test.fault) {
 				t.Errorf("the error does not say why: %v", err)
 			}
 			if got := states.asked(); got != test.asked {
@@ -380,34 +411,49 @@ func replicated(rows ...any) any {
 		for number := 5; number < 22; number++ {
 			row = append(row, peer.Tree(number, nil)...)
 		}
-		row[9].Value = uint64(rows[i+2].(int))
+		row[5].Value, row[9].Value = "why it is so", uint64(rows[i+2].(int))
 		list = append(list, peer.Tree(0, append(row, peer.Tree(22, 2)...)))
 	}
 	return peer.Batch(peer.Tree(recordReplication, peer.Tree(0, list)))
 }
 
 func TestWaitReplica(t *testing.T) {
+	then := func(states ...any) []any { return states }
 	for name, test := range map[string]struct {
-		last    any
+		then    []any
 		has     uint64
 		code    shamir.Code
 		outcome shamir.Outcome
 	}{
-		"caught up":              {replicated("main", "active", 8), 8, "", 0},
-		"further":                {replicated("main", "active", 9), 9, "", 0},
-		"by one of two":          {replicated("main", "paused", 2, "main", "active", 8), 8, "", 0},
-		"paused":                 {replicated("main", "paused", 7), 7, shamir.ErrJobFailed, shamir.NotApplied},
-		"paused, and far enough": {replicated("main", "paused", 8), 8, "", 0},
-		"stopped":                {replicated("main", "resync_required", 7), 7, shamir.ErrResyncRequired, shamir.NotApplied},
-		"another repository":     {replicated("other", "active", 9), 0, shamir.ErrNotFound, shamir.OutcomeUnknown},
+		"caught up":              {then(replicated("main", "active", 8)), 8, "", 0},
+		"further":                {then(replicated("main", "active", 9)), 9, "", 0},
+		"by the second of two":   {then(replicated("main", "paused", 7, "main", "active", 7), replicated("main", "paused", 8, "main", "active", 8)), 8, "", 0},
+		"paused":                 {then(replicated("main", "paused", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"paused, and far enough": {then(replicated("main", "paused", 8)), 8, "", 0},
+		"a new first copy":       {then(replicated("main", "resync_required", 7)), 7, shamir.ErrResyncRequired, shamir.NotApplied},
+		"another repository":     {then(replicated("other", "active", 9)), 0, shamir.ErrNotFound, shamir.OutcomeUnknown},
+		// The other states in which the server has stopped (shamir-sync, supervisor/start.rs, and
+		// shamir-db, replication_seed/error.rs), and one that nobody knows yet.
+		"another schema":        {then(replicated("main", "schema_refused", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"another table":         {then(replicated("main", "table_replaced", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"two owners":            {then(replicated("main", "duplicate_owner", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"closed":                {then(replicated("main", "reopen_required", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"a wrong first copy":    {then(replicated("main", "seed_wrong_identity", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"a state of the future": {then(replicated("main", "another_state", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
+		"being made":            {then(replicated("main", "pending_durable", 7), replicated("main", "active", 8)), 8, "", 0},
+		"never made":            {then(replicated("main", "pending_durable", 7)), 7, shamir.ErrJobFailed, shamir.NotApplied},
 	} {
 		t.Run(name, func(t *testing.T) {
-			client, _ := startWithKey(t, only(opReplication, scripted(replicated("other", "active", 9, "main", "active", 5), replicated("main", "active", 7), test.last)))
+			states := append(then(replicated("other", "active", 9, "main", "active", 5), replicated("main", "active", 7)), test.then...)
+			client, _ := startWithKey(t, only(opReplication, scripted(states...)))
 			state, err := client.WaitReplica(patient(t), "app", "main", 8, often)
 			if test.code == "" && err != nil {
 				t.Error(err)
 			} else if test.code != "" {
-				wantFailure(t, "the end", err, test.code, test.outcome)
+				failure := wantFailure(t, "the end", err, test.code, test.outcome)
+				if test.code != shamir.ErrNotFound && !strings.Contains(failure.Message, "why it is so") {
+					t.Errorf("the error does not say what the server says: %v", failure)
+				}
 			}
 			has := uint64(0)
 			if state != nil && state.UpstreamBookmark != nil {

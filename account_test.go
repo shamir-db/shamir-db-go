@@ -15,6 +15,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
@@ -29,13 +30,20 @@ const (
 	requestLogout            = 32
 	requestKick              = 33
 
+	replySuperuserSet  = 5
+	replyReplicatorSet = 6
 	replyCancelOutcome = 25
 	replyKeys          = 28
 	replyKeyChallenge  = 29
 	replyKeyAdded      = 30
+	replyKeyRevoked    = 31
 	replySessionsEnded = 32
 
+	// recordValues is what an operation answers with that gives nothing but values.
+	recordValues = 24
+
 	faultAccessDenied     = 3
+	faultValidation       = 6
 	faultPermissionDenied = 79
 )
 
@@ -138,13 +146,13 @@ func TestChangePassword(t *testing.T) {
 	password := shamir.Password(peer.Account, peer.Password)
 	for name, test := range map[string]struct {
 		withKey bool
-		keys    shamir.LoginKeys
+		keys    shamir.ActiveKeys
 		login   []string
 	}{
-		"a password, and the keys stay": {false, shamir.KeepLoginKeys, []string{"password", "password"}},
-		"a password, and the keys end":  {false, shamir.RevokeLoginKeys, []string{"password", "password"}},
-		"a key that stays":              {true, shamir.KeepLoginKeys, []string{"key", "key"}},
-		"a key that ends":               {true, shamir.RevokeLoginKeys, []string{"key", "password"}},
+		"a password, and the keys stay": {false, shamir.KeepActiveKeys, []string{"password", "password"}},
+		"a password, and the keys end":  {false, shamir.RevokeActiveKeys, []string{"password", "password"}},
+		"a key that stays":              {true, shamir.KeepActiveKeys, []string{"key", "key"}},
+		"a key that ends":               {true, shamir.RevokeActiveKeys, []string{"key", "password"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -168,14 +176,59 @@ func TestChangePassword(t *testing.T) {
 	}
 }
 
+// The names of an account are one account in whatever letters, as for the server.
+func TestAccountInOtherLetters(t *testing.T) {
+	server, addr := serve(t, nil)
+	client := open(t, server, strings.Replace(addr, "://", "://Alice@", 1), shamir.Key("ALICE", peer.KeyID, server.Signer()))
+	key := shamir.LoginKey{AuthKey: receipt.AuthKey{ID: peer.KeyID}, Account: peer.Account}
+	if err := client.SetCredentials(key.Credentials()); err != nil {
+		t.Error(err)
+	}
+	wantFailure(t, "another account", client.SetCredentials(shamir.Key("alicia", peer.KeyID, server.Signer())), shamir.ErrInvalid, shamir.NotApplied)
+	if got := client.Session().Account; got != peer.Account {
+		t.Errorf("the session is of %q", got)
+	}
+}
+
+// What the client knows of the server, with a change of its key that is under way.
+func TestSessionOfTheClient(t *testing.T) {
+	server, addr := serve(t, nil)
+	old := shamir.Pin(server.Pin())
+	session := open(t, server, addr, shamir.Key(peer.Account, peer.KeyID, server.Signer())).Session()
+	if session.Account != peer.Account || session.Pin != old || session.Change != nil || session.QueryVersion != 5 || !session.Ends.After(time.Now()) {
+		t.Errorf("the session is %+v", session)
+	}
+
+	server.Rotate(t)
+	present := shamir.Pin(server.Pin())
+	for name, with := range map[string]shamir.Credentials{
+		"a password": shamir.Password(peer.Account, peer.Password),
+		"a key":      shamir.Key(peer.Account, peer.KeyID, server.Signer()),
+	} {
+		for _, pin := range []shamir.Pin{old, present} {
+			client, err := shamir.Open(patient(t), addr, with, shamir.WithPin(pin), shamir.TrustRotation())
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			session := client.Session()
+			if session.Pin != present || session.Change == nil || session.Change.Previous != old || !session.Change.Until.After(time.Now()) {
+				t.Errorf("%s, with the pin %v: the session is %+v", name, pin, session)
+			}
+			if err := client.Close(patient(t)); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+}
+
 // What is refused changes nothing, and the session goes on.
 func TestRefusedChangeOfThePassword(t *testing.T) {
 	server, addr := serve(t, changePassword)
 	client := open(t, server, addr, shamir.Password(peer.Account, peer.Password))
-	const keep = shamir.KeepLoginKeys
+	const keep = shamir.KeepActiveKeys
 	for name, test := range map[string]struct {
 		old, fresh string
-		keys       shamir.LoginKeys
+		keys       shamir.ActiveKeys
 		code       shamir.Code
 	}{
 		"a wrong old password":        {"a wrong passphrase", freshPassword, keep, shamir.ErrAccessDenied},
@@ -220,7 +273,7 @@ func TestLostAnswerToAChangeOfThePassword(t *testing.T) {
 		t.Parallel()
 		server, addr := serve(t, cut(true))
 		client := open(t, server, addr, shamir.Password(peer.Account, peer.Password))
-		if err := client.ChangePassword(patient(t), peer.Password, freshPassword, shamir.KeepLoginKeys); err != nil {
+		if err := client.ChangePassword(patient(t), peer.Password, freshPassword, shamir.KeepActiveKeys); err != nil {
 			t.Error(err)
 		}
 		mustPing(t, client)
@@ -230,7 +283,7 @@ func TestLostAnswerToAChangeOfThePassword(t *testing.T) {
 		t.Parallel()
 		server, addr := serve(t, cut(false))
 		client := open(t, server, addr, shamir.Password(peer.Account, peer.Password))
-		err := client.ChangePassword(patient(t), peer.Password, freshPassword, shamir.KeepLoginKeys)
+		err := client.ChangePassword(patient(t), peer.Password, freshPassword, shamir.KeepActiveKeys)
 		failure := wantFailure(t, "a lost answer", err, shamir.ErrConnection, shamir.OutcomeUnknown)
 		if failure.Retryable || !strings.Contains(failure.Message, "the server has refused the new password since") {
 			t.Errorf("the error does not say what is known: %#v", failure)
@@ -239,6 +292,25 @@ func TestLostAnswerToAChangeOfThePassword(t *testing.T) {
 		mustPing(t, client)
 		wantEvents(t, server, "password", "password refused", "reconnect")
 	})
+}
+
+// With the same password again a login works whether the keys were revoked or not, so it is no
+// proof, and nobody asks for one.
+func TestLostAnswerWithTheSamePassword(t *testing.T) {
+	server, addr := serve(t, func(a *peer.Asked) (any, error) {
+		if a.Kind != requestPasswordVerify {
+			return changePassword(a)
+		}
+		return nil, errCut
+	})
+	client := open(t, server, addr, shamir.Password(peer.Account, peer.Password))
+	err := client.ChangePassword(patient(t), peer.Password, peer.Password, shamir.RevokeActiveKeys)
+	if failure := wantFailure(t, "a lost answer", err, shamir.ErrConnection, shamir.OutcomeUnknown); !strings.Contains(failure.Message, "call it again") {
+		t.Errorf("the error does not say what to do: %v", failure)
+	}
+	wantEvents(t, server, "password")
+	mustPing(t, client)
+	wantEvents(t, server, "password", "reconnect")
 }
 
 // The answer comes when nobody waits for it any more. The client logs in with the new password
@@ -259,7 +331,7 @@ func TestLateAnswerToAChangeOfThePassword(t *testing.T) {
 	defer leave()
 	failed := make(chan error, 1)
 	go func() {
-		failed <- client.ChangePassword(ctx, peer.Password, freshPassword, shamir.KeepLoginKeys)
+		failed <- client.ChangePassword(ctx, peer.Password, freshPassword, shamir.KeepActiveKeys)
 	}()
 	peer.Soon(t, "the change at the server", reached)
 	leave()
@@ -275,10 +347,11 @@ func TestLateAnswerToAChangeOfThePassword(t *testing.T) {
 // keyring plays the login keys of the server. It has one place, for the key of peer.Server.
 type keyring struct {
 	pin identity.Pin
-	// nonce is that of the challenge, lost cuts the connection behind the enrollment, and
-	// refuse is a fault for every request.
+	// nonce is that of the challenge, lost cuts the connection behind the enrollment, full
+	// takes no further key, and refuse is a fault for every request.
 	nonce  []byte
 	lost   bool
+	full   bool
 	refuse int
 
 	mu     sync.Mutex
@@ -312,6 +385,9 @@ func (k *keyring) answer(a *peer.Asked) (any, error) {
 	case requestBeginKey:
 		label, _ := peer.Member(a.Members, 3).(string)
 		k.asked = append(k.asked, "begin "+label+" for "+owner)
+		if k.full {
+			return peer.Refusal(faultValidation), nil
+		}
 		k.public, k.view = public, keyView(peer.KeyID, public, label, nil)
 		return peer.Tree(replyKeyChallenge, peer.Tree(0, challengeID, 1, k.nonce, 2, ends)), nil
 	case requestAddKey:
@@ -429,6 +505,31 @@ func TestLostAnswerToAnEnrollment(t *testing.T) {
 	keys.wantAsked(t, "begin laptop for alice", "add for alice", "list of alice")
 }
 
+// The account has all the keys that it may have. Whoever asks once more for one of them gets
+// it, and another one is refused.
+func TestEnrollmentInAFullAccount(t *testing.T) {
+	client, server, keys := startKeyring(t, nil)
+	first, err := client.EnrollKey(patient(t), server.Signer(), "laptop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys.mu.Lock()
+	keys.full = true
+	keys.mu.Unlock()
+	if again, err := client.EnrollKey(patient(t), server.Signer(), "laptop"); err != nil || again.ID != first.ID || again.Account != first.Account {
+		t.Errorf("the same key again is %v, %v, want %v", again, err, first)
+	}
+	other, _, err := shamir.GenerateSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.EnrollKey(patient(t), other, "")
+	if failure := wantFailure(t, "a key too many", err, shamir.ErrValidation, shamir.NotApplied); !strings.Contains(failure.Message, "has 8 of them") {
+		t.Errorf("the error does not help: %v", failure)
+	}
+	keys.wantAsked(t, "begin laptop for alice", "add for alice", "begin laptop for alice", "list of alice", "begin  for alice", "list of alice")
+}
+
 func TestRefusedEnrollment(t *testing.T) {
 	client, server, keys := startKeyring(t, nil)
 	signer := &asSigner{Signer: server.Signer()}
@@ -526,6 +627,102 @@ func TestOwnSessionThatIsEnded(t *testing.T) {
 		t.Error(err)
 	}
 	wantEvents(t, server, append(want, "logout")...)
+}
+
+// logins are the events without the tries to continue a session that is over.
+func logins(server *peer.Server) []string {
+	return slices.DeleteFunc(server.Events(), func(event string) bool { return event == "reconnect refused" })
+}
+
+// These requests end the session of the client or leave it, and the reply does not say which.
+// The client finds out before anything else goes over the connection.
+func TestSessionThatMayHaveEnded(t *testing.T) {
+	values := func(values ...any) any { return peer.Batch(peer.Tree(recordValues, peer.Tree(0, values))) }
+	do := func(request func(user string) shamir.Request) func(*shamir.Client, string) error {
+		return func(client *shamir.Client, user string) error {
+			_, err := client.Do(patient(t), request(user))
+			return err
+		}
+	}
+	run := func(operation func(user string) query.Operation) func(*shamir.Client, string) error {
+		return func(client *shamir.Client, user string) error {
+			_, err := client.Run(patient(t), "app", operation(user))
+			return err
+		}
+	}
+	for name, test := range map[string]struct {
+		send  func(client *shamir.Client, user string) error
+		reply any
+	}{
+		"a revoked key": {do(func(user string) shamir.Request { return admin.RevokeAuthKeyRequest(peer.KeyID, admin.ForUser(user)) }),
+			peer.Tree(replyKeyRevoked, peer.Tree(0, peer.KeyID))},
+		"a session by its number": {do(func(user string) shamir.Request { return admin.KickSessionRequest(user, 7).Confirm() }), ended(1)},
+		"the right of a superuser": {do(func(user string) shamir.Request { return admin.GrantSuperuserRequest(user).Confirm() }),
+			peer.Tree(replySuperuserSet, peer.Tree(0, "somebody", 1, true))},
+		"the right of a replicator": {do(func(user string) shamir.Request { return admin.RevokeReplicatorRequest(user).Confirm() }),
+			peer.Tree(replyReplicatorSet, peer.Tree(0, "somebody", 1, false))},
+		"a role":         {run(func(user string) query.Operation { return admin.GrantRole("writer", user).Confirm() }), values("writer", "somebody")},
+		"a role less":    {run(func(user string) query.Operation { return admin.RevokeRole("writer", user).Confirm() }), values("writer", "somebody")},
+		"a dropped user": {run(func(user string) query.Operation { return admin.DropUser(user).Confirm() }), values("somebody", true)},
+	} {
+		for _, way := range []struct {
+			name, user string
+			ends       bool
+			logins     []string
+		}{
+			{"the own session", "ALICE", true, []string{"key", "key"}},
+			{"another session", "Alice", false, []string{"key"}},
+			{"another user", "bob", false, []string{"key"}},
+		} {
+			t.Run(name+", "+way.name, func(t *testing.T) {
+				t.Parallel()
+				client, server := startWithKey(t, func(a *peer.Asked) (any, error) {
+					if way.ends {
+						return nil, a.Last(test.reply)
+					}
+					return test.reply, nil
+				})
+				if err := test.send(client, way.user); err != nil {
+					t.Fatal(err)
+				}
+				mustPing(t, client)
+				if got := logins(server); !slices.Equal(got, way.logins) {
+					t.Errorf("the server saw %q, want %q", got, way.logins)
+				}
+			})
+		}
+	}
+}
+
+// While the client finds out, others wait, and go over the next session.
+func TestRequestBesideAnUnsureSession(t *testing.T) {
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	client, server := startWithKey(t, func(a *peer.Asked) (any, error) {
+		return nil, a.Last(peer.Tree(replyKeyRevoked, peer.Tree(0, peer.KeyID)), func() {
+			// The ping is here, and nothing else.
+			reached <- struct{}{}
+			peer.Held(release)
+		})
+	})
+	ends := make(chan error, 2)
+	go func() {
+		_, err := client.Do(patient(t), admin.RevokeAuthKeyRequest(peer.KeyID))
+		ends <- err
+	}()
+	peer.Soon(t, "the ping", reached)
+	go func() { ends <- client.Ping(patient(t)) }()
+	gaveUp, leave := context.WithCancel(context.Background())
+	leave()
+	wantFailure(t, "a request that does not wait", client.Ping(gaveUp), shamir.ErrCanceled, shamir.NotApplied)
+	close(release)
+	for range 2 {
+		if err := peer.Soon(t, "the end of a request", ends); err != nil {
+			t.Error(err)
+		}
+	}
+	if got, want := logins(server), []string{"key", "key"}; !slices.Equal(got, want) {
+		t.Errorf("the server saw %q, want %q", got, want)
+	}
 }
 
 // The server answers what it has taken before the end of the session.

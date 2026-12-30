@@ -1,4 +1,17 @@
-package migration
+// Package migrate brings a database to the state that a program needs: it applies the
+// migrations of package migration that the database does not have.
+//
+//	var schema = migrate.NewSet(
+//		migration.New("users", 1, "the accounts", ddl.CreateTable("users")),
+//		migration.New("orders", 2, "", ddl.CreateTable("orders")),
+//	)
+//
+//	_, err := schema.Up(ctx, client, "shop")
+//
+// Up belongs into the start of a program, in every copy of it. It waits for other programs that
+// do the same, takes up what was interrupted, and finds out what has become of a migration
+// whose answer was lost. Status and Plan tell what it would do.
+package migrate
 
 import (
 	"bytes"
@@ -9,6 +22,7 @@ import (
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -27,6 +41,10 @@ const (
 	// ErrAhead: the database has more migrations than the Set, so this program is older than
 	// the last one that was started. Whether it can work all the same only its author knows.
 	ErrAhead shamir.Code = "schema_migration_ahead"
+	// ErrReadReplica: the server is a read replica, which gets the tables of its leader with
+	// everything else and has no journal of migrations to show. No method works there: a
+	// program that may be connected to one lets the leader do this, and goes on with this error.
+	ErrReadReplica shamir.Code = "schema_migration_follower_read_only"
 	// ErrInProgress: another program applies a migration now. Set.Up waits for it.
 	ErrInProgress shamir.Code = "schema_migration_in_progress"
 	// ErrInDoubt: a migration has stopped half way, and the database takes no writes. Set.Up
@@ -35,10 +53,11 @@ const (
 )
 
 // Set are all migrations of a program in their order. It does not change, so it may be a
-// variable of the program, and several goroutines may use it.
+// variable of the program, and several goroutines may use it. NewSet makes one: the zero value
+// is a mistake, so that a Set nobody has filled does not pass for a database that is up to date.
 type Set struct {
-	held form.Hidden[[]Migration]
-	sums []Checksum
+	held form.Hidden[[]migration.Migration]
+	sums []migration.Checksum
 	err  error
 }
 
@@ -46,13 +65,20 @@ type Set struct {
 // Only when every database of the program has the older ones may they be left out: then it is
 // the first that is still there.
 //
+// NewSet() without any is a Set on purpose, for a program that has none yet.
+//
+// A migration that another client of ShamirDB has applied has another checksum here when that
+// client has left out the tokenizer of a full-text index, the metric of a vector index or the
+// language of a source, which this module always writes. Such a database is ErrChanged for ever:
+// leave this migration and those before it out of the Set.
+//
 // A mistake comes back from every method; Check finds it in a test of the program.
-func NewSet(migrations ...Migration) Set {
-	s := Set{held: form.Hide(slices.Clone(migrations)), sums: make([]Checksum, len(migrations))}
+func NewSet(migrations ...migration.Migration) Set {
+	s := Set{held: form.Hide(slices.Clone(migrations)), sums: make([]migration.Checksum, len(migrations))}
 	ids := map[string]bool{}
 	for i, m := range migrations {
 		sum, err := m.Checksum()
-		id, ordinal := m.held.Get().ID, m.held.Get().Ordinal
+		id, ordinal := m.ID(), m.Ordinal()
 		reason := ""
 		var mistake *query.Error
 		switch {
@@ -63,8 +89,8 @@ func NewSet(migrations ...Migration) Set {
 				s.err = &query.Error{Place: place, Reason: mistake.Reason}
 			}
 			return s
-		case i > 0 && ordinal != migrations[i-1].held.Get().Ordinal+1:
-			reason = fmt.Sprintf("it is number %d and stands behind number %d: the numbers have no gaps", ordinal, migrations[i-1].held.Get().Ordinal)
+		case i > 0 && ordinal != migrations[i-1].Ordinal()+1:
+			reason = fmt.Sprintf("it is number %d and stands behind number %d: the numbers have no gaps", ordinal, migrations[i-1].Ordinal())
 		case ids[id]:
 			reason = "another one has the same id"
 		}
@@ -79,20 +105,25 @@ func NewSet(migrations ...Migration) Set {
 
 // Check gives the first mistake in the migrations, a *query.Error, without a server. What only
 // a database can tell, for example whether a table is there, is for Plan.
-func (s Set) Check() error { return s.err }
+func (s Set) Check() error {
+	if s.held.IsEmpty() {
+		return &query.Error{Reason: "nobody has made this Set: NewSet does, also one without migrations"}
+	}
+	return s.err
+}
 
 // Format shows how many migrations there are, and none of their values.
 func (s Set) Format(state fmt.State, _ rune) {
-	form.Show(state, "migration.Set", fmt.Sprintf("%d migrations", len(s.migrations())))
+	form.Show(state, "migrate.Set", fmt.Sprintf("%d migrations", len(s.migrations())))
 }
 
-func (s Set) migrations() []Migration { return s.held.Get() }
+func (s Set) migrations() []migration.Migration { return s.held.Get() }
 
 // after are the migrations behind this number, in their order.
-func (s Set) after(ordinal uint64) []Migration {
+func (s Set) after(ordinal uint64) []migration.Migration {
 	all := s.migrations()
 	for i, m := range all {
-		if m.held.Get().Ordinal > ordinal {
+		if m.Ordinal() > ordinal {
 			return all[i:]
 		}
 	}
@@ -100,13 +131,13 @@ func (s Set) after(ordinal uint64) []Migration {
 }
 
 // number gives the migration of this number, if the Set has it.
-func (s Set) number(ordinal uint64) (Migration, bool) {
+func (s Set) number(ordinal uint64) (migration.Migration, bool) {
 	for _, m := range s.migrations() {
-		if m.held.Get().Ordinal == ordinal {
+		if m.Ordinal() == ordinal {
 			return m, true
 		}
 	}
-	return Migration{}, false
+	return migration.Migration{}, false
 }
 
 // State is what a database has of a Set.
@@ -116,7 +147,7 @@ type State struct {
 	// Applied are the migrations that the database has, in their order.
 	Applied []receipt.AppliedMigration
 	// Pending are those of the Set that it does not have.
-	Pending []Migration
+	Pending []migration.Migration
 	// AtWork is a migration that has begun and not ended, nil for none.
 	AtWork *receipt.MigrationAtWork
 	// Running: a program applies a migration now. When something is AtWork and nothing is
@@ -129,8 +160,8 @@ type State struct {
 // the error is ErrChanged, ErrGap or ErrAhead, and State is there all the same. The user needs
 // the right to read the database.
 func (s Set) Status(ctx context.Context, client *shamir.Client, db string) (*State, error) {
-	if s.err != nil {
-		return nil, invalid(s.err)
+	if err := s.Check(); err != nil {
+		return nil, invalid(err)
 	}
 	j, err := readJournal(ctx, client, db)
 	if err != nil {
@@ -139,12 +170,15 @@ func (s Set) Status(ctx context.Context, client *shamir.Client, db string) (*Sta
 	return j.state(s), s.fits(j)
 }
 
-// Plan tells what the next migration of the Set would do, and does nothing. It is nil when the
-// database has all of them. The server refuses here what it would refuse in Up too, as far as
-// it can tell that before the steps run. The user needs the right to manage the database.
+// Plan tells what the next migration of the Set would do, and does none of it. It is nil when
+// the database has all of them. The server refuses here what it would refuse in Up too, as far
+// as it can tell that before the steps run. The user needs the right to manage the database.
+//
+// One thing stays: the names of the fields in the steps are registered in their repositories,
+// as with every request that writes to a field. That changes no record and no table.
 func (s Set) Plan(ctx context.Context, client *shamir.Client, db string) (*receipt.MigrationPlan, error) {
-	if s.err != nil {
-		return nil, invalid(s.err)
+	if err := s.Check(); err != nil {
+		return nil, invalid(err)
 	}
 	j, err := readJournal(ctx, client, db)
 	if err != nil {
@@ -161,7 +195,7 @@ func (s Set) Plan(ctx context.Context, client *shamir.Client, db string) (*recei
 	if len(pending) == 0 {
 		return nil, nil
 	}
-	plan, err := shamir.Fetch[receipt.MigrationPlan](ctx, client, db, Plan(j.database, j.head(j.LastAppliedOrdinal), pending...))
+	plan, err := shamir.Fetch[receipt.MigrationPlan](ctx, client, db, migration.Plan(j.database, j.head(j.LastAppliedOrdinal), pending...))
 	if err != nil {
 		return nil, placed(pending[0], err)
 	}
@@ -184,6 +218,9 @@ func readJournal(ctx context.Context, client *shamir.Client, db string) (*journa
 	return askJournal(ctx, client, db, first.database)
 }
 
+// protocolVersion is that of the requests of package migration.
+const protocolVersion = 1
+
 const (
 	identityMismatch    = "schema_migration_identity_mismatch"
 	predecessorMismatch = "schema_migration_predecessor_mismatch"
@@ -194,7 +231,7 @@ const (
 )
 
 func askJournal(ctx context.Context, client *shamir.Client, db string, database value.RecordID) (*journal, error) {
-	status, err := shamir.Fetch[receipt.MigrationStatus](ctx, client, db, Status(database))
+	status, err := shamir.Fetch[receipt.MigrationStatus](ctx, client, db, migration.Status(database))
 	if err != nil {
 		return nil, err
 	}
@@ -213,12 +250,12 @@ func (j *journal) state(s Set) *State {
 }
 
 // head is the head of the database when it had only this many migrations.
-func (j *journal) head(ordinal uint64) Head {
+func (j *journal) head(ordinal uint64) migration.Head {
 	if ordinal == 0 {
-		return NoneApplied()
+		return migration.NoneApplied()
 	}
 	last := j.Applied[ordinal-1]
-	return LastApplied(last.ID, last.Ordinal, Checksum(last.Checksum))
+	return migration.LastApplied(last.ID, last.Ordinal, migration.Checksum(last.Checksum))
 }
 
 // fits compares the migrations of a database with those of the Set. First the answer itself has
@@ -228,7 +265,7 @@ func (s Set) fits(j *journal) error {
 		return &shamir.Error{Code: identityMismatch, Message: "the database was replaced by another one of the same name", Outcome: shamir.NotApplied}
 	}
 	for i, applied := range j.Applied {
-		if applied.Ordinal != uint64(i)+1 || len(applied.Checksum) != len(Checksum{}) {
+		if applied.Ordinal != uint64(i)+1 || len(applied.Checksum) != len(migration.Checksum{}) {
 			return contradiction("the journal of the database lacks the migration number %d", i+1)
 		}
 	}
@@ -247,14 +284,13 @@ func (s Set) fits(j *journal) error {
 	}
 	all := s.migrations()
 	for i, m := range all {
-		made := m.held.Get()
-		if made.Ordinal > j.LastAppliedOrdinal {
+		if m.Ordinal() > j.LastAppliedOrdinal {
 			break
 		}
-		switch applied := j.Applied[made.Ordinal-1]; {
-		case applied.ID != made.ID:
+		switch applied := j.Applied[m.Ordinal()-1]; {
+		case applied.ID != m.ID():
 			return placed(m, &shamir.Error{Code: ErrChanged, Outcome: shamir.NotApplied,
-				Message: fmt.Sprintf("the database has another migration number %d: %q", made.Ordinal, applied.ID)})
+				Message: fmt.Sprintf("the database has another migration number %d: %q", m.Ordinal(), applied.ID)})
 		case !bytes.Equal(applied.Checksum, s.sums[i][:]):
 			return placed(m, &shamir.Error{Code: ErrChanged, Outcome: shamir.NotApplied,
 				Message: "the database has applied this migration with another content: put it back as it was, and write a further one"})
@@ -262,12 +298,12 @@ func (s Set) fits(j *journal) error {
 	}
 	has := j.LastAppliedOrdinal
 	switch {
-	case len(all) == 0 && has > 0, len(all) > 0 && all[len(all)-1].held.Get().Ordinal < has:
+	case len(all) == 0 && has > 0, len(all) > 0 && all[len(all)-1].Ordinal() < has:
 		return &shamir.Error{Code: ErrAhead, Outcome: shamir.NotApplied, Message: fmt.Sprintf("the database has %d migrations, more than this program knows: "+
 			"a newer version of it was started before", has)}
-	case len(all) > 0 && all[0].held.Get().Ordinal > has+1:
+	case len(all) > 0 && all[0].Ordinal() > has+1:
 		return &shamir.Error{Code: ErrGap, Outcome: shamir.NotApplied, Message: fmt.Sprintf("the database has the migrations up to number %d, and the first one here is number %d: "+
-			"those between are missing", has, all[0].held.Get().Ordinal)}
+			"those between are missing", has, all[0].Ordinal())}
 	}
 	return nil
 }
@@ -288,10 +324,10 @@ func invalid(err error) error {
 }
 
 // placed says of which migration an error is.
-func placed(m Migration, err error) error {
+func placed(m migration.Migration, err error) error {
 	var failure *shamir.Error
 	if errors.As(err, &failure) {
-		place := form.Quote("migration", m.held.Get().ID)
+		place := form.Quote("migration", m.ID())
 		if failure.Code == shamir.ErrInvalid && failure.Place != "" {
 			// It leads to the step.
 			place += ": " + failure.Place

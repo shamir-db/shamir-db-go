@@ -64,6 +64,16 @@ func CheckPin(step string, key [32]byte, chain *frame.Rotation, trust Trust, now
 	return &fault.Rotation{PreviousPin: *trust.Pin, NewPin: pin, UntilNS: chain.UntilNS}, nil
 }
 
+// UnderWay is the change of the server's key that a challenge tells of, nil when there is none or
+// the old key has not signed it for this moment. key is the present one, which the server has
+// proved. It is for people who keep pins: what is accepted, CheckPin decides.
+func UnderWay(key [32]byte, chain *frame.Rotation, nowNS uint64) *fault.Rotation {
+	if chain == nil || !verifyRotation(*chain, key) || !openOverlap(chain.UntilNS, nowNS) {
+		return nil
+	}
+	return &fault.Rotation{PreviousPin: PinOf(chain.PreviousKey), NewPin: PinOf(key), UntilNS: chain.UntilNS}
+}
+
 // CheckFinal verifies the server's signature in auth_ok. challengeKey is the
 // key of the challenge: the server may not change it within a login.
 func CheckFinal(ok frame.AuthOK, transcript []byte, challengeKey [32]byte) error {

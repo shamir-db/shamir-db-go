@@ -70,7 +70,7 @@ copy of it: one of them applies what the database lacks, the others wait, and a 
 was interrupted is taken up again.
 
 ```go
-var schema = migration.NewSet(
+var schema = migrate.NewSet(
 	migration.New("users", 1, "the accounts",
 		ddl.CreateTable("users"),
 		ddl.CreateIndex("users", "by_email", ddl.Unique(query.Field("email")))),
@@ -85,7 +85,7 @@ if _, err := schema.Up(ctx, client, "app"); err != nil {
 A new password, and a login key for a program that keeps no password:
 
 ```go
-err = client.ChangePassword(ctx, old, fresh, shamir.KeepLoginKeys)
+err = client.ChangePassword(ctx, old, fresh, shamir.KeepActiveKeys)
 
 signer, seed, err := shamir.GenerateSigner()
 if err != nil {
@@ -116,7 +116,8 @@ backup, err := client.WaitBackup(ctx, "app", started.Payload.ID)
 | `query` | builders of reads, filters, expressions, writes, calls, batches, cursors and subscriptions |
 | `ddl` | builders of databases, repositories, tables, indexes, schema rules, history, functions and validators |
 | `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys and sessions |
-| `migration` | the migrations of an application: builders, checksums, and what applies them at the start of a program |
+| `migration` | builders of the migrations of an application, with their checksums |
+| `migrate` | what applies them at the start of a program, and compares a database with them |
 | `receipt` | the answers of administrative operations as Go types |
 | `value` | record ids, exact decimals and other values that Go has no type for |
 

@@ -170,6 +170,13 @@ func (x *Exchange) DoEnding(ctx context.Context, l *link.Link, body []byte, ends
 	return reply, x.explain(l, err)
 }
 
+// DoDoubting is Do for a request that may end the session without a word about it, see
+// link.Link.DoDoubting.
+func (x *Exchange) DoDoubting(ctx context.Context, l *link.Link, body []byte, doubts func(reply []byte) bool) ([]byte, error) {
+	reply, err := l.DoDoubting(ctx, body, bytes.Clone(x.config.Ping), doubts)
+	return reply, x.explain(l, err)
+}
+
 // Subscribe is Do for a request that subscribes. The pushes of l are kept from now on, also
 // before the reply is read: with the reply comes settle, to be called when every granted
 // subscription was taken from Pushes. When ctx ends before the reply is there, late gets it
@@ -199,8 +206,11 @@ func (x *Exchange) wasSilent(l *link.Link) bool {
 	return x.silent == l
 }
 
-// SetCredentials replaces the credentials for the next login.
-func (x *Exchange) SetCredentials(with link.Credentials) error { return x.keeper.SetCredentials(with) }
+// SetCredentials replaces the credentials for the next login. former clears those from before,
+// see keeper.Keeper.SetCredentials.
+func (x *Exchange) SetCredentials(with link.Credentials, former ...func()) error {
+	return x.keeper.SetCredentials(with, former...)
+}
 
 // Try asks the server whether it takes these credentials, see keeper.Keeper.Try.
 func (x *Exchange) Try(ctx context.Context, with link.Credentials) error {

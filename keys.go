@@ -10,10 +10,13 @@ import (
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
 	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
+	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/session/account"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
+	"github.com/shamir-db/shamir-db-go/internal/session/login"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/receipt"
 )
 
@@ -65,7 +68,8 @@ func (k LoginKey) Format(state fmt.State, _ rune) {
 // client for it. An account has 8 keys in use at most.
 //
 // To enroll a key twice does no more than once, so the call can be repeated when the error has
-// OutcomeUnknown. admin.ListAuthKeysRequest and admin.RevokeAuthKeyRequest are for Client.Do.
+// OutcomeUnknown, also when the key is the last one that the account may have.
+// admin.ListAuthKeysRequest and admin.RevokeAuthKeyRequest are for Client.Do.
 func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, options ...admin.KeyOption) (*LoginKey, error) {
 	if signer == nil {
 		return nil, invalid("the login key is missing: GenerateSigner makes one", nil)
@@ -77,16 +81,24 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 	}
 	begun, err := c.run(ctx, begin, naming.Values)
 	if err != nil {
+		if errors.Is(err, ErrValidation) && ctx.Err() == nil {
+			// The account has all the keys that it may have. An earlier call that lost its answer
+			// may have enrolled this one as the last of them.
+			if key := c.enrolled(ctx, begun.link, begin, signer, options); key != nil {
+				return key, nil
+			}
+		}
 		return nil, aboutKeys(storesNothing(err))
 	}
 	// The pin of the server and the account are those of the session, never of the reply.
 	session := begun.link.Session()
-	owner := session.Account()
+	owner, err := ownerOf(begin, session)
+	if err != nil {
+		return nil, failed(err, outcome.Effects{}, NotApplied)
+	}
 	enrollment, err := session.EnrollOwnKey()
-	if user, isOther := tree.TextOf(begin.Get("for_user")); isOther && err == nil {
-		if owner, err = account.Normalize(user); err == nil {
-			enrollment, err = session.EnrollKeyFor(user)
-		}
+	if user, isOther := tree.TextOf(begin.Get("for_user")); isOther {
+		enrollment, err = session.EnrollKeyFor(user)
 	}
 	if err != nil {
 		return nil, failed(err, outcome.Effects{}, NotApplied)
@@ -110,8 +122,8 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 		var failure *Error
 		if errors.As(err, &failure) && failure.Outcome == OutcomeUnknown && ctx.Err() == nil {
 			// The list tells, and nothing else can have this key.
-			if key := c.enrolled(ctx, public, options); key != nil {
-				return &LoginKey{AuthKey: *key, Account: owner, signer: signer}, nil
+			if key := c.enrolled(ctx, begun.link, begin, signer, options); key != nil {
+				return key, nil
 			}
 		}
 		return nil, aboutKeys(err)
@@ -123,8 +135,25 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 	return &LoginKey{AuthKey: key.Key, Account: owner, signer: signer}, nil
 }
 
-// enrolled looks for a login key that is in use, and gives nil when it is not found.
-func (c *Client) enrolled(ctx context.Context, public [32]byte, options []admin.KeyOption) *receipt.AuthKey {
+// ownerOf is the account that a request about login keys is about.
+func ownerOf(request *named.Request, session *login.Session) (string, error) {
+	if user, isOther := tree.TextOf(request.Get("for_user")); isOther {
+		return account.Normalize(user)
+	}
+	return session.Account(), nil
+}
+
+// enrolled looks for the key among those in use that the account of begin has, and gives nil
+// when it is not found.
+func (c *Client) enrolled(ctx context.Context, l *link.Link, begin *named.Request, signer Signer, options []admin.KeyOption) *LoginKey {
+	if l == nil {
+		return nil
+	}
+	owner, err := ownerOf(begin, l.Session())
+	if err != nil {
+		return nil
+	}
+	public := signer.PublicKey()
 	reply, err := c.Do(ctx, admin.ListAuthKeysRequest(options...))
 	if err != nil {
 		return nil
@@ -133,9 +162,9 @@ func (c *Client) enrolled(ctx context.Context, public [32]byte, options []admin.
 	if err != nil {
 		return nil
 	}
-	for i := range list.Keys {
-		if key := &list.Keys[i]; key.RevokedAt == nil && bytes.Equal(key.PublicKey, public[:]) {
-			return key
+	for _, key := range list.Keys {
+		if key.RevokedAt == nil && bytes.Equal(key.PublicKey, public[:]) {
+			return &LoginKey{AuthKey: key, Account: owner, signer: signer}
 		}
 	}
 	return nil
@@ -144,9 +173,15 @@ func (c *Client) enrolled(ctx context.Context, public [32]byte, options []admin.
 // aboutKeys says what may stand behind a refusal, which the server does not say.
 func aboutKeys(err error) error {
 	var failure *Error
-	if errors.As(err, &failure) && failure.Code == ErrPermissionDenied {
+	if !errors.As(err, &failure) {
+		return err
+	}
+	switch failure.Code {
+	case ErrPermissionDenied:
 		failure.Message += ": the login of this session is older than five minutes, so another client is needed for this, " +
 			"or the key is for another user and this one is no superuser"
+	case ErrValidation:
+		failure.Message += "; for a login key it is mostly that the account has 8 of them in use already, which is the most"
 	}
 	return err
 }
