@@ -38,6 +38,8 @@ type Names interface {
 }
 
 // NeverIssued is the id that no dictionary gives: a name nobody has written, in a read.
+// Further such names of a repository count down from it; the server keeps the upper half
+// of the ids for them.
 const NeverIssued = math.MaxUint64
 
 const (

@@ -155,11 +155,6 @@ func TestNamesWithoutIDs(t *testing.T) {
 			"a cursor without a dictionary", `{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": ["second", "t"]}, "page_size": 5}`,
 			only("main", nil), "$.scopes", `repository "second" has no dictionary to declare`,
 		},
-		{
-			// Both would get the one id that matches nothing.
-			"two unknown names in one map", entryOf(`{"from": "t", "pagination": {"mode": "After", "key": [{"known": 1, "x": 1, "y": 2}]}}`),
-			only("main", map[string]uint64{"known": 1}), "$.batch.queries.a.pagination.key[0].y", `the fields "x" and "y"`,
-		},
 	} {
 		_, err := parse(t, test.text).Encode(test.names)
 		var refused *named.Error
@@ -317,6 +312,17 @@ func TestUnknownNameOfAReadMatchesNothing(t *testing.T) {
 	}
 	if render(queries) != render(want) {
 		t.Errorf("got %s, want %s", render(queries), render(want))
+	}
+}
+
+// One id for both would be one grouping key twice, and the server refuses that.
+func TestUnknownNamesOfAReadHaveDifferentIDs(t *testing.T) {
+	text := entryOf(`{"from": "t", "group_by": {"fields": [["x"], ["y"]]}}`)
+	queries, _ := queriesOf(t, encode(t, text, named.Names{"main": {}}))
+	for _, id := range []string{"18446744073709551615", "18446744073709551614"} {
+		if got := render(queries); !strings.Contains(got, id) {
+			t.Errorf("%s is not in %s", id, got)
+		}
 	}
 }
 

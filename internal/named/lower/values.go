@@ -427,19 +427,11 @@ func (w *walk) operand(node any, m tree.Members, at *tree.Place, in scope) (any,
 // fields lowers a map: its names are field names.
 func (w *walk) fields(m tree.Members, written bool, at *tree.Place, in scope) (any, error) {
 	entries := make(msgpack.Map, 0, m.Len())
-	unknown, hasUnknown := "", false
 	for name, node := range m.All() {
 		at := at.Key(name)
 		id, err := w.field(name, at, in)
 		if err != nil {
 			return nil, err
-		}
-		if id == NeverIssued {
-			if hasUnknown {
-				// Both would have the one id that matches nothing.
-				return nil, at.Fail(tree.KindName, "nobody has written the fields %s and %s: only one of a map may be unknown", tree.Quote(unknown), tree.Quote(name))
-			}
-			unknown, hasUnknown = name, true
 		}
 		lowered, err := w.data(node, written, at, in)
 		if err != nil {

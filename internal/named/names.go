@@ -49,10 +49,19 @@ type Dictionary struct {
 }
 
 // lookup answers the walk from what the caller has found.
-type lookup Names
+type lookup struct {
+	names Names
+	// absent numbers the names without an id: with one id for two of them the server
+	// would find a column or a key twice.
+	absent collector
+}
 
-func (names lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, error) {
-	dictionary, known := names[repo]
+func newLookup(names Names) *lookup {
+	return &lookup{names: names, absent: collector{repos: map[string]*asked{}}}
+}
+
+func (l *lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, error) {
+	dictionary, known := l.names[repo]
 	if !known {
 		return 0, at.Fail(tree.KindName, "repository %s has no dictionary, so its field names have no ids", tree.Quote(repo))
 	}
@@ -63,15 +72,15 @@ func (names lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, e
 	case known:
 		return id, nil
 	case use == Read:
-		return lower.NeverIssued, nil
+		return lower.NeverIssued - (l.absent.remember(repo, name, use) - 1), nil
 	}
 	return 0, at.Fail(tree.KindName, "field %s of repository %s is not registered", tree.Quote(name), tree.Quote(repo))
 }
 
-func (names lookup) Note(string, string, Use) {}
+func (l *lookup) Note(string, string, Use) {}
 
-func (names lookup) Incarnation(repo string) ([16]byte, bool) {
-	dictionary, known := names[repo]
+func (l *lookup) Incarnation(repo string) ([16]byte, bool) {
+	dictionary, known := l.names[repo]
 	return dictionary.Incarnation, known
 }
 
