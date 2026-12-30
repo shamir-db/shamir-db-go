@@ -3,11 +3,20 @@ package client_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/internal/ids"
+	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/internal/transport/exchange"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -205,4 +214,459 @@ func errorText(err error) string {
 		return err.Error()
 	}
 	return "no error"
+}
+
+// feed plays one subscription of a session, which has the number 9. The database notes what
+// it was asked: "subscribe", "unsubscribe 9".
+type feed struct {
+	d *database
+	// behind sends the pushes right behind the grant, later those behind the reply to the
+	// next request that reads.
+	behind, later func(p *stream) error
+	stream        stream
+}
+
+const feedID = 9
+
+func playFeed(d *database, behind, later func(p *stream) error) *feed {
+	f := &feed{d: d, behind: behind, later: later}
+	d.answer = f.answer
+	return f
+}
+
+func (f *feed) answer(a *asked) error {
+	number, members := a.operation()
+	push := f.later
+	var reply any
+	switch number {
+	case opSubscribe:
+		f.d.note("subscribe")
+		f.stream = stream{session: a.Session}
+		push, reply = f.behind, grant(2, feedID)
+	case opUnsubscribe:
+		f.d.note(fmt.Sprintf("unsubscribe %d", member(members, 0)))
+		push, reply = nil, batch(m(1, []any{}, 4, m(10, m(0, true, 1, feedID))))
+	default:
+		reply = batch(m(1, []any{}))
+	}
+	if err := a.reply(reply); err != nil || push == nil {
+		return err
+	}
+	return push(&f.stream)
+}
+
+// grant is the answer to a subscription: with the member 2 its number, with 3 a fault.
+func grant(member int, about any) any {
+	return batch(m(1, []any{}, 4, m(9, m(0, true, 1, 1, member, about))))
+}
+
+// stream numbers the pushes of a subscription.
+type stream struct {
+	session *peer.Session
+	next    uint64
+}
+
+func (p *stream) send(kind frame.PushKind, more ...any) error {
+	push := m(append([]any{0, int(kind), 1, feedID, 2, p.next}, more...)...)
+	p.next++
+	return p.session.Send(uint64(3), push)
+}
+
+func (p *stream) event(data any) error {
+	body, err := msgpack.Encode(data)
+	if err != nil {
+		return err
+	}
+	return p.send(frame.PushEvent, 3, body)
+}
+
+// changed is the change of a user: put with the fields, or removed without any.
+func changed(version uint64, fields ...any) any {
+	change := []any{0, "users", 1, 0, 2, recordKey(someID)}
+	if len(fields) == 0 {
+		change[3] = 1
+	} else {
+		record := msgpack.Map{}
+		for i := 0; i < len(fields); i += 2 {
+			record = append(record, msgpack.Entry{Key: ids.FieldKey(fields[i].(uint64)), Value: fields[i+1]})
+		}
+		change = append(change, 3, record)
+	}
+	return m(0, m(append(change, 4, version, 5, 0)...))
+}
+
+// failed is the end of a delivery, or of the whole subscription, for a fault.
+func failed(fault int) any { return m(3, m(0, m(0, fault))) }
+
+func mustWatch(t *testing.T, client *shamir.Client, op query.SubscribeOp) *shamir.Subscription {
+	t.Helper()
+	s, err := client.Subscribe(patient(t), "app", op)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func watchUsers() query.SubscribeOp { return query.Subscribe(query.Watch("users")) }
+
+// readEvents describes the next events, at most so many, and gives the error that ends them.
+func readEvents(ctx context.Context, s *shamir.Subscription, most int) (events []string, err error) {
+	for event, err := range s.Events(ctx) {
+		if err != nil {
+			return events, err
+		}
+		switch event.Kind {
+		case shamir.EventReady:
+			_, known := s.Position()
+			events = append(events, fmt.Sprintf("ready, position %v", known))
+		case shamir.EventDelivery:
+			if event.Err != nil {
+				events = append(events, "failed: "+string(event.Err.Code))
+			} else {
+				events = append(events, fmt.Sprintf("delivered %d", len(slices.Collect(event.Results.All()))))
+			}
+		default:
+			text := fmt.Sprintf("%v %s %d", event.Change.Kind, event.Change.Table, event.Version)
+			for _, name := range slices.Sorted(maps.Keys(event.Change.Fields)) {
+				text += fmt.Sprintf(" %s=%v", name, event.Change.Fields[name])
+			}
+			if event.Err != nil {
+				text += " " + string(event.Err.Code)
+			}
+			if event.Change.ID.String() != someID {
+				text += " of another record"
+			}
+			events = append(events, text)
+		}
+		if len(events) == most {
+			break
+		}
+	}
+	return events, nil
+}
+
+func wantEvents(t *testing.T, s *shamir.Subscription, want ...string) {
+	t.Helper()
+	got, err := readEvents(patient(t), s, len(want))
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("the events are %q, %v, want %q", got, err, want)
+	}
+}
+
+func TestEventsOfASubscription(t *testing.T) {
+	d := newDatabase("name")
+	playFeed(d, func(p *stream) error {
+		// The first ones come with the grant. Another writer has a field that is new.
+		city := d.id("city")
+		return errors.Join(p.event(changed(0, uint64(1), "Ada")), p.send(frame.PushReady),
+			p.event(changed(41, uint64(1), "Ada", city, "Paris")), p.event(changed(42)), p.event(changed(42, uint64(1), "Bo")))
+	}, func(p *stream) error {
+		// The server could not read this record.
+		return p.event(m(0, m(0, "users", 1, 0, 2, recordKey(someID), 4, 43, 5, 0)))
+	})
+	client, _ := start(t, d)
+	s := mustWatch(t, client, query.Subscribe(query.Watch("users").Where(query.Field("name").Ne("Kim"))).Initial())
+	wantEvents(t, s, "put users 0 name=Ada", "ready, position false", "put users 41 city=Paris name=Ada", "delete users 42")
+	// The loop was left at the first change of the last commit, so that is not through.
+	if position, known := s.Position(); position != 41 || !known {
+		t.Errorf("the position is %d, %v", position, known)
+	}
+	mustRead(t, client)
+	wantEvents(t, s, "put users 42 name=Bo", "put users 43 decode_failed")
+	for range 2 {
+		if err := s.Close(patient(t)); err != nil {
+			t.Error(err)
+		}
+	}
+	if events, err := readEvents(patient(t), s, 1); events != nil || err != nil {
+		t.Errorf("after Close: %q, %v", events, err)
+	}
+	wantSeen(t, d, "read main", "subscribe", "read main", "unsubscribe 9")
+}
+
+// mustRead sends a request whose reply comes behind the pushes before it, and lets the feed
+// send the later ones.
+func mustRead(t *testing.T, client *shamir.Client) {
+	t.Helper()
+	if _, err := client.Run(patient(t), "app", users("name")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEventsOfKeys(t *testing.T) {
+	d := newDatabase("name")
+	incarnation := make([]any, 16)
+	for i := range incarnation {
+		incarnation[i] = uint64(i)
+	}
+	playFeed(d, func(p *stream) error {
+		return p.event(m(1, m(0, "users", 1, 0, 2, recordKey(someID), 3, 41, 4, 1, 5, incarnation)))
+	}, nil)
+	client, _ := start(t, d)
+	s := mustWatch(t, client, query.Subscribe(query.Watch("orders"), query.Watch("users")).DeliverKeys().Incarnations().FromVersion(40))
+	if position, known := s.Position(); position != 40 || !known {
+		t.Errorf("before the first event the position is %d, %v", position, known)
+	}
+	for event, err := range s.Events(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		change := event.Change
+		if event.Err != nil || change.ID.String() != someID || change.Table != "users" || change.Fields != nil || change.Incarnation[15] != 15 {
+			t.Errorf("the event is %+v", event)
+		}
+		_, err = shamir.Decode[named](change)
+		wantError(t, "a record that was not delivered", err, shamir.ErrDecode, shamir.Applied)
+		if event.Version == 41 {
+			break
+		}
+	}
+}
+
+// What a batch or a call gives for each change. When it fails once, the next one still comes.
+func TestDeliveriesOfABatch(t *testing.T) {
+	d := newDatabase("name")
+	one := []any{[]any{uint64(0)}}
+	playFeed(d, func(p *stream) error {
+		read := m(2, m(0, 1, 1, m(0, m(1, []any{row(someID, uint64(1), "Ada")})), 2, one, 4, 5))
+		// The server answers a transaction that was rolled back like a success.
+		undone := m(2, m(0, 1, 1, m(), 2, []any{}, 4, 5, 5, m(0, 9, 1, 1, 2, m(0, faultUnique))))
+		return errors.Join(p.event(read), p.event(undone), p.event(failed(faultInternal)), p.event(read),
+			p.event(failed(faultUnknownTable)), p.send(frame.PushClosed))
+	}, nil)
+	client, _ := start(t, d)
+	s := mustWatch(t, client, watchUsers().DeliverBatch(query.SubBatch(query.NewBatch().Add("all", users("name")))))
+	events, err := readEvents(patient(t), s, 100)
+	if want := []string{"delivered 1", "failed: unique_violation", "failed: internal", "delivered 1", "failed: unknown_table"}; !slices.Equal(events, want) {
+		t.Errorf("the events are %q, want %q", events, want)
+	}
+	wantError(t, "the end for the last reason", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	if _, known := s.Position(); known {
+		t.Error("the results of a batch do not say of which version they are, and the position is known")
+	}
+
+	d = newDatabase()
+	playFeed(d, func(p *stream) error {
+		return p.event(m(2, m(0, 0, 1, m(0, m(1, []any{}, 4, 5)), 2, one, 4, 5)))
+	}, nil)
+	client, _ = start(t, d)
+	for event, err := range mustWatch(t, client, watchUsers().DeliverCall(query.Call("count"))).Events(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		count, err := shamir.Decode[int](event.Results.Get("call"))
+		if err != nil || count != 5 {
+			t.Errorf("the call gives %d, %v", count, err)
+		}
+		if event.Kind == shamir.EventDelivery {
+			break
+		}
+	}
+}
+
+// A subscription never ends in silence, and says how to go on.
+func TestTheEndOfASubscription(t *testing.T) {
+	for name, test := range map[string]struct {
+		end  func(p *stream) error
+		code shamir.Code
+		says string
+		// left: the server has the subscription still.
+		left bool
+	}{
+		"a gap":           {end: func(p *stream) error { return p.send(frame.PushGap, 4, 7) }, code: shamir.ErrJournalGap, says: "with Initial"},
+		"a slow program":  {end: func(p *stream) error { return p.send(frame.PushSlowConsumer) }, code: shamir.ErrSlowReader, says: "FromVersion(41)"},
+		"a dropped table": {end: func(p *stream) error { return p.event(failed(faultUnknownTable)) }, code: shamir.ErrUnknownTable, says: "later changes"},
+		"no reason":       {end: func(p *stream) error { return p.send(frame.PushClosed) }, code: shamir.ErrSubscriptionEnded, says: "FromVersion(41)"},
+		"a hole": {end: func(p *stream) error {
+			p.next++
+			return p.event(changed(43))
+		}, code: shamir.ErrProtocol, says: "number 2", left: true},
+		"a lost connection": {end: func(*stream) error { return errCut }, code: shamir.ErrConnection, says: "FromVersion(41)"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			playFeed(d, func(p *stream) error { return errors.Join(p.event(changed(41, uint64(1), "Ada")), test.end(p)) }, nil)
+			client, _ := start(t, d)
+			s := mustWatch(t, client, watchUsers())
+			events, err := readEvents(patient(t), s, 100)
+			if len(events) != 1 {
+				t.Errorf("the events are %q", events)
+			}
+			for range 2 {
+				failure := wantError(t, name, err, test.code, shamir.NotApplied)
+				if !strings.Contains(failure.Message, test.says) || failure.Retryable {
+					t.Errorf("the error does not say %q: %v", test.says, failure)
+				}
+				if isGap := test.code == shamir.ErrJournalGap; isGap != (failure.Gap != nil) || isGap && *failure.Gap.At != 7 {
+					t.Errorf("the gap is %+v", failure.Gap)
+				}
+				// Another loop hears the same.
+				_, err = readEvents(patient(t), s, 100)
+			}
+			if err := s.Close(patient(t)); err != nil {
+				t.Error(err)
+			}
+			want := []string{"read main", "subscribe"}
+			if test.left {
+				want = append(want, "unsubscribe 9")
+			}
+			wantSeen(t, d, want...)
+		})
+	}
+}
+
+// The end of a context ends only the loop.
+func TestALoopThatIsLeft(t *testing.T) {
+	d := newDatabase("name")
+	playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) },
+		func(p *stream) error { return p.event(changed(42, uint64(1), "Bo")) })
+	client, _ := start(t, d)
+	s := mustWatch(t, client, watchUsers())
+	ctx, cancel := context.WithCancel(patient(t))
+	defer cancel()
+	var last error
+	for _, err := range s.Events(ctx) {
+		if last = err; err == nil {
+			_, err = readEvents(patient(t), s, 1)
+			wantError(t, "a loop inside of the first", err, shamir.ErrInvalid, shamir.NotApplied)
+			cancel()
+		}
+	}
+	wantError(t, "the end of the context", last, shamir.ErrCanceled, shamir.NotApplied)
+	mustRead(t, client)
+	wantEvents(t, s, "put users 42 name=Bo")
+}
+
+// Whoever waits for an event hears that this program has closed the subscription, which is no
+// error, or the client, which is one.
+func TestCloseWhileALoopWaits(t *testing.T) {
+	for name, test := range map[string]struct {
+		close func(client *shamir.Client, s *shamir.Subscription) error
+		code  shamir.Code
+	}{
+		"the subscription": {func(_ *shamir.Client, s *shamir.Subscription) error { return s.Close(patient(t)) }, ""},
+		"the client":       {func(client *shamir.Client, _ *shamir.Subscription) error { return client.Close(patient(t)) }, shamir.ErrClosed},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+			client, _ := start(t, d)
+			s := mustWatch(t, client, watchUsers())
+			read, ended := make(chan struct{}, 1), make(chan error, 1)
+			go func() {
+				var last error
+				for _, err := range s.Events(context.Background()) {
+					last = err
+					read <- struct{}{}
+				}
+				ended <- last
+			}()
+			arrives(t, "the first event", read)
+			if err := test.close(client, s); err != nil {
+				t.Error(err)
+			}
+			err := arrives(t, "the end of the loop", ended)
+			if test.code == "" {
+				if err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			wantError(t, name, err, test.code, shamir.NotApplied)
+			wantNoGoroutines(t)
+		})
+	}
+}
+
+// Nobody waits any more for the grant. The subscription is ended all the same, and what a
+// batch of it may have done by then is not known.
+func TestASubscriptionThatComesLate(t *testing.T) {
+	for name, test := range map[string]struct {
+		op      query.SubscribeOp
+		outcome shamir.Outcome
+	}{
+		"records": {watchUsers(), shamir.NotApplied},
+		"a batch": {watchUsers().DeliverBatch(query.SubBatch(inBatch["write"])), shamir.OutcomeUnknown},
+	} {
+		d := newDatabase("name")
+		f := playFeed(d, nil, nil)
+		reached, ended := make(chan struct{}, 1), make(chan struct{}, 1)
+		var late *asked
+		d.answer = func(a *asked) error {
+			switch number, _ := a.operation(); number {
+			case opSubscribe:
+				late = a
+				reached <- struct{}{}
+				return nil
+			case opFrom:
+				return errors.Join(f.answer(late), f.answer(a))
+			case opUnsubscribe:
+				ended <- struct{}{}
+			}
+			return f.answer(a)
+		}
+		client, _ := start(t, d)
+		ctx, cancel := context.WithCancel(patient(t))
+		failed := make(chan error, 1)
+		go func() {
+			_, err := client.Subscribe(ctx, "app", test.op)
+			failed <- err
+		}()
+		arrives(t, "the request for a subscription", reached)
+		cancel()
+		wantError(t, name, arrives(t, "the end of the call", failed), shamir.ErrCanceled, test.outcome)
+		mustRead(t, client)
+		arrives(t, "the end of the subscription", ended)
+	}
+}
+
+func TestSubscriptionsThatAreNotGranted(t *testing.T) {
+	d := newDatabase("name")
+	// The connection has as many as the server allows.
+	d.answer = func(a *asked) error { return a.reply(grant(3, m(0, faultUnsupported))) }
+	client, _ := start(t, d)
+	_, err := client.Subscribe(patient(t), "app", watchUsers())
+	wantError(t, "one subscription too many", err, "unsupported_operation", shamir.NotApplied)
+	d.swap(func(a *asked) error { return a.reply(refusal(faultUnknownTable)) })
+	_, err = client.Subscribe(patient(t), "app", watchUsers())
+	wantError(t, "a table that is not there", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	_, err = client.Subscribe(patient(t), "app", query.Subscribe())
+	wantError(t, "no table", err, shamir.ErrInvalid, shamir.NotApplied)
+}
+
+// A program that does not read hears of it, behind the events that there was room for.
+func TestASlowReader(t *testing.T) {
+	const size, count, kept = 1 << 20, 70, 63
+	d := newDatabase("name")
+	playFeed(d, func(p *stream) error {
+		large := make([]byte, size)
+		for version := range uint64(count) {
+			if err := p.event(changed(version+1, uint64(1), large)); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, nil)
+	client, _ := start(t, d)
+	s := mustWatch(t, client, watchUsers())
+	// Its reply comes behind them all.
+	mustRead(t, client)
+	read := 0
+	var last error
+	for event, err := range s.Events(patient(t)) {
+		if last = err; err == nil {
+			read++
+			if event.Version != uint64(read) {
+				t.Fatalf("the event %d has the version %d", read, event.Version)
+			}
+		}
+	}
+	failure := wantError(t, "events that nobody has read", last, shamir.ErrSlowReader, shamir.NotApplied)
+	if read != kept || !strings.Contains(failure.Message, fmt.Sprintf("FromVersion(%d)", kept)) {
+		t.Errorf("read %d events: %v", read, failure)
+	}
+	if err := s.Close(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "read main", "subscribe", "unsubscribe 9")
 }

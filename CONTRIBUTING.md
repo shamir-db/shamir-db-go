@@ -69,6 +69,12 @@ lists are those of the server's crate `shamir-query-named`: a code stands there 
 the place in the server that gives it before the first change. When in doubt a code is not
 listed, and the outcome is unknown.
 
+Transactions (`tx.go`), cursors and subscriptions belong to a link or a session, so they send
+by `Client.runBy` with a carrier of their own, which refuses another link than theirs. A reply
+that comes when nobody waits for it any more may have opened something on the server: the
+carrier ends it then (`exchange.DoLate`, `Exchange.Subscribe`). The events of a subscription
+are named by `naming.Pushes`, the plan of the request that has made it.
+
 `tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json`,
 read from the contract copy when that has the file and from `testdata` until then. Another
 answer of the server needs a row there, and a type in package `receipt` with a field for

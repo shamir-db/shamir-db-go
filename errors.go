@@ -56,6 +56,13 @@ const (
 	ErrPinMismatch   Code = "pin_mismatch"
 	// ErrCertificate: the TLS certificate of the server is not one of WithRoots.
 	ErrCertificate Code = "certificate_rejected"
+	// ErrJournalGap: the journal of the repository does not have all changes that were asked
+	// for, see Error.Gap.
+	ErrJournalGap Code = "journal_gap"
+	// ErrSlowReader: a subscription has ended because its events were not read fast enough.
+	ErrSlowReader Code = "slow_consumer"
+	// ErrSubscriptionEnded: the server has ended a subscription and gives no reason.
+	ErrSubscriptionEnded Code = "subscription_ended"
 )
 
 // Codes of the server that programs ask for most.
@@ -86,6 +93,10 @@ const (
 	ErrCursorNotFound       Code = "cursor_not_found"
 	ErrCursorExpired        Code = "cursor_expired"
 	ErrSessionExpired       Code = "session_expired"
+
+	// ErrTransactionRollbackOnly: a batch of the transaction was refused or has no answer, so
+	// only Tx.Rollback is left.
+	ErrTransactionRollbackOnly Code = "tx_rollback_only"
 )
 
 // Outcome says what a request that failed has left on the server.
@@ -138,6 +149,12 @@ type Error struct {
 	// Retryable: the same request can succeed later without anything else being done, at
 	// once or after a pause. It is never set when a write may be in effect.
 	Retryable bool
+	// Restart: a Tx has met a conflict with another transaction. Nothing of it is in effect,
+	// and all of it can be done again in a new one, its reads too: TxRepeats lets Transact do
+	// that.
+	Restart bool
+	// Gap says what the journal of a repository lacks, with ErrJournalGap.
+	Gap *Gap
 	// Fault is all that the server has said, nil when it has not refused the request.
 	Fault *Fault
 	// Transaction is what became of a transaction that was not committed.

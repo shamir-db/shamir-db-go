@@ -206,12 +206,7 @@ func replyOf(named *naming.Reply, request *named.Request, scope *dictionary.Scop
 	r := reading{scope: scope, unread: named.Passed}
 	switch named.Kind {
 	case "batch", "tx_batch":
-		response, _ := named.Members["response"].(map[string]any)
-		reply.Results = r.results(response["results"], request.Operations())
-		reply.Results.Duration = microseconds(response["execution_time_us"])
-		if members, ok := response["transaction"].(map[string]any); ok {
-			reply.Results.Transaction = transactionOf(members)
-		}
+		reply.Results = r.batch(named.Members["response"], request.Operations())
 		delete(reply.Members, "response")
 	case "cursor_page":
 		page, _ := named.Members["page"].(map[string]any)
@@ -234,6 +229,17 @@ func microseconds(v any) time.Duration {
 type reading struct {
 	scope  *dictionary.Scope
 	unread []string
+}
+
+// batch reads the results of a whole batch.
+func (common reading) batch(v any, operations []named.Operation) *Results {
+	response, _ := v.(map[string]any)
+	results := common.results(response["results"], operations)
+	results.Duration = microseconds(response["execution_time_us"])
+	if members, ok := response["transaction"].(map[string]any); ok {
+		results.Transaction = transactionOf(members)
+	}
+	return results
 }
 
 // results orders results by the operations of their body.

@@ -37,6 +37,8 @@ type Client struct {
 	// wipe clears the credentials.
 	wipe    []func()
 	cursors cursors
+
+	transactions transactions
 }
 
 // Open connects to a server and logs in. The address is one of

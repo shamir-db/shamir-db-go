@@ -1,0 +1,223 @@
+package shamir
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"iter"
+	"sync/atomic"
+
+	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/query"
+)
+
+// CursorOption changes a cursor.
+type CursorOption func(*cursorSettings)
+
+type cursorSettings struct{ pageSize uint32 }
+
+// defaultPage is a page of small records in one frame of the network, more or less.
+const defaultPage = 500
+
+// PageSize is how many records the server sends at once, 500 by default. The server takes
+// 10,000 at most, and a page of large records may be too large before that.
+func PageSize(records uint32) CursorOption {
+	return func(s *cursorSettings) { s.pageSize = records }
+}
+
+// Cursor gives the rows of a query page by page. All of them are those of the moment in which
+// it was opened, whatever is written meanwhile.
+//
+// The server ends a cursor that asks for no page for a minute, and each one after 10 minutes,
+// and allows 16 at once. For it every page is as much work as the whole query.
+type Cursor struct {
+	client *Client
+	// link is the one that has brought the last page.
+	link    *link.Link
+	session uint64
+	id      uint64
+	first   *Result
+	// more: the server has the cursor still. It changes only in the loop, or in Close before
+	// one has begun.
+	more bool
+	// used: somebody has begun to read or has closed it.
+	used atomic.Bool
+}
+
+// Cursor opens a cursor for a query and gets its first page. The query has no Limit, Offset,
+// Page or After: the server would ignore them, so they are refused here. It reads the present
+// moment, so AsOf and History are refused too.
+//
+//	cursor, err := client.Cursor(ctx, "app", query.From("users").OrderBy(query.Field("name").Asc()))
+//	if err != nil {
+//		return err
+//	}
+//	for row, err := range cursor.Rows(ctx) {
+//		if err != nil {
+//			return err
+//		}
+//		...
+//	}
+//
+// The function Rows gives values of a type of your own.
+func (c *Client) Cursor(ctx context.Context, db string, read query.Query, options ...CursorOption) (*Cursor, error) {
+	settings := cursorSettings{pageSize: defaultPage}
+	for _, option := range options {
+		if option != nil {
+			option(&settings)
+		}
+	}
+	lowered, err := lower(query.CreateCursorRequest(db, read, settings.pageSize))
+	if err != nil {
+		return nil, err
+	}
+	got, err := c.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
+		return c.exchange.DoLate(ctx, s.link, body, func(reply []byte) {
+			// Nobody waits for the cursor any more.
+			if opened, err := c.name(context.Background(), reply, s, naming.Values); err == nil && opened.Get("has_more") == true {
+				late := &Cursor{client: c, link: s.link, session: s.session, id: unsigned(opened.Get("cursor_id")), more: true}
+				_ = late.end(context.Background())
+			}
+		})
+	})
+	if err != nil {
+		return nil, storesNothing(err)
+	}
+	page := replyOf(got.reply, lowered, got.scope)
+	if page.Page == nil {
+		return nil, &Error{Code: ErrProtocol, Message: "the server has answered with a " + page.Kind + " and no page", Outcome: NotApplied}
+	}
+	return &Cursor{client: c, link: got.link, session: got.session, id: page.Cursor, first: page.Page, more: page.More}, nil
+}
+
+// Rows gives the rows, once: a second loop gets an error. The next page is asked for when the
+// rows of the last one are through. The end of the loop, however it comes, closes the cursor.
+//
+// An error is the last thing that the loop gets, and rows are missing after it; but one case
+// goes on: records that the server could not read are told as an ErrDecode behind the others of
+// their page. When the connection breaks, the cursor goes on if the session does and no page
+// was lost.
+func (cur *Cursor) Rows(ctx context.Context) iter.Seq2[Row, error] {
+	return func(yield func(Row, error) bool) {
+		if !cur.used.CompareAndSwap(false, true) {
+			yield(Row{}, invalid("the rows of a cursor are given once, and it was read or closed before: open another one", nil))
+			return
+		}
+		page := cur.first
+		cur.first = nil
+		defer cur.end(ctx)
+		for {
+			for _, row := range page.Rows {
+				if !yield(row, nil) {
+					return
+				}
+			}
+			if err := corruptIn(page); err != nil && !yield(Row{}, err) {
+				return
+			}
+			if !cur.more {
+				return
+			}
+			var err error
+			if page, err = cur.next(ctx); err != nil {
+				yield(Row{}, err)
+				return
+			}
+		}
+	}
+}
+
+// Rows gives the rows of a cursor as values of a type, see Decode. A row that does not fit is
+// an error, after which the loop may go on:
+//
+//	for user, err := range shamir.Rows[User](ctx, cursor) {
+//		...
+//	}
+func Rows[T any](ctx context.Context, cursor *Cursor) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		for row, err := range cursor.Rows(ctx) {
+			var value T
+			if err == nil {
+				value, err = Decode[T](row)
+			}
+			if !yield(value, err) {
+				return
+			}
+		}
+	}
+}
+
+// corruptIn is the error of the records that a page lacks, or nil.
+func corruptIn(page *Result) error {
+	if len(page.Corrupt) == 0 {
+		return nil
+	}
+	first := page.Corrupt[0]
+	return &Error{Code: ErrDecode, Outcome: Applied, Message: fmt.Sprintf("the server could not read %d records of this page and has left them out, "+
+		"the first of them is %s in the table %q", len(page.Corrupt), first.ID, first.Table)}
+}
+
+// next gets the next page.
+func (cur *Cursor) next(ctx context.Context) (*Result, error) {
+	lowered, err := lower(query.FetchNextRequest(cur.id, 0))
+	if err != nil {
+		return nil, err
+	}
+	got, err := cur.client.runBy(ctx, lowered, naming.Values, cur.inSession)
+	var failure *Error
+	if errors.As(err, &failure) {
+		// The server may have given this page away, and the one after it would leave a gap.
+		// So the cursor ends here, and no other try helps.
+		failure.Retryable = false
+		if failure.Code == ErrCursorNotFound || failure.Code == ErrCursorExpired {
+			cur.more = false
+		}
+		return nil, storesNothing(err)
+	}
+	reply := replyOf(got.reply, lowered, got.scope)
+	if reply.Page == nil || reply.Cursor != cur.id {
+		return nil, &Error{Code: ErrProtocol, Message: "the server has answered with another thing than a page of the cursor", Outcome: NotApplied}
+	}
+	cur.link, cur.more = got.link, reply.More
+	return reply.Page, nil
+}
+
+// inSession refuses to ask another session: a cursor of the same number there is another one.
+func (cur *Cursor) inSession(ctx context.Context, s sent, body []byte) ([]byte, error) {
+	// Without a session the link is over, and Do says so.
+	if s.session != 0 && s.session != cur.session {
+		clear(body)
+		return nil, &Error{Code: ErrCursorNotFound, Outcome: NotApplied, Message: "the session of the cursor has ended with its connection, " +
+			"and the rows that are left with it: open another cursor"}
+	}
+	return cur.client.exchange.Do(ctx, s.link, body)
+}
+
+// end closes the cursor on the server, when it is still there. Without a connection nothing is
+// sent: the server ends it by itself.
+func (cur *Cursor) end(ctx context.Context) error {
+	if !cur.more {
+		return nil
+	}
+	cur.more = false
+	cur.client.dropCursor(cur.id, cur.session)
+	lowered, err := lower(query.CancelCursorRequest(cur.id))
+	if err != nil || isOver(cur.link) {
+		return err
+	}
+	ctx, cancel := forEnding(ctx)
+	defer cancel()
+	return storesNothing(cur.client.undo(ctx, cur.link, lowered, nil))
+}
+
+// Close ends a cursor that nobody has begun to read; the end of a loop over its rows does the
+// same. A second Close does nothing. An error says that the server did not confirm the end: it
+// ends the cursor by itself after a minute.
+func (cur *Cursor) Close(ctx context.Context) error {
+	if !cur.used.CompareAndSwap(false, true) {
+		return nil
+	}
+	cur.first = nil
+	return cur.end(ctx)
+}

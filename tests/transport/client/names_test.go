@@ -1,7 +1,10 @@
 package client_test
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +15,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func users(field string) query.Query {
@@ -475,4 +479,450 @@ func TestRequestsThatAreWrong(t *testing.T) {
 	_, err = client.Do(patient(t), nil)
 	wantError(t, "no request", err, shamir.ErrInvalid, shamir.NotApplied)
 	wantSeen(t, d)
+}
+
+// shelf plays cursors. Each has the rows of all pages, by their names in the one field `name`,
+// and the database notes what it was asked: "open 7", "page of 7", "cancel 7".
+type shelf struct {
+	d     *database
+	pages [][]string
+	// own answers in the place of a page, unless it gives nil. An error ends the connection.
+	own func(a *asked) (any, error)
+	// size is the size of the pages that were asked for, given is how many pages are gone.
+	size  atomic.Uint64
+	given atomic.Int32
+}
+
+const shelfID = 7
+
+func playCursors(d *database, pages ...[]string) *shelf {
+	s := &shelf{d: d, pages: pages}
+	d.answer = s.answer
+	return s
+}
+
+func (s *shelf) answer(a *asked) error {
+	word := "page of"
+	switch a.kind {
+	case requestCreateCursor:
+		word = "open"
+		size, _ := member(a.members, 3).(uint64)
+		s.size.Store(size)
+		s.given.Store(0)
+	case requestFetchNext:
+	case requestCancel:
+		s.d.note(fmt.Sprintf("cancel %d", member(a.members, 0)))
+		return a.reply(m(replyClosed, m(0, shelfID)))
+	default:
+		return a.reply(batch(m(1, []any{})))
+	}
+	s.d.note(fmt.Sprintf("%s %d", word, shelfID))
+	if s.own != nil {
+		if other, err := s.own(a); err != nil {
+			return err
+		} else if other != nil {
+			return a.reply(other)
+		}
+	}
+	return a.reply(s.next())
+}
+
+// next is the next page.
+func (s *shelf) next(more ...any) any {
+	at := int(s.given.Add(1)) - 1
+	rows := []any{}
+	for _, name := range s.pages[at] {
+		rows = append(rows, row(someID, uint64(1), name))
+	}
+	return m(replyPage, m(0, shelfID, 1, m(append([]any{1, rows}, more...)...), 2, at+1 < len(s.pages)))
+}
+
+func mustOpen(t *testing.T, client *shamir.Client, options ...shamir.CursorOption) *shamir.Cursor {
+	t.Helper()
+	cursor, err := client.Cursor(patient(t), "app", query.From("users"), options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cursor
+}
+
+type named struct {
+	Name string `shamir:"name"`
+}
+
+// readAll gives the names of the rows, and the error that ends them.
+func readAll(ctx context.Context, cursor *shamir.Cursor) (names string, err error) {
+	for user, failure := range shamir.Rows[named](ctx, cursor) {
+		if err = failure; err == nil {
+			names += user.Name + " "
+		}
+	}
+	return names, err
+}
+
+func TestRowsOfACursor(t *testing.T) {
+	d := newDatabase("name")
+	s := playCursors(d, []string{"Ada", "Bo"}, []string{}, []string{"Kim"})
+	client, _ := start(t, d)
+	cursor := mustOpen(t, client, shamir.PageSize(2))
+	if names, err := readAll(patient(t), cursor); names != "Ada Bo Kim " || err != nil {
+		t.Errorf("read %q, %v", names, err)
+	}
+	if size := s.size.Load(); size != 2 {
+		t.Errorf("the pages have %d rows", size)
+	}
+	// The rows are given once, and a loop that expects them again hears of it.
+	names, err := readAll(patient(t), cursor)
+	wantError(t, "a second loop", err, shamir.ErrInvalid, shamir.NotApplied)
+	if err := cursor.Close(patient(t)); err != nil || names != "" {
+		t.Errorf("after the end: %q, %v", names, err)
+	}
+	wantSeen(t, d, "read main", "open 7", "page of 7", "page of 7")
+}
+
+// Whoever leaves the loop, or never begins one, ends the cursor on the server.
+func TestACursorThatIsLeft(t *testing.T) {
+	for name, leave := range map[string]func(ctx context.Context, cursor *shamir.Cursor) error{
+		"in the first page": func(ctx context.Context, cursor *shamir.Cursor) error {
+			for row, err := range cursor.Rows(ctx) {
+				if err != nil || row.Fields["name"] == "Bo" {
+					return fmt.Errorf("the loop goes on: %v, %w", row, err)
+				}
+				if row.Fields["name"] == "Ada" {
+					break
+				}
+			}
+			return nil
+		},
+		"with the end of the context": func(ctx context.Context, cursor *shamir.Cursor) error {
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+			var last error
+			for _, err := range cursor.Rows(ctx) {
+				cancel()
+				last = err
+			}
+			if !errors.Is(last, shamir.ErrCanceled) {
+				return fmt.Errorf("the loop has ended with %w", last)
+			}
+			return nil
+		},
+		"without a loop": func(ctx context.Context, cursor *shamir.Cursor) error { return cursor.Close(ctx) },
+	} {
+		d := newDatabase("name")
+		playCursors(d, []string{"Ada", "Bo"}, []string{"Kim"})
+		client, _ := start(t, d)
+		cursor := mustOpen(t, client)
+		if err := leave(patient(t), cursor); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		if err := cursor.Close(patient(t)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+		wantSeen(t, d, "read main", "open 7", "cancel 7")
+	}
+}
+
+// What is wrong with one row is told, and the others still come.
+func TestRowsThatCanNotBeRead(t *testing.T) {
+	d := newDatabase("name")
+	s := playCursors(d, []string{"Ada"}, []string{"Bo"})
+	s.own = func(a *asked) (any, error) {
+		if a.kind == requestCreateCursor {
+			return s.next(8, []any{m(0, "users", 1, someID)}), nil
+		}
+		return nil, nil
+	}
+	client, _ := start(t, d)
+	var got []string
+	for row, err := range mustOpen(t, client).Rows(patient(t)) {
+		if err != nil {
+			wantError(t, "a corrupt record", err, shamir.ErrDecode, shamir.Applied)
+			got = append(got, "error")
+			continue
+		}
+		got = append(got, row.Fields["name"].(string))
+	}
+	if want := []string{"Ada", "error", "Bo"}; !slices.Equal(got, want) {
+		t.Errorf("read %q, want %q", got, want)
+	}
+	type wrong struct {
+		Name int `shamir:"name"`
+	}
+	d, got = newDatabase("name"), nil
+	playCursors(d, []string{"Ada"}, []string{"Bo"})
+	client, _ = start(t, d)
+	for _, err := range shamir.Rows[wrong](patient(t), mustOpen(t, client)) {
+		got = append(got, wantError(t, "a text for a number", err, shamir.ErrDecode, shamir.Applied).Place)
+	}
+	if want := []string{`field "name"`, `field "name"`}; !slices.Equal(got, want) {
+		t.Errorf("the errors are at %q, want %q", got, want)
+	}
+}
+
+// Without one page there would be a gap, so the loop ends with an error, however often the
+// client may repeat other requests.
+func TestAPageThatIsLost(t *testing.T) {
+	for name, own := range map[string]func(a *asked) (any, error){
+		"with the connection": func(a *asked) (any, error) {
+			a.Cut()
+			return nil, errCut
+		},
+		"refused": func(*asked) (any, error) { return refusal(faultCursorExpired), nil },
+	} {
+		d := newDatabase("name")
+		s := playCursors(d, []string{"Ada"}, []string{"Bo"}, []string{"Kim"})
+		s.own = func(a *asked) (any, error) {
+			if a.kind == requestCreateCursor {
+				return nil, nil
+			}
+			return own(a)
+		}
+		client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Retries: 3}))
+		names, err := readAll(patient(t), mustOpen(t, client))
+		code := shamir.ErrConnection
+		if name == "refused" {
+			code = shamir.ErrCursorExpired
+		}
+		if failure := wantError(t, name, err, code, shamir.NotApplied); names != "Ada " || failure.Retryable {
+			t.Errorf("%s: read %q, retryable is %v", name, names, failure.Retryable)
+		}
+		wantSeen(t, d, "read main", "open 7", "page of 7")
+	}
+}
+
+// A cursor belongs to its session. It goes on when that outlives a connection, and never
+// takes a page of the cursor that has its number in another one.
+func TestACursorAndItsSession(t *testing.T) {
+	for name, forgotten := range map[string]bool{"the session goes on": false, "another session": true} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			s := playCursors(d, []string{"Ada"}, []string{"Bo"})
+			client, server := start(t, d)
+			cursor := mustOpen(t, client)
+			before := d.swap(func(a *asked) error {
+				a.Cut()
+				return errCut
+			})
+			_, err := client.Run(patient(t), "app", users("name"))
+			wantError(t, "a read that is cut", err, shamir.ErrConnection, shamir.NotApplied)
+			d.swap(before)
+			if !forgotten {
+				if names, err := readAll(patient(t), cursor); names != "Ada Bo " || err != nil {
+					t.Errorf("read %q, %v", names, err)
+				}
+				return
+			}
+			server.ForgetSession()
+			other := mustOpen(t, client)
+			sent := s.given.Load()
+			names, err := readAll(patient(t), cursor)
+			wantError(t, "a cursor of the last session", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+			if names != "Ada " || s.given.Load() != sent {
+				t.Errorf("read %q, and the server has given %d pages", names, s.given.Load())
+			}
+			if names, err := readAll(patient(t), other); names != "Ada Bo " || err != nil {
+				t.Errorf("the other cursor: read %q, %v", names, err)
+			}
+		})
+	}
+}
+
+// Nobody waits any more for the reply that opens a cursor. It is ended all the same.
+func TestACursorThatComesLate(t *testing.T) {
+	d := newDatabase("name")
+	s := playCursors(d, []string{"Ada"}, []string{"Bo"})
+	reached := make(chan struct{}, 1)
+	var late *asked
+	ended := make(chan struct{}, 1)
+	d.answer = func(a *asked) error {
+		switch a.kind {
+		case requestCreateCursor:
+			late = a
+			reached <- struct{}{}
+			return nil
+		case requestExecute:
+			return errors.Join(s.answer(late), a.reply(batch(m(1, []any{}))))
+		case requestCancel:
+			ended <- struct{}{}
+		}
+		return s.answer(a)
+	}
+	client, _ := start(t, d)
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := client.Cursor(ctx, "app", query.From("users"))
+		failed <- err
+	}()
+	arrives(t, "the request for a cursor", reached)
+	cancel()
+	wantError(t, "a cursor that nobody waits for", arrives(t, "the end of the call", failed), shamir.ErrCanceled, shamir.NotApplied)
+	if _, err := client.Execute(patient(t), "app", inBatch["read"]); err != nil {
+		t.Fatal(err)
+	}
+	arrives(t, "the end of the cursor", ended)
+}
+
+// The server would drop a limit without a word, and refuse the rest later.
+func TestCursorsThatAreRefused(t *testing.T) {
+	d := newDatabase("name")
+	client, _ := start(t, d)
+	all := query.From("users").OrderBy(query.Field("name").Asc())
+	for name, read := range map[string]query.Query{
+		"a limit": all.Limit(5), "an offset": all.Offset(5), "a page": all.Page(1, 5), "a key": all.After("Ada"),
+		"another moment": all.AsOf(query.AtVersion(3)), "a history": all.History(), "versions": all.WithVersion(),
+	} {
+		_, err := client.Cursor(patient(t), "app", read)
+		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+	}
+	_, err := client.Cursor(patient(t), "app", all, shamir.PageSize(0))
+	wantError(t, "pages without a row", err, shamir.ErrInvalid, shamir.NotApplied)
+	_, err = client.DoNamed(patient(t), []byte(`{
+		"op": "create_cursor", "query_version": 5, "db": "app", "page_size": 5,
+		"query": {"from": "users", "pagination": {"mode": "LimitOffset", "limit": 5}}
+	}`))
+	wantError(t, "a limit in a text", err, shamir.ErrInvalid, shamir.NotApplied)
+	wantSeen(t, d)
+}
+
+// playJournal answers `changes_since` with the pages that begin after a version.
+func playJournal(d *database, pages map[uint64]any) {
+	d.answer = func(a *asked) error {
+		number, members := a.operation()
+		if number != opChanges {
+			return a.reply(batch(m(1, []any{})))
+		}
+		since, _ := member(members, 0).(uint64)
+		d.note(fmt.Sprintf("changes since %d", since))
+		page := pages[since]
+		if page == nil {
+			page = m(0, since, 1, []any{}, 3, 40)
+		}
+		return a.reply(batch(m(1, []any{m(4, page)})))
+	}
+}
+
+// commitOf is one commit of the journal by a user with the number 9.
+func commitOf(version uint64, changes ...any) any {
+	return m(0, "main", 1, version, 2, version+100, 3, m(2, 9), 4, 1000, 5, changes)
+}
+
+func recordKey(id string) []byte {
+	key, err := value.ParseRecordID(id)
+	if err != nil {
+		panic(err)
+	}
+	return key[:]
+}
+
+func packed(t *testing.T, fields ...any) any {
+	t.Helper()
+	record := msgpack.Map{}
+	for i := 0; i < len(fields); i += 2 {
+		record = append(record, msgpack.Entry{Key: []byte{byte(fields[i].(int))}, Value: fields[i+1]})
+	}
+	data, err := msgpack.Encode(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestTheJournal(t *testing.T) {
+	d := newDatabase("name")
+	key := recordKey(someID)
+	put := m(0, "users", 1, key, 2, 0, 3, packed(t, 1, "Ada"))
+	removed := m(0, "users", 1, key, 2, 1, 3, nil)
+	playJournal(d, map[uint64]any{
+		0: m(0, 0, 1, []any{commitOf(3, put, removed), commitOf(5, put)}, 3, 40),
+		5: m(0, 5, 1, []any{commitOf(8, removed)}, 3, 40),
+	})
+	client, _ := start(t, d)
+	journal := client.ChangesSince("app", 0)
+	var got []string
+	read := func(until uint64) {
+		t.Helper()
+		for commit, err := range journal.Commits(patient(t)) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if commit.Repo != "main" || commit.Transaction != commit.Version+100 || commit.Actor != (shamir.Actor{Role: "user", ID: 9}) {
+				t.Errorf("the commit is %+v", commit)
+			}
+			text := fmt.Sprint(commit.Version)
+			for _, change := range commit.Changes {
+				if change.Table != "users" || change.ID.String() != someID {
+					t.Errorf("the change is %+v", change)
+				}
+				text += fmt.Sprintf(" %v %v", change.Kind, change.Fields["name"])
+			}
+			got = append(got, text)
+			if commit.Version == until {
+				break
+			}
+		}
+	}
+	// A commit at which the loop was left is given again, and nothing is asked for twice.
+	read(5)
+	if position := journal.Position(); position != 3 {
+		t.Errorf("after the break the position is %d", position)
+	}
+	read(0)
+	read(0)
+	if position := journal.Position(); position != 8 {
+		t.Errorf("at the end the position is %d", position)
+	}
+	want := []string{"3 put Ada delete <nil>", "5 put Ada", "5 put Ada", "8 delete <nil>"}
+	if !slices.Equal(got, want) {
+		t.Errorf("read %q, want %q", got, want)
+	}
+	wantSeen(t, d, "read main", "changes since 0", "changes since 5", "changes since 8", "changes since 8")
+
+	for commit, err := range client.ChangesSince("app", 0).Commits(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		user, err := shamir.Decode[named](commit.Changes[0])
+		if err != nil || user.Name != "Ada" {
+			t.Errorf("the record is %+v, %v", user, err)
+		}
+		if commit.Version == 3 {
+			_, err = shamir.Decode[named](commit.Changes[1])
+			wantError(t, "a record that was removed", err, shamir.ErrDecode, shamir.Applied)
+			break
+		}
+	}
+}
+
+// The journal does not go back so far, and nothing of what it has left may hide that.
+func TestAGapInTheJournal(t *testing.T) {
+	d := newDatabase("name")
+	playJournal(d, map[uint64]any{2: m(0, 2, 1, []any{commitOf(9)}, 2, 3, 3, 40)})
+	client, _ := start(t, d)
+	journal := client.ChangesSince("app", 2)
+	for range 2 {
+		loops := 0
+		for commit, err := range journal.Commits(patient(t)) {
+			loops++
+			failure := wantError(t, "a gap", err, shamir.ErrJournalGap, shamir.NotApplied)
+			if gap := failure.Gap; gap == nil || *gap.At != 3 || *gap.VisibleThrough != 40 || commit.Version != 0 {
+				t.Errorf("the gap is %+v beside %+v", gap, commit)
+			}
+		}
+		if loops != 1 || journal.Position() != 2 {
+			t.Errorf("%d turns, and the position is %d", loops, journal.Position())
+		}
+	}
+	for range client.ChangesSince("app", 7).Commits(patient(t)) {
+		t.Error("an empty journal has a commit")
+	}
+	for range client.ChangesSince("app", 2, shamir.ChangesPage(1)).Commits(patient(t)) {
+		for _, err := range journal.Commits(patient(t)) {
+			wantError(t, "a loop of another journal", err, shamir.ErrJournalGap, shamir.NotApplied)
+			for _, err := range journal.Commits(patient(t)) {
+				wantError(t, "a second loop inside of the first", err, shamir.ErrInvalid, shamir.NotApplied)
+			}
+		}
+	}
 }

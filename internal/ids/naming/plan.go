@@ -163,9 +163,14 @@ func (p *Plan) Open(body []byte) (*Opened, error) {
 	if err != nil {
 		return o, fmt.Errorf("the reply is no MessagePack: %w", err)
 	}
-	o.Outcome, o.refused = p.verdict(t, raw)
+	return o, o.read(t, raw)
+}
+
+// read takes a reply that is no longer bytes.
+func (o *Opened) read(t *tables, raw any) (err error) {
+	o.Outcome, o.refused = o.plan.verdict(t, raw)
 	o.tree, err = o.reader.Read("DbResponse", raw)
-	return o, err
+	return err
 }
 
 // Tree is the decoded reply with the numbers of the wire, nil when it could not be read.

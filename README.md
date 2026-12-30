@@ -1,8 +1,8 @@
 # ShamirDB client for Go
 
-Go client for [ShamirDB](https://github.com/shamir-db/shamir-db). Work in progress: requests
-and their results work; transactions of several requests and cursors have no types of their
-own yet, and subscriptions are refused.
+Go client for [ShamirDB](https://github.com/shamir-db/shamir-db). Work in progress: requests,
+transactions, cursors, the journal and subscriptions work; the change of a password and the
+enrolment of login keys have no methods yet.
 
 ```go
 client, err := shamir.Open(ctx, "shamir+tcp://db.example.com:7331",
@@ -22,9 +22,51 @@ adults, err := shamir.Fetch[[]User](ctx, client, "app",
 	query.From("users").Where(query.Field("age").Gte(18)))
 ```
 
+Several requests in one transaction, repeated after a conflict with another one:
+
+```go
+_, err = shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+	result, err := tx.Run(ctx, query.From("accounts").Where(query.Field("name").Eq("Ada")))
+	if err != nil {
+		return err
+	}
+	account, err := shamir.Decode[Account](result)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Run(ctx, query.Update("accounts",
+		map[string]any{"left": account.Left - 30}, query.Field("name").Eq("Ada")))
+	return err
+}, shamir.TxIsolation(query.Serializable), shamir.TxRepeats(5))
+```
+
+Loops over many rows, over the changes of a table, and over what the journal has since a
+version:
+
+```go
+cursor, err := client.Cursor(ctx, "app", query.From("users"), shamir.PageSize(1000))
+if err != nil {
+	return err
+}
+for user, err := range shamir.Rows[User](ctx, cursor) { ... }
+
+users, err := client.Subscribe(ctx, "app", query.Subscribe(query.Watch("users")).Initial())
+if err != nil {
+	return err
+}
+defer users.Close(ctx)
+for event, err := range users.Events(ctx) { ... }
+
+for commit, err := range client.ChangesSince("app", position).Commits(ctx) { ... }
+```
+
+A subscription and a cursor end with an error when something of them may be missing, for
+example after a lost connection. The client does not begin them anew by itself; the error and
+`Position` say how a program goes on.
+
 | Package | Has |
 |---|---|
-| `shamir` | the client: login, requests, results, errors |
+| `shamir` | the client: login, requests, results, transactions, cursors, subscriptions, the journal, errors |
 | `query` | builders of reads, filters, expressions, writes, calls, batches, cursors and subscriptions |
 | `ddl` | builders of databases, repositories, tables, indexes, schema rules, history, functions and validators |
 | `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys and sessions |

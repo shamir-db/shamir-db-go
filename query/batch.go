@@ -643,7 +643,7 @@ func (op SubscribeOp) Initial() SubscribeOp {
 	return op
 }
 
-// FromVersion delivers first what was committed after this version, as far as the
+// FromVersion delivers first what was committed in this version and after it, as far as the
 // journal of the repository goes back.
 func (op SubscribeOp) FromVersion(version uint64) SubscribeOp {
 	op.from = &version

@@ -35,17 +35,29 @@ type answer struct {
 	reply *naming.Reply
 }
 
+// carrier takes the body of a request to the server and gives that of the reply. The request
+// was written for the link in s, and body belongs to the carrier.
+type carrier func(ctx context.Context, s sent, body []byte) ([]byte, error)
+
 // run sends a request until it is answered or trying again is of no use. Every error is an
 // *Error.
 func (c *Client) run(ctx context.Context, request *named.Request, form naming.Form) (answer, error) {
 	if err := sendable(request); err != nil {
 		return answer{}, err
 	}
+	return c.runBy(ctx, request, form, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
+		return c.exchange.Do(ctx, s.link, body)
+	})
+}
+
+// runBy is run for a request that belongs to a link or a session, or whose reply matters also
+// when nobody waits for it any more. The caller has asked sendable where that is needed.
+func (c *Client) runBy(ctx context.Context, request *named.Request, form naming.Form, by carrier) (answer, error) {
 	ctx, cancel := c.bounded(ctx, request)
 	defer cancel()
 	effects := outcome.Of(request)
 	for try := 0; ; try++ {
-		got, err := c.send(ctx, request, effects, form)
+		got, err := c.send(ctx, request, effects, form, by)
 		var failure *Error
 		if err == nil || !errors.As(err, &failure) || !failure.Retryable || failure.Outcome != NotApplied || try >= c.limits.Retries {
 			return got, err
@@ -59,9 +71,14 @@ func (c *Client) run(ctx context.Context, request *named.Request, form naming.Fo
 // sendable refuses what the server takes and this client can not carry out.
 func sendable(request *named.Request) error {
 	created := createdBy(request)
+	if page := request.Get("query", "pagination"); request.Op() == "create_cursor" && page != nil {
+		if mode, _ := tree.Get(page, "mode"); mode != any("None") {
+			return invalid("a cursor gives all rows, page by page, and the server would ignore the limit, the offset or the page of its query", nil)
+		}
+	}
 	for name := range request.Entries() {
 		if name == "subscribe" {
-			return invalid("this version of the client has no subscriptions: nobody would read what the server sends", nil)
+			return invalid("a subscription is made by Client.Subscribe: here nobody would read what the server sends", nil)
 		}
 	}
 	for _, repo := range request.Wanted() {
@@ -151,18 +168,18 @@ func ownTime(request *named.Request) time.Duration {
 
 // send sends a request once, and once more when the server has refused the dictionaries that
 // it declares: then nothing of it has run.
-func (c *Client) send(ctx context.Context, request *named.Request, effects outcome.Effects, form naming.Form) (answer, error) {
+func (c *Client) send(ctx context.Context, request *named.Request, effects outcome.Effects, form naming.Form, by carrier) (answer, error) {
 	c.retire(request)
 	// Whatever becomes of the request, what it drops or renames is not trusted after it.
 	defer c.retire(request)
-	first, err := c.once(ctx, request, effects, form)
+	first, err := c.once(ctx, request, effects, form, by)
 	c.forgetStale(first, err)
 	var failure *Error
 	if first.scope == nil || len(request.Wanted()) == 0 || !errors.As(err, &failure) ||
 		failure.Code != ErrDictionaryMismatch || failure.Outcome != NotApplied {
 		return first, err
 	}
-	second, again := c.once(ctx, request, effects, form)
+	second, again := c.once(ctx, request, effects, form, by)
 	c.forgetStale(second, again)
 	if errors.Is(again, ErrTransactionNotFound) {
 		// The first refusal has ended the transaction, because its repository is gone.
@@ -185,7 +202,7 @@ func (c *Client) forgetStale(got answer, err error) {
 }
 
 // once sends a request once and names the reply.
-func (c *Client) once(ctx context.Context, request *named.Request, effects outcome.Effects, form naming.Form) (answer, error) {
+func (c *Client) once(ctx context.Context, request *named.Request, effects outcome.Effects, form naming.Form, by carrier) (answer, error) {
 	var got answer
 	if c.isClosed() {
 		return got, errClosed()
@@ -227,7 +244,7 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 		}
 		got.plan, got.scope = opened.plan.Next(request), opened.scope
 	}
-	body, err := c.exchange.Do(ctx, l, encoded.Body)
+	body, err := by(ctx, got.sent, encoded.Body)
 	if err != nil {
 		return fail(err)
 	}

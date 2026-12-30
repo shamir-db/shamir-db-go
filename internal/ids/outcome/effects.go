@@ -271,6 +271,10 @@ func (e Effects) WithoutReply() Outcome {
 // ReadsOnly reports whether the request changes nothing.
 func (e Effects) ReadsOnly() bool { return e.reach == reachNothing }
 
+// Administers reports whether the request has an operation that takes effect on its own, also
+// inside of a transaction.
+func (e Effects) Administers() bool { return e.administers }
+
 // Retryable reports whether the same request can succeed later, with nothing else done
 // for it.
 func (e Effects) Retryable(code string, o Outcome) bool {

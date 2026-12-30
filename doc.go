@@ -34,6 +34,19 @@
 // when the field names it was written with were out of date, and otherwise only when
 // Limits.Retries asks for it.
 //
+// # What belongs to a session
+//
+// Transact runs a function in a transaction of several requests, Begin gives the transaction
+// itself. Cursor reads the rows of a query page by page, Subscribe gives the changes of tables
+// while they happen, and ChangesSince reads the journal of a repository. The last three are
+// loops over an iterator, whose error stands beside each value:
+//
+//	for row, err := range cursor.Rows(ctx) {
+//
+// They end with their connection or their session. The client never continues them in silence
+// where something may be missing: the loop gets an error, and Journal.Position and
+// Subscription.Position say where to go on.
+//
 // # Servers and pins
 //
 // A login proves that the server has the key whose SHA-256 is its pin, on this very
@@ -51,6 +64,6 @@
 //
 // # Not there yet
 //
-// Transactions of several requests and cursors have no types of their own: their requests go
-// through Do. Subscriptions are refused, because nothing here would read them.
+// The change of a password, the enrolment of login keys and the runner of the migrations of an
+// application have no methods of their own.
 package shamir
