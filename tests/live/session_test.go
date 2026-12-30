@@ -1,0 +1,359 @@
+package live_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/session/credential"
+	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
+	"github.com/shamir-db/shamir-db-go/internal/session/identity"
+	"github.com/shamir-db/shamir-db-go/internal/session/login"
+	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/internal/wire"
+)
+
+// Numbers of replies in wire-dictionary.json.
+const (
+	replyPong          = 0
+	replyKeyChallenge  = 29
+	replyKeyAdded      = 30
+	replySessionsEnded = 32
+)
+
+// overEveryTransport runs test for each listener of the server.
+func overEveryTransport(t *testing.T, test func(t *testing.T, c link.Config)) {
+	s := theServer(t)
+	for name, endpoint := range s.endpoints {
+		t.Run(name, func(t *testing.T) { test(t, trusting(endpoint)) })
+	}
+}
+
+// trusting accepts the server the first time and keeps its pin afterwards.
+func trusting(e address.Endpoint) link.Config {
+	return link.Config{Endpoint: e, Trust: link.Trust{Pins: identity.NewMemoryStore(), AcceptNew: true}}
+}
+
+func patient(t testing.TB) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	t.Cleanup(cancel)
+	return ctx
+}
+
+func withPassword(password string) link.Password {
+	return link.Password{Account: admin, Secret: crypto.NewSecret([]byte(password))}
+}
+
+func mustOpen(t testing.TB, c link.Config, with link.Credentials) *link.Link {
+	t.Helper()
+	l, err := link.Open(patient(t), c, with)
+	if err != nil {
+		t.Fatalf("login over %v: %v", c.Endpoint, err)
+	}
+	t.Cleanup(l.Close)
+	return l
+}
+
+// ask sends a body and returns the number of the reply and its members.
+func ask(t testing.TB, l *link.Link, body []byte) (number uint64, members msgpack.Map) {
+	t.Helper()
+	answer, err := l.Do(patient(t), body)
+	if err != nil {
+		t.Fatalf("a request: %v", err)
+	}
+	reply, err := wire.DecodeResponse(answer)
+	if err != nil {
+		t.Fatalf("a reply: %v", err)
+	}
+	switch reply := reply.(type) {
+	case uint64:
+		return reply, nil
+	case msgpack.Map:
+		if len(reply) == 1 {
+			number, _ = reply[0].Key.(uint64)
+			members, _ = reply[0].Value.(msgpack.Map)
+			return number, members
+		}
+	}
+	t.Fatalf("a reply of another shape: %v", reply)
+	return 0, nil
+}
+
+// member returns a member of a reply by its number.
+func member[T any](t testing.TB, members msgpack.Map, number uint64) T {
+	t.Helper()
+	for _, entry := range members {
+		if entry.Key == number {
+			if value, ok := entry.Value.(T); ok {
+				return value
+			}
+		}
+	}
+	var none T
+	t.Fatalf("the reply has no member %d of the type %T: %v", number, none, members)
+	return none
+}
+
+func mustAsk(t testing.TB, l *link.Link, body []byte, err error, want uint64) msgpack.Map {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+	number, members := ask(t, l, body)
+	if number != want {
+		t.Fatalf("the reply has the number %d, want %d: %v", number, want, members)
+	}
+	return members
+}
+
+func mustRequest(t testing.TB, l *link.Link, text string, want uint64) msgpack.Map {
+	t.Helper()
+	request, err := named.Parse([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := request.Encode(nil)
+	return mustAsk(t, l, encoded.Body, err, want)
+}
+
+// endAll ends every session of the account and returns how many there were beside
+// the one it makes for that.
+func endAll(t testing.TB, c link.Config) uint64 {
+	t.Helper()
+	l := mustOpen(t, c, withPassword(adminPassword))
+	ended := member[uint64](t, mustRequest(t, l, `{"op": "logout", "other_sessions": true}`, replySessionsEnded), 0)
+	l.EndSession()
+	return ended - 1
+}
+
+func mustPing(t testing.TB, l *link.Link) {
+	t.Helper()
+	mustRequest(t, l, `{"op": "ping"}`, replyPong)
+}
+
+// logOut ends the session on the server: an account has room for 16.
+func logOut(t testing.TB, l *link.Link) {
+	t.Helper()
+	mustRequest(t, l, `{"op": "logout", "other_sessions": false}`, replySessionsEnded)
+	l.EndSession()
+}
+
+func wantFault(t testing.TB, what string, err, target error) *fault.Error {
+	t.Helper()
+	var f *fault.Error
+	if !errors.As(err, &f) || !errors.Is(err, target) {
+		t.Fatalf("%s: got %v, want %v", what, err, target)
+	}
+	return f
+}
+
+func mustState(t testing.TB, l *link.Link) *login.ResumeState {
+	t.Helper()
+	state, err := l.Session().ResumeState()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return state
+}
+
+func TestPasswordLogin(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		if s := l.Session(); s.Account() != admin || s.QueryVersion() != login.QueryVersion {
+			t.Errorf("the session is %v, version %d", s, s.QueryVersion())
+		}
+		mustPing(t, l)
+		mustPing(t, l)
+		logOut(t, l)
+
+		// The pin of the first login is enough for the second.
+		c.Trust.AcceptNew = false
+		l = mustOpen(t, c, withPassword(adminPassword))
+		mustPing(t, l)
+		logOut(t, l)
+	})
+}
+
+func TestWrongPassword(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		wantFault(t, "a wrong password", err, fault.ErrLoginRefused)
+		// The right one goes through, and ends the count of the failures.
+		logOut(t, mustOpen(t, c, withPassword(adminPassword)))
+	})
+}
+
+func TestWrongPin(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		pin := l.Session().Pin()
+		logOut(t, l)
+
+		wrong := c
+		wrong.Trust.Pins = identity.NewMemoryStore()
+		if err := wrong.Trust.Pins.Save(patient(t), c.Endpoint.Authority(), nil, identity.Pin{1}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := link.Open(patient(t), wrong, withPassword(adminPassword))
+		if f := wantFault(t, "a wrong pin", err, fault.ErrPinMismatch); f.Server == nil || f.Server.PresentedPin != [32]byte(pin) {
+			t.Errorf("the pin of the server is %v, the error says %+v", pin, f.Server)
+		}
+	})
+}
+
+func TestKeyLogin(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		key, err := credential.GenerateEd25519(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		l := mustOpen(t, c, withPassword(adminPassword))
+		enrollment, err := l.Session().EnrollOwnKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := enrollment.Begin(key.PublicKey(), "go live test")
+		members := mustAsk(t, l, body, err, replyKeyChallenge)
+		body, err = enrollment.Add(patient(t), key, credential.EnrollmentChallenge{
+			ID: member[string](t, members, 0), Nonce: member[[]byte](t, members, 1), ExpiresAtNS: member[uint64](t, members, 2),
+		})
+		added := member[msgpack.Map](t, mustAsk(t, l, body, err, replyKeyAdded), 0)
+		id := member[string](t, added, 0)
+		logOut(t, l)
+
+		l = mustOpen(t, c, link.Key{Account: admin, ID: id, Signer: key})
+		mustPing(t, l)
+		// The session of a key is continued like any other.
+		state := mustState(t, l)
+		l.Close()
+		if l, err = link.Resume(patient(t), c, state); err != nil {
+			t.Fatal(err)
+		}
+		mustPing(t, l)
+		logOut(t, l)
+
+		other, err := credential.GenerateEd25519(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = link.Open(patient(t), c, link.Key{Account: admin, ID: id, Signer: other})
+		wantFault(t, "another key", err, fault.ErrLoginRefused)
+	})
+}
+
+func TestReconnect(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		mustPing(t, l)
+		state, ends := mustState(t, l), l.Session().ExpiresAtNS()
+		l.Close()
+		for range 2 {
+			next, err := link.Resume(patient(t), c, state)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !next.Resumed() || next.Session().ExpiresAtNS() != ends {
+				t.Errorf("the session ends at %d, not at %d", next.Session().ExpiresAtNS(), ends)
+			}
+			t.Cleanup(next.Close)
+			mustPing(t, next)
+			// The next round leaves a connection that is still open.
+			l = next
+		}
+		logOut(t, l)
+		_, err := link.Resume(patient(t), c, state)
+		wantFault(t, "a reconnect after the logout", err, fault.ErrPrimaryLoginRequired)
+	})
+}
+
+// TestRevokedSession ends a session from another one of the same account.
+func TestRevokedSession(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		mustPing(t, l)
+		state := mustState(t, l)
+		other := mustOpen(t, c, withPassword(adminPassword))
+		mustRequest(t, other, `{"op": "logout", "other_sessions": true}`, replySessionsEnded)
+		other.EndSession()
+
+		select {
+		case <-l.Over():
+		case <-patient(t).Done():
+			t.Fatal("the server keeps the connection of a revoked session")
+		}
+		_, err := l.Do(patient(t), []byte{0})
+		var refused *link.RequestError
+		if !errors.As(err, &refused) || refused.Outcome != link.NotApplied {
+			t.Errorf("a request in a revoked session: %v", err)
+		}
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a reconnect to a revoked session", err, fault.ErrReconnectRefused)
+		state.Forget()
+		logOut(t, mustOpen(t, c, withPassword(adminPassword)))
+	})
+}
+
+// TestLargeRequest: over WebSocket it is written in fragments. The body is no
+// request, and the server says so; before that it has put the whole together and
+// checked its proof, or the connection would be over.
+func TestLargeRequest(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		if _, err := l.Do(patient(t), bytes.Repeat([]byte{0xc1}, 1<<20)); err != nil && !errors.Is(err, fault.ErrRefused) {
+			t.Fatalf("a large request: %v", err)
+		}
+		mustPing(t, l)
+		logOut(t, l)
+	})
+}
+
+// TestReconnectAfterACut leaves the reconnect to the keeper. The way to the server
+// leads through a relay of the test, which can be cut.
+func TestReconnectAfterACut(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		endAll(t, c)
+		relay := newRelay(t, c.Endpoint)
+		k, err := keeper.New(keeper.Config{Link: trusting(relay.endpoint), Credentials: withPassword(adminPassword)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(k.Close)
+		l, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustPing(t, l)
+		relay.cut()
+		<-l.Over()
+		next, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next == l || !next.Resumed() {
+			t.Errorf("the session is not continued: %v", next.Session())
+		}
+		mustPing(t, next)
+		logOut(t, next)
+		// Nobody told the keeper: the session itself says that it is over.
+		last, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last.Resumed() {
+			t.Error("a session was continued after its logout")
+		}
+		mustPing(t, last)
+		// This one is left to Close, which logs out. Only the server knows it.
+		k.Close()
+		if left := endAll(t, c); left != 0 {
+			t.Errorf("%d sessions outlive the keeper", left)
+		}
+	})
+}

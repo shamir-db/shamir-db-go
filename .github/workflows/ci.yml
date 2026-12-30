@@ -5,6 +5,11 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      server_commit:
+        description: 'Another server commit for the live tests; such a run allows no merge'
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -105,18 +110,129 @@ jobs:
           git add -A -- internal
           git diff --cached --exit-code --stat -- internal
 
+  # The tests against a real server, built from the commit the contract was
+  # copied from and kept by that commit. The server repository is public.
+  live:
+    name: live / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Choose the server
+        id: server
+        env:
+          ASKED: ${{ inputs.server_commit }}
+        run: |
+          set -euo pipefail
+          commit="$ASKED"
+          if [ -z "$commit" ]; then
+            commit="$(python -B -c 'import json, sys; sys.stdout.write(json.load(open("testdata/contract/manifest.json", encoding="utf-8"))["source_commit"])')"
+          fi
+          # The whole text: grep would take several lines if one of them fits.
+          if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
+            echo 'the server commit is not a full SHA' >&2
+            exit 1
+          fi
+          program=shamir-server
+          if [ "$RUNNER_OS" = Windows ]; then program=shamir-server.exe; fi
+          {
+            echo "commit=$commit"
+            echo "program=$program"
+            echo "image=${ImageOS:-unknown}"
+          } >> "$GITHUB_OUTPUT"
+      - name: Restore the server program
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-program
+          key: shamir-server-v1-${{ steps.server.outputs.image }}-${{ steps.server.outputs.commit }}
+      - name: Check out the server
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: shamir-db/shamir-db
+          ref: ${{ steps.server.outputs.commit }}
+          path: server-source
+          persist-credentials: false
+      - name: Build the server
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        working-directory: server-source
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'false'
+          PROGRAM: ${{ steps.server.outputs.program }}
+        run: |
+          set -euo pipefail
+          # The toolchain that rust-toolchain.toml of this commit names.
+          rustup toolchain install
+          cargo build --release --locked -p shamir-server
+          mkdir -p ../server-program
+          cp "target/release/$PROGRAM" ../server-program/
+      # Before the tests: a failed one must not cost another build.
+      - name: Save the server program
+        if: ${{ steps.cache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: server-program
+          key: shamir-server-v1-${{ steps.server.outputs.image }}-${{ steps.server.outputs.commit }}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      # A test that was skipped or did not run fails the job.
+      - name: Live tests
+        env:
+          SHAMIR_LIVE_REQUIRED: '1'
+          PROGRAM: ${{ steps.server.outputs.program }}
+        run: |
+          set -euo pipefail
+          root="$(pwd -W 2>/dev/null || pwd)"
+          export SHAMIR_SERVER_BIN="$root/server-program/$PROGRAM"
+          test -x "$SHAMIR_SERVER_BIN"
+          sha256sum "$SHAMIR_SERVER_BIN"
+          log="$RUNNER_TEMP/live.log"
+          go test -race -count=1 -timeout 10m -v ./tests/live 2>&1 | tee "$log"
+          if grep -E '^[[:space:]]*--- SKIP' "$log"; then
+            echo 'a live test was skipped' >&2
+            exit 1
+          fi
+          expected="$(cat tests/live/*_test.go | grep -Ec '^func Test[A-Za-z]+\(t \*testing\.T\)' || true)"
+          passed="$(grep -Ec '^--- PASS' "$log" || true)"
+          if [ "$expected" -eq 0 ] || [ "$passed" -ne "$expected" ]; then
+            echo "$passed live tests passed, the sources have $expected" >&2
+            exit 1
+          fi
+
   merge-gate:
     name: merge gate (required)
     if: always()
-    needs: [test]
+    needs: [test, live]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The check would be reported on the same commit as the one of the pull request.
+      - name: Reject a run against another server
+        env:
+          ASKED: ${{ inputs.server_commit }}
+        run: |
+          if [ -n "$ASKED" ]; then
+            echo "the live tests ran against the server commit of the request, not against the one of the contract: this run allows no merge" >&2
+            exit 1
+          fi
       - name: Reject failed, skipped, or cancelled checks
         env:
           TEST_RESULT: ${{ needs.test.result }}
+          LIVE_RESULT: ${{ needs.live.result }}
         run: |
-          if [ "$TEST_RESULT" != success ]; then
-            echo "CI did not pass: test=$TEST_RESULT" >&2
+          if [ "$TEST_RESULT" != success ] || [ "$LIVE_RESULT" != success ]; then
+            echo "CI did not pass: test=$TEST_RESULT live=$LIVE_RESULT" >&2
             exit 1
           fi

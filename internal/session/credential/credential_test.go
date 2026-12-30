@@ -330,3 +330,37 @@ func TestCheckKeyID(t *testing.T) {
 		}
 	}
 }
+
+// lateContext ends after two looks: one before each derivation.
+type lateContext struct {
+	context.Context
+	looks int
+}
+
+func (c *lateContext) Err() error {
+	c.looks++
+	if c.looks > 2 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+// TestNoPasswordChangeAfterTheDeadline lets the deadline pass during the second
+// derivation: a change nobody waits for must not be sent.
+func TestNoPasswordChangeAfterTheDeadline(t *testing.T) {
+	p, err := NewPasswordChange(changeConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := &lateContext{Context: context.Background()}
+	body, err := p.Answer(ctx, PasswordChallenge{ServerNonce: repeat(3, 32), Salt: repeat(4, 16), KDF: fastKDF()})
+	if body != nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("a change after the deadline: %d bytes, %v", len(body), err)
+	}
+	if ctx.looks != 3 || p.old.Len() != 0 || p.new.Len() != 0 {
+		t.Errorf("the deadline did not pass during the derivation, or the passwords are left: %d looks", ctx.looks)
+	}
+}

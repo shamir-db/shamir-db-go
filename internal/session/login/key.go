@@ -157,6 +157,7 @@ func (k *keyLogin) onGrant(_ context.Context, in []byte) ([]byte, error) {
 	if !crypto.VerifyStrict(g.ServerKey, ReceiptTranscript(k.hash, g.Session), g.Receipt) {
 		return nil, identity.Refuse(fault.CodeSignature, step, "the server did not sign the session", g.ServerKey)
 	}
+	k.accept()
 	version, err := agreeOnVersion(step, g.Session.QueryVersions)
 	if err != nil {
 		return nil, err
