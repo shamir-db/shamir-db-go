@@ -1,5 +1,7 @@
 {
   "files": {
+    "crates/client/shamir-client-node/src/tests/golden/replies.txt": "233cfc3da967c57f058e3941058bddcc59de99f5cec5d9177838b75a555b031c",
+    "crates/client/shamir-client-node/src/tests/golden/requests.txt": "8df79ec485fa3a48757173bf5749af1d3d725d6e040b37732392c43ee85216ce",
     "crates/net/shamir-connect/test-vectors/argon2id_default.json": "2db89c108c80b0031466e9db5804e0a8695d9e35e50b38eb462f8ada3555faa0",
     "crates/net/shamir-connect/test-vectors/auth_key_enrollment_v1.json": "004537a1624879e1c2a1916a66e03f83af8964b36516eb9a9e63f8393b4ab4e7",
     "crates/net/shamir-connect/test-vectors/auth_key_session_v1.json": "71a32f06703361e938d82f812386f79e4586312415897498f65bac391cb57fe7",

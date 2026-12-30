@@ -38,12 +38,34 @@ jobs:
             printf 'gofmt required:\n%s\n' "$files" >&2
             exit 1
           fi
+      # Later steps use the fresh tables, so one run reports everything; the
+      # comparison with the committed files comes last.
+      - name: Generate
+        run: go generate ./...
+      - name: Upload generated tables
+        if: ${{ matrix.os == 'ubuntu-latest' && matrix.go == '1.27.x' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: generated-wire-tables
+          path: internal/wire/tables_gen.go
+          if-no-files-found: error
+          retention-days: 7
       - name: Vet
+        if: ${{ !cancelled() }}
         run: go vet ./...
       - name: Staticcheck
+        if: ${{ !cancelled() }}
         run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
       - name: Tests with race detector
+        if: ${{ !cancelled() }}
         run: go test -race ./...
+      - name: Fuzz wire readers (short smoke)
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test ./tests/wire -run='^$' -fuzz='^FuzzReply$' -fuzztime=5s
+          go test ./internal/msgpack -run='^$' -fuzz='^FuzzReader$' -fuzztime=5s
       - name: Tidy check
         shell: bash
         run: |
@@ -65,6 +87,13 @@ jobs:
         run: python -B scripts/check_layout.py
       - name: Contract check (remote default)
         run: python -B scripts/contract.py check
+      - name: Generated output is committed
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          git add -A -- internal
+          git diff --cached --exit-code --stat -- internal
 
   merge-gate:
     name: merge gate (required)
