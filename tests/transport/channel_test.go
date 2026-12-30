@@ -272,12 +272,15 @@ func TestContextOfAFrame(t *testing.T) {
 			_, err := client.Read(context.Background(), limit)
 			reads <- err
 		}()
+		// Small frames: with a large one the time could pass before the write begins, and
+		// that leaves the connection alone.
+		small := make([]byte, 64<<10)
 		for err = nil; err == nil; {
 			select {
 			case err = <-reads:
 			default:
-				soon, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
-				_ = client.Write(soon, make([]byte, limit))
+				soon, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+				_ = client.Write(soon, small)
 				cancel()
 			}
 		}
