@@ -238,13 +238,13 @@ func TestLoginIsGivenUp(t *testing.T) {
 					heard <- struct{}{}
 				}
 			}
-			<-over
+			peer.Held(over)
 		}()
 		c := link.Config{Endpoint: l.Endpoint, Trust: link.Trust{Pins: identity.NewMemoryStore(), AcceptNew: true}}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 		go func() {
-			<-heard
+			peer.Held(heard)
 			cancel()
 		}()
 		_, err := link.Open(ctx, c, withPassword(peer.Password))
@@ -258,7 +258,7 @@ func TestLoginIsGivenUp(t *testing.T) {
 		}
 		close(over)
 		l.Close()
-		<-done
+		peer.Soon(t, "the end of the listener", done)
 	})
 }
 
@@ -336,7 +336,7 @@ func TestPasswordLoginsAtOnce(t *testing.T) {
 				count(1)
 				_, _ = c.Read()
 				arrived <- struct{}{}
-				<-release
+				peer.Held(release)
 				count(-1)
 				c.Close()
 			})
@@ -348,7 +348,7 @@ func TestPasswordLoginsAtOnce(t *testing.T) {
 		}
 		for range logins / together {
 			for range together {
-				<-arrived
+				peer.Soon(t, "a login", arrived)
 			}
 			for range together {
 				release <- struct{}{}
@@ -412,7 +412,7 @@ func TestRequestIsGivenUp(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
-			<-arrived
+			peer.Held(arrived)
 			cancel()
 		}()
 		slow, unsent := []byte("slow"), []byte("never sent")
@@ -455,8 +455,8 @@ func TestInFlight(t *testing.T) {
 				results <- err
 			}()
 		}
-		<-arrived
-		<-arrived
+		peer.Soon(t, "the first request", arrived)
+		peer.Soon(t, "the second request", arrived)
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
 		defer cancel()
 		_, err := l.Do(ctx, []byte("one too many"))
@@ -469,7 +469,7 @@ func TestInFlight(t *testing.T) {
 
 		l.Close()
 		for range 2 {
-			wantOutcome(t, "a request during the close", <-results, link.Unknown, link.ErrClosed)
+			wantOutcome(t, "a request during the close", peer.Soon(t, "the answer to the request", results), link.Unknown, link.ErrClosed)
 		}
 		_, err = l.Do(patient(t), []byte("a"))
 		wantOutcome(t, "a request after the close", err, link.NotApplied, link.ErrClosed)
@@ -486,7 +486,7 @@ func TestLinkIsCut(t *testing.T) {
 		l := opened(t, server, c)
 		_, err := l.Do(patient(t), []byte("a"))
 		wantOutcome(t, "a request whose reply was lost", err, link.Unknown, fault.ErrTransport)
-		<-l.Over()
+		peer.Soon(t, "the end of the link", l.Over())
 		if !errors.Is(l.Err(), fault.ErrTransport) {
 			t.Errorf("the end of the link: %v", l.Err())
 		}
@@ -515,7 +515,7 @@ func TestRefusals(t *testing.T) {
 		_, err = l.Do(patient(t), []byte("a"))
 		wantOutcome(t, "a request after that", err, link.NotApplied, fault.ErrRefused)
 		// Nothing waits, so the link does not wait either.
-		<-l.Gone()
+		peer.Soon(t, "the end of the link", l.Gone())
 		if !errors.Is(l.Err(), fault.ErrRefused) || !l.SessionOver() {
 			t.Errorf("the end of the link: %v", l.Err())
 		}
@@ -557,16 +557,16 @@ func TestSessionEndsUnderOtherRequests(t *testing.T) {
 				body, err := l.Do(context.Background(), []byte("change"))
 				answers <- answer{body, err}
 			}()
-			<-arrived
+			peer.Soon(t, "the request that ends the session", arrived)
 			_, err := l.Do(patient(t), []byte("another"))
 			wantOutcome(t, "the request that is refused", err, link.NotApplied, fault.ErrRefused)
-			got := <-answers
+			got := peer.Soon(t, "the answer to the request at work", answers)
 			if !comes {
 				wantOutcome(t, "a request that is not answered in time", got.err, link.Unknown, fault.ErrRefused)
 			} else if got.err != nil || string(got.body) != "changed" {
 				t.Errorf("the request at work: %q, %v", got.body, got.err)
 			}
-			<-l.Gone()
+			peer.Soon(t, "the end of the link", l.Gone())
 		}
 	})
 }
@@ -678,7 +678,7 @@ func TestPushes(t *testing.T) {
 		waits := make(chan struct{})
 		c.Push = func(l *link.Link, _ frame.Push) {
 			close(waits)
-			<-l.Over()
+			peer.Held(l.Over())
 		}
 		l := opened(t, server, c)
 		results := make(chan error, 1)
@@ -686,9 +686,9 @@ func TestPushes(t *testing.T) {
 			_, err := l.Do(context.Background(), []byte("a"))
 			results <- err
 		}()
-		<-waits
+		peer.Soon(t, "the push", waits)
 		l.Close()
-		wantOutcome(t, "a request during the close", <-results, link.Unknown, link.ErrClosed)
+		wantOutcome(t, "a request during the close", peer.Soon(t, "the answer to the request", results), link.Unknown, link.ErrClosed)
 	})
 	noGoroutinesLeft(t, "dropped", func(t *testing.T) {
 		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
@@ -703,7 +703,7 @@ func TestServerThatStopsReading(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
 		stop := make(chan struct{})
 		server, c := served(t, kind, func(*peer.Session, peer.Request) error {
-			<-stop
+			peer.Held(stop)
 			return nil
 		})
 		// After served: the server waits for its handler when the test ends.

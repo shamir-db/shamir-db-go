@@ -166,9 +166,6 @@ func decodeRow(target reflect.Value, row *Row) error {
 		target.Set(reflect.New(target.Type().Elem()))
 		target = target.Elem()
 	}
-	if isSpecial(target) {
-		return refuse("a record does not fit a %s", target.Type())
-	}
 	if target.Kind() != reflect.Struct {
 		return decode(target, row.Fields)
 	}
@@ -265,18 +262,6 @@ func floatOf(v any) (number float64, ok bool) {
 		return number, number < math.MaxUint64 && uint64(number) == v
 	}
 	return 0, false
-}
-
-// isSpecial reports whether decodeSpecial knows a type. None of them is made of a record.
-func isSpecial(target reflect.Value) bool {
-	if !target.CanAddr() {
-		return false
-	}
-	switch target.Addr().Interface().(type) {
-	case *value.RecordID, *value.Decimal, *big.Int, encoding.TextUnmarshaler:
-		return true
-	}
-	return false
 }
 
 // decodeSpecial knows the types that are not decoded by their kind.

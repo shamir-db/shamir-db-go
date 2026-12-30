@@ -67,19 +67,23 @@ func sendable(request *named.Request) error {
 	for _, repo := range request.Wanted() {
 		isNamed := func(field named.WantedField) bool { return field.Use != named.Wish }
 		if created[repo.Repo] && slices.ContainsFunc(repo.Fields, isNamed) {
-			return invalid(fmt.Sprintf("the batch makes the repository %q itself, so its field names have no numbers yet: make the repository in a batch before", repo.Repo), nil)
+			return invalid(fmt.Sprintf("the batch makes the repository %q itself, or gives its name to another one, so the numbers of its field names are not known yet: "+
+				"do that in a batch before", repo.Repo), nil)
 		}
 	}
 	return nil
 }
 
-// createdBy are the repositories that a request makes. What the client knows under such a
-// name belongs to another one, which the same batch may drop.
+// createdBy are the repositories that a request makes, or renames to. What the client knows
+// under such a name belongs to another one, which the same batch may drop.
 func createdBy(request *named.Request) map[string]bool {
 	created := map[string]bool{}
 	for name, operation := range request.Entries() {
-		if name == "create_repo" {
+		switch name {
+		case "create_repo":
 			created[textOf(operation, name)] = true
+		case "rename_repo":
+			created[textOf(operation, "to")] = true
 		}
 	}
 	return created
@@ -218,18 +222,30 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	}
 	got.sent = sent{plan: naming.NewPlan(request, encoded.Repos), scope: scope, link: l, session: c.sessionOf(l)}
 	cursor, isCursor := cursorOf(request)
-	if isCursor {
+	var body []byte
+	// Without a session the link is over, and Do says so: that is no word about the cursor.
+	if isCursor && got.session != 0 {
 		opened := c.openedBy(cursor, got.session)
-		if opened == nil {
+		switch {
+		case opened != nil:
+			got.plan, got.scope = opened.plan.Next(request), opened.scope
+		case request.Op() == "cancel_cursor":
+			// It is closed already, or the number is that of an earlier session and may be
+			// another cursor in this one. So the client gives the answer of the server.
+			clear(encoded.Body)
+			if body, err = naming.CursorClosed(cursor); err != nil {
+				return fail(err)
+			}
+		default:
 			clear(encoded.Body)
 			return got, &Error{Code: ErrCursorNotFound, Message: fmt.Sprintf("the session has no cursor %d: it was read to its end, "+
 				"cancelled, not used for too long, or opened in an earlier session", cursor), Outcome: NotApplied}
 		}
-		got.plan, got.scope = opened.plan.Next(request), opened.scope
 	}
-	body, err := c.exchange.Do(ctx, l, encoded.Body)
-	if err != nil {
-		return fail(err)
+	if body == nil {
+		if body, err = c.exchange.Do(ctx, l, encoded.Body); err != nil {
+			return fail(err)
+		}
 	}
 	reply, err := c.name(ctx, body, got.sent, form)
 	if err != nil {

@@ -182,6 +182,16 @@ func (o *Opened) Refusal() *Refusal {
 	return &Refusal{Fault: fault, Message: messageOf(fault), Outcome: o.refused.outcome, Retryable: o.refused.retryable}
 }
 
+// CursorClosed is the body of the reply to `cancel_cursor`. The server gives it also for a
+// cursor that it does not know.
+func CursorClosed(id uint64) ([]byte, error) {
+	t, err := load()
+	if err != nil {
+		return nil, err
+	}
+	return msgpack.Encode(msgpack.Map{{Key: t.num.cursorClosed, Value: msgpack.Map{{Key: t.num.closedID, Value: id}}}})
+}
+
 // refused is a refusal with the numbers of the wire.
 type refused struct {
 	fault   *wire.FaultError

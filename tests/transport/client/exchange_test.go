@@ -17,11 +17,11 @@ import (
 )
 
 // exchanged opens an exchange with a server that handles requests like this. c may have the
-// times and the clock.
+// times, and the clock of both sides.
 func exchanged(t *testing.T, handle func(s *peer.Session, r peer.Request) error, c exchange.Config) (*exchange.Exchange, *peer.Server) {
 	t.Helper()
 	server := peer.NewServer(t)
-	server.Handle = handle
+	server.Handle, server.Now = handle, c.Now
 	l := peer.Listen(t, peer.Kinds["plain"])
 	server.Serve(t, l)
 	pins := identity.NewMemoryStore()
@@ -111,7 +111,7 @@ func watched(t *testing.T, handle func(s *peer.Session, r peer.Request) error, i
 	c := newClock()
 	x, _ := exchanged(t, handle, exchange.Config{
 		Quiet: quiet, Answer: answer, Now: c.Now, Sleep: c.Sleep,
-		Keeper: keeper.Config{Link: link.Config{Now: c.Now, InFlight: inFlight}},
+		Keeper: keeper.Config{Now: c.Now, Link: link.Config{Now: c.Now, InFlight: inFlight}},
 	})
 	return x, c
 }
@@ -144,12 +144,12 @@ func TestASilentServer(t *testing.T) {
 		_, err := x.Do(context.Background(), l, []byte("work"))
 		failed <- err
 	}()
-	<-reached
+	peer.Soon(t, "the request at the server", reached)
 	c.passes(t)
 	close(c.sleeps(t, answer).end)
 	var cause *fault.Error
 	var request *link.RequestError
-	err := <-failed
+	err := peer.Soon(t, "the error of the request", failed)
 	if !errors.As(err, &request) || request.Outcome != link.Unknown || !errors.As(err, &cause) || cause.Code != exchange.CodeSilent {
 		t.Errorf("a request to a server that is gone: %v", err)
 	}
@@ -176,10 +176,10 @@ func TestAServerThatWorks(t *testing.T) {
 		t.Fatal(err)
 	}
 	go func() { _, _ = x.Do(context.Background(), l, []byte("work")) }()
-	<-reached
+	peer.Soon(t, "the request at the server", reached)
 	for range 3 {
 		c.passes(t)
-		<-pinged
+		peer.Soon(t, "the ping beside the long request", pinged)
 	}
 	// It sleeps again, so the last ping was answered.
 	c.sleeps(t, quiet)
@@ -193,7 +193,7 @@ func TestAServerThatSpeaks(t *testing.T) {
 	speak := make(chan struct{})
 	x, c := watched(t, func(s *peer.Session, r peer.Request) error {
 		if string(r.Body) == "ping" {
-			<-speak
+			peer.Held(speak)
 			return s.Push(1, 0, []byte("busy"))
 		}
 		return s.Reply(r.ID, r.Body)

@@ -105,8 +105,10 @@ func TestReplyToAnotherRequest(t *testing.T) {
 	}
 	// A slot that the request does not have.
 	other := m(3, m(0, m(0, 1, 1, m(1, m(1, list())), 2, list(), 4, 5)))
-	if text, err := tried(plan(t, one(people)), known, encode(t, other)); err == nil {
-		t.Errorf("a second operation is accepted: %s", text)
+	text, err := tried(plan(t, one(people)), known, encode(t, other))
+	const why = "speaks of the operation number 1, counted from 0, and the request has only 1"
+	if err == nil || !strings.Contains(err.Error(), why) {
+		t.Errorf("a second operation gives %s, %v", text, err)
 	}
 	for _, reply := range []any{
 		// Columns, and the request names none.

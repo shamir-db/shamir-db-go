@@ -51,11 +51,13 @@ type place struct {
 // question is what the server is asked about one repository.
 type question struct {
 	answered chan struct{}
-	// forAll: it reads a dictionary that is not here at all, so its failure is that of
+
+	// The rest is set before answered is closed.
+
+	// forAll: it has read a dictionary that was not here at all, so its failure is that of
 	// everybody who waits. Another one fails only for who has begun it.
 	forAll bool
-	// err is set before answered is closed.
-	err error
+	err    error
 }
 
 // New makes an empty cache. Close ends it.
@@ -155,14 +157,14 @@ func (c *Cache) exit(at address, p *place) {
 }
 
 // ask gives the question that is under way about a repository, or begins this one. isNew
-// tells which.
-func (c *Cache) ask(at address, p *place, forAll bool, work func(ctx context.Context) error) (q *question, isNew bool) {
+// tells which. forAll is that of question.
+func (c *Cache) ask(at address, p *place, work func(ctx context.Context) (forAll bool, err error)) (q *question, isNew bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if p.question != nil {
 		return p.question, false
 	}
-	q = &question{answered: make(chan struct{}), forAll: forAll}
+	q = &question{answered: make(chan struct{})}
 	if c.ctx.Err() != nil {
 		q.err = &Error{Repo: at.repo, Err: context.Cause(c.ctx)}
 		close(q.answered)
@@ -171,13 +173,13 @@ func (c *Cache) ask(at address, p *place, forAll bool, work func(ctx context.Con
 	p.question = q
 	p.busy++
 	c.asking.Go(func() {
-		err := work(c.ctx)
+		forAll, err := work(c.ctx)
 		c.mu.Lock()
 		defer c.mu.Unlock()
 		if err != nil && c.ctx.Err() != nil {
 			err = &Error{Repo: at.repo, Err: context.Cause(c.ctx)}
 		}
-		q.err, p.question = err, nil
+		q.forAll, q.err, p.question = forAll, err, nil
 		c.leave(at, p)
 		close(q.answered)
 	})
@@ -247,6 +249,18 @@ func (c *Cache) Apply(grants []frame.Dictionary) {
 	}
 }
 
+// AskAgain is for a new session: names that were refused are wished for again, because the
+// user may have got the right to register them.
+func (c *Cache) AskAgain() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, p := range c.places {
+		if p.current != nil {
+			p.current.askAgain()
+		}
+	}
+}
+
 // Forget gives up the dictionaries that a request has declared, after the server has said
 // that one of them is not the present one.
 func (c *Cache) Forget(s *Scope) {
@@ -312,11 +326,7 @@ func (c *Cache) learn(ctx context.Context, at address, fields []named.WantedFiel
 		if need.nothing() {
 			return d, ids, nil
 		}
-		q, isMine := c.ask(at, p, need.all, func(ctx context.Context) error {
-			// Somebody else may have learned it meanwhile.
-			d, _, need := c.missing(p, fields, since)
-			return c.learnMore(ctx, at, p, d, need)
-		})
+		q, isMine := c.ask(at, p, func(ctx context.Context) (bool, error) { return c.learnMore(ctx, at, p, fields, since) })
 		if isMine {
 			asked++
 		}
@@ -358,38 +368,47 @@ func (c *Cache) missing(p *place, fields []named.WantedField, since uint64) (d *
 	return d, found.ids, n
 }
 
-// learnMore makes one step towards what is missing.
-func (c *Cache) learnMore(ctx context.Context, at address, p *place, d *Dictionary, n need) error {
+// learnMore makes one step towards what is missing. It looks for that itself: somebody else
+// may have learned it since the caller has looked.
+func (c *Cache) learnMore(ctx context.Context, at address, p *place, fields []named.WantedField, since uint64) (forAll bool, err error) {
+	d, _, n := c.missing(p, fields, since)
 	switch {
 	case n.all:
-		return c.read(ctx, at, p, nil)
+		return true, c.read(ctx, at, p, nil)
 	case len(n.written) > 0:
-		return c.register(ctx, at, p, d, n.written)
+		return false, c.register(ctx, at, p, d, n.written)
 	case n.newer:
-		return c.read(ctx, at, p, d)
+		return false, c.read(ctx, at, p, d)
 	case len(n.wished) > 0:
 		err := c.register(ctx, at, p, d, n.wished)
 		var refused *Error
 		if errors.As(err, &refused) && slices.Contains(unwritable, refused.Refused) {
-			// Not asked for again: a reading finds what another writer registers.
+			// Not asked for again in this session: a reading finds what another writer
+			// registers.
 			d.refuse(n.wished)
-			return nil
+			return false, nil
 		}
-		return err
+		return false, err
 	}
-	return nil
+	return false, nil
 }
 
 // unwritable are the refusals after which a read goes on without a name that it wishes for:
 // the user may not register names, the server only reads, or the dictionary is full.
 var unwritable = []string{"access_denied", "read_only_replica", "online_backup_follower_read_only", "interner_quota_exceeded"}
 
+// isGone reports whether a refusal says that a dictionary is not that of the repository any
+// more. Any other one, such as `server_busy`, says nothing about it.
+func isGone(refused string) bool {
+	return refused == codeMismatch || refused == "unknown_repo" || refused == "unknown_db"
+}
+
 // read asks for the names, or for those that are newer than d. When d is no longer the
 // dictionary of the repository, it gives d up and returns nil: the next round reads all.
 func (c *Cache) read(ctx context.Context, at address, p *place, d *Dictionary) error {
 	began := c.tick()
 	receipt, refused, err := c.dump(ctx, at, d)
-	if d != nil && (refused != "" || err == nil && receipt.incarnation != d.incarnation) {
+	if d != nil && (isGone(refused) || err == nil && receipt.incarnation != d.incarnation) {
 		c.drop(p, d)
 		return nil
 	}
@@ -450,12 +469,12 @@ func (c *Cache) readFor(ctx context.Context, s *Scope, repo string, ids []uint64
 		if d != nil && d.hasAll(ids) {
 			return nil
 		}
-		q, isMine := c.ask(at, p, false, func(ctx context.Context) error {
+		q, isMine := c.ask(at, p, func(ctx context.Context) (bool, error) {
 			if d != nil {
-				return c.readNewer(ctx, at, p, d)
+				return false, c.readNewer(ctx, at, p, d)
 			}
 			// The request has declared none, for example because it has made the repository.
-			return c.read(ctx, at, p, nil)
+			return false, c.read(ctx, at, p, nil)
 		})
 		if err := q.wait(ctx, repo); err != nil {
 			return err
@@ -476,11 +495,11 @@ func (c *Cache) readNewer(ctx context.Context, at address, p *place, d *Dictiona
 	began := c.tick()
 	receipt, refused, err := c.dump(ctx, at, d)
 	switch {
-	case refused != "" || err == nil && receipt.incarnation != d.incarnation:
+	case isGone(refused) || err == nil && receipt.incarnation != d.incarnation:
 		c.drop(p, d)
 		return &Error{Repo: at.repo, Refused: refused, Err: ErrReplaced}
 	case err != nil:
-		return &Error{Repo: at.repo, Err: err}
+		return &Error{Repo: at.repo, Refused: refused, Err: err}
 	}
 	d.add(receipt.entries)
 	d.reach(receipt.mark)

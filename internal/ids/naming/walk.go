@@ -244,7 +244,7 @@ func (w *walk) byAlias(item *schema.Ref, v any, at *tree.Place, in scope) (any, 
 func operationAt(body []named.Operation, slot any, at *tree.Place) (*named.Operation, error) {
 	number, _ := slot.(uint64)
 	if number >= uint64(len(body)) {
-		return nil, at.Refuse("the reply names the operation %d, and the request has %d there", number, len(body))
+		return nil, at.Refuse("the reply speaks of the operation number %d, counted from 0, and the request has only %d", number, len(body))
 	}
 	return &body[number], nil
 }

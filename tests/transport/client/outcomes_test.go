@@ -11,6 +11,7 @@ import (
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 func inserted() query.InsertOp { return query.Insert("users", map[string]any{"name": "Ada"}) }
@@ -191,7 +192,7 @@ func TestACutBeforeAndWithinTheWrite(t *testing.T) {
 			return a.reply(batch(m(1, []any{})))
 		}
 		reached <- struct{}{}
-		<-writing
+		peer.Held(writing)
 		// The client is in the middle of a request that is larger than what the systems
 		// keep for both sides.
 		err := a.ReadPart(1 << 20)
@@ -205,15 +206,15 @@ func TestACutBeforeAndWithinTheWrite(t *testing.T) {
 		_, err := client.Execute(patient(t), "app", inBatch["write"])
 		first <- err
 	}()
-	<-reached
+	peer.Soon(t, "the first write at the server", reached)
 	go func() {
 		large := query.Insert("users", map[string]any{"name": make([]byte, 15<<20)})
 		_, err := client.Run(patient(t), "app", large)
 		second <- err
 	}()
 	close(writing)
-	wantError(t, "a write that is at work", <-first, shamir.ErrConnection, shamir.OutcomeUnknown)
-	wantError(t, "a write that was not written to its end", <-second, shamir.ErrConnection, shamir.OutcomeUnknown)
+	wantError(t, "a write that is at work", peer.Soon(t, "the error of the first write", first), shamir.ErrConnection, shamir.OutcomeUnknown)
+	wantError(t, "a write that was not written to its end", peer.Soon(t, "the error of the second write", second), shamir.ErrConnection, shamir.OutcomeUnknown)
 	// The connection is gone when the next request comes.
 	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
 		t.Errorf("a write after the cut: %v", err)
@@ -228,7 +229,7 @@ func TestACutBeforeAndWithinTheWrite(t *testing.T) {
 func TestACutWhileTheReplyIsNamed(t *testing.T) {
 	d := newDatabase("name")
 	d.answer = func(a *asked) error {
-		return a.reply(batch(m(1, []any{row(someID, uint64(1), "Ada", uint64(2), 37)})))
+		return a.reply(batch(m(1, []any{row(someID, uint64(1), "Ada", d.id("age"), 37)})))
 	}
 	reads := 0
 	d.before = func(a *asked, _ string) error {
@@ -240,8 +241,12 @@ func TestACutWhileTheReplyIsNamed(t *testing.T) {
 	}
 	client, _ := start(t, d)
 	_, err := client.Execute(patient(t), "app", inBatch["write"])
-	if failure := wantError(t, "a reply without its names", err, shamir.ErrConnection, shamir.Applied); failure.Retryable {
+	failure := wantError(t, "a reply without its names", err, shamir.ErrConnection, shamir.Applied)
+	if failure.Retryable {
 		t.Error("a write that is in effect must not be sent again")
+	}
+	if !strings.Contains(failure.Message, "field names") {
+		t.Errorf("the error does not say what was cut: %q", failure.Message)
 	}
 }
 
@@ -299,13 +304,48 @@ func TestACutWhileLearning(t *testing.T) {
 	wantSeen(t, d, "read main", "request")
 }
 
+// The connection breaks while two requests wait for the same names: neither was sent, and
+// both may be sent again.
+func TestACutWhileTwoWaitForNames(t *testing.T) {
+	d := newDatabase("name")
+	release := make(chan struct{})
+	var cut atomic.Bool
+	d.before = func(a *asked, _ string) error {
+		if cut.Swap(true) {
+			return nil
+		}
+		peer.Held(release)
+		a.Cut()
+		return errCut
+	}
+	client, _ := start(t, d)
+	errs := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := client.Execute(patient(t), "app", inBatch["write"])
+			errs <- err
+		}()
+	}
+	wantWaiting(t, waitsForNames, 2)
+	close(release)
+	for range 2 {
+		err := peer.Soon(t, "the error of a write", errs)
+		if failure := wantError(t, "a write whose names were cut off", err, shamir.ErrConnection, shamir.NotApplied); !failure.Retryable {
+			t.Errorf("another try is of use: %v", failure)
+		}
+	}
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Errorf("the next request: %v", err)
+	}
+}
+
 func TestTheEndOfAContext(t *testing.T) {
 	d := newDatabase("name")
 	reached, release := make(chan struct{}, 2), make(chan struct{})
 	d.answer = func(a *asked) error {
 		if a.batchID() == 1 {
 			reached <- struct{}{}
-			<-release
+			peer.Held(release)
 		}
 		return a.reply(batch(m(1, []any{})))
 	}
@@ -320,9 +360,9 @@ func TestTheEndOfAContext(t *testing.T) {
 		_, err := client.Execute(ctx, "app", inBatch["write"])
 		failed <- err
 	}()
-	<-reached
+	peer.Soon(t, "the write at the server", reached)
 	cancel()
-	err := <-failed
+	err := peer.Soon(t, "the error of the write", failed)
 	wantError(t, "a write that nobody waits for", err, shamir.ErrCanceled, shamir.OutcomeUnknown)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("the cause is lost: %v", err)
@@ -362,7 +402,7 @@ func TestTheDeadlineOfTheClient(t *testing.T) {
 		t.Fatalf("a request that takes too long: %v", err)
 	}
 	if failure.Outcome == shamir.OutcomeUnknown {
-		<-reached
+		peer.Soon(t, "the request at the server", reached)
 	} else if failure.Outcome != shamir.NotApplied {
 		t.Errorf("the outcome is %v", failure.Outcome)
 	}

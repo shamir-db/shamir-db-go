@@ -12,6 +12,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	"github.com/shamir-db/shamir-db-go/internal/session/login"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 func loginKey(t *testing.T, seed byte) *credential.Ed25519 {
@@ -219,7 +220,7 @@ type waitingSigner struct {
 
 func (w *waitingSigner) Sign(ctx context.Context, message []byte) ([]byte, error) {
 	close(w.asked)
-	<-w.release
+	peer.Held(w.release)
 	return w.Ed25519.Sign(ctx, message)
 }
 
@@ -239,7 +240,7 @@ func TestKeyLoginAbortedWhileSigning(t *testing.T) {
 	}
 	challenge := s.onHello(out)
 	go func() {
-		<-signer.asked
+		peer.Held(signer.asked)
 		h.Abort()
 		close(signer.release)
 	}()

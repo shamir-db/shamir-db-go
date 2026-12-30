@@ -128,6 +128,7 @@ type numbers struct {
 	changeKey, changeValue                           uint64
 	identityTarget, receiptIncarnation               uint64
 	receiptMark, receiptNames                        uint64
+	cursorClosed, closedID                           uint64
 }
 
 var load = sync.OnceValues(func() (*tables, error) {
@@ -179,6 +180,9 @@ var load = sync.OnceValues(func() (*tables, error) {
 			receiptIncarnation: find.VariantMember("DictionaryReceipt", "dump", "incarnation"),
 			receiptMark:        find.VariantMember("DictionaryReceipt", "dump", "watermark"),
 			receiptNames:       find.VariantMember("DictionaryReceipt", "dump", "entries"),
+
+			cursorClosed: find.Variant("DbResponse", "cursor_closed"),
+			closedID:     find.VariantMember("DbResponse", "cursor_closed", "cursor_id"),
 		},
 	}
 	for name, own := range ownFunctions() {

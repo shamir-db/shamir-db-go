@@ -117,7 +117,7 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 		return nil, identity.Refuse(fault.CodeSignature, step, "the server did not prove the key it shows", c.ServerKey)
 	}
 	if now > c.ExpiresAtNS {
-		return nil, fault.New(fault.Protocol, fault.CodeExpired, step, "the challenge has expired")
+		return nil, expired(step)
 	}
 	rotation, err := identity.CheckPin(step, c.ServerKey, c.Rotation, k.trust, now)
 	if err != nil {

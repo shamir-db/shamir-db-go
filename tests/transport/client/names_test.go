@@ -94,8 +94,7 @@ func TestAReadRegistersNothing(t *testing.T) {
 	}
 }
 
-// Two callers that need the same new name cause one registration. That the second one waits
-// for it is in the tests of package dictionary, where the clock can tell.
+// Two callers that need the same new name cause one registration.
 func TestTwoCallersRegisterOnce(t *testing.T) {
 	d := newDatabase("name")
 	reached, release := make(chan struct{}), make(chan struct{})
@@ -103,7 +102,7 @@ func TestTwoCallersRegisterOnce(t *testing.T) {
 	d.before = func(_ *asked, event string) error {
 		if strings.HasPrefix(event, "register") {
 			once.Do(func() { close(reached) })
-			<-release
+			peer.Held(release)
 		}
 		return nil
 	}
@@ -115,11 +114,12 @@ func TestTwoCallersRegisterOnce(t *testing.T) {
 		errs <- err
 	}
 	go run()
-	<-reached
+	peer.Soon(t, "the registration at the server", reached)
 	go run()
+	wantWaiting(t, waitsForNames, 2)
 	close(release)
 	for range 2 {
-		if err := <-errs; err != nil {
+		if err := peer.Soon(t, "the answer to a request", errs); err != nil {
 			t.Error(err)
 		}
 	}
@@ -217,36 +217,42 @@ func TestACallAfterAReplacedRepository(t *testing.T) {
 	wantSeen(t, d, "read main", "stale main", "read main", "read main")
 }
 
-// A batch that drops a repository and makes it again declares neither: the old one is gone
-// when its last operations run, and the new one has no names yet.
+// A batch that drops a repository and makes it again, or gives its name to another one,
+// declares neither: the old one is gone when its last operations run, and nobody knows the
+// names of the new one yet.
 func TestARepositoryThatTheBatchMakes(t *testing.T) {
-	d := newDatabase("name")
-	var scopes atomic.Int32
-	d.answer = func(a *asked) error {
-		scopes.Store(int32(len(a.scopes())))
-		return a.reply(batch(m(1, []any{}), m(1, []any{}), m(1, []any{})))
+	for name, made := range map[string]string{
+		"a repository that is made again": `{"create_repo": "main"}`,
+		"another one that gets its name":  `{"rename_repo": "other", "to": "main"}`,
+	} {
+		d := newDatabase("name")
+		client, _ := start(t, d)
+		if _, err := client.Run(patient(t), "app", users("name")); err != nil {
+			t.Fatal(err)
+		}
+		var scopes atomic.Int32
+		d.swap(func(a *asked) error {
+			scopes.Store(int32(len(a.scopes())))
+			return a.reply(batch(m(1, []any{}), m(1, []any{}), m(1, []any{})))
+		})
+		again := func(table string) shamir.NamedJSON {
+			return shamir.NamedJSON(`{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {
+				"a": {"drop_repo": "main", "cascade": true}, "b": ` + made + `, "c": {"create_table": "users"` + table + `}
+			}}}`)
+		}
+		if _, err := client.Do(patient(t), again(`, "retention": {"max_count": 5}`)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if declared := scopes.Load(); declared != 0 {
+			t.Errorf("%s: the batch declares %d dictionaries", name, declared)
+		}
+		_, err := client.Do(patient(t), again(`, "schema": [{"path": ["name"], "type": "string"}]`))
+		failure := wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+		if !strings.Contains(failure.Message, `"main"`) {
+			t.Errorf("%s: the message is %q", name, failure.Message)
+		}
+		wantSeen(t, d, "read main")
 	}
-	client, _ := start(t, d)
-	if _, err := client.Run(patient(t), "app", users("name")); err != nil {
-		t.Fatal(err)
-	}
-	again := func(table string) shamir.NamedJSON {
-		return shamir.NamedJSON(`{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {
-			"a": {"drop_repo": "main", "cascade": true}, "b": {"create_repo": "main"}, "c": {"create_table": "users"` + table + `}
-		}}}`)
-	}
-	if _, err := client.Do(patient(t), again(`, "retention": {"max_count": 5}`)); err != nil {
-		t.Fatal(err)
-	}
-	if declared := scopes.Load(); declared != 0 {
-		t.Errorf("the batch declares %d dictionaries", declared)
-	}
-	_, err := client.Do(patient(t), again(`, "schema": [{"path": ["name"], "type": "string"}]`))
-	failure := wantError(t, "field names of a repository that is not there yet", err, shamir.ErrInvalid, shamir.NotApplied)
-	if !strings.Contains(failure.Message, `"main"`) {
-		t.Errorf("the message is %q", failure.Message)
-	}
-	wantSeen(t, d, "read main")
 }
 
 // The server gives the versions of a record their number and time only under names that have
@@ -267,7 +273,7 @@ func TestAFullHistory(t *testing.T) {
 
 	d = newDatabase("name")
 	d.refuseNames(faultDenied)
-	client, _ = start(t, d)
+	client, server := start(t, d)
 	for range 2 {
 		if result, err = client.Run(patient(t), "app", history); err != nil || !result.Unnumbered {
 			t.Errorf("without the right to register: got %+v, %v", result, err)
@@ -278,6 +284,17 @@ func TestAFullHistory(t *testing.T) {
 	wantSeen(t, d, "read main", "register main _version _ts", "read main")
 	if result, err = client.Run(patient(t), "app", history.Select(query.Field("name"))); err != nil || result.Unnumbered {
 		t.Errorf("a history of one column: got %+v, %v", result, err)
+	}
+
+	// The user gets the right, and the next session asks again.
+	d.refuseNames(0)
+	before := d.swap(func(a *asked) error { return errors.Join(a.Refuse(a.id, "session_expired"), errCut) })
+	_, err = client.Run(patient(t), "app", users("name"))
+	wantError(t, "a request in a session that is over", err, shamir.ErrSessionExpired, shamir.NotApplied)
+	d.swap(before)
+	server.ForgetSession()
+	if result, err = client.Run(patient(t), "app", history); err != nil || result.Unnumbered {
+		t.Errorf("with the right to register: got %+v, %v", result, err)
 	}
 }
 
@@ -399,17 +416,26 @@ func TestPagesOfACursor(t *testing.T) {
 	if reply.More || reply.Page.Rows[0].Fields["name"] != "Kim" {
 		t.Errorf("the second page: %+v", reply)
 	}
-	// The cursor is at its end, so nothing is remembered of it.
+	// The cursor is at its end, so nothing is remembered of it. To close it is no error.
 	_, err = client.Do(patient(t), query.FetchNextRequest(cursor, 0))
 	wantError(t, "a page of a cursor at its end", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+	reply, err = client.Do(patient(t), query.CancelCursorRequest(cursor))
+	if err != nil || reply.Kind != "cursor_closed" || reply.Members["cursor_id"] != int64(cursor) {
+		t.Errorf("closing a cursor at its end: %+v, %v", reply, err)
+	}
+	text, err := client.DoNamed(patient(t), []byte(`{"op": "cancel_cursor", "cursor_id": 7}`))
+	if err != nil || string(text) != `{"kind":"cursor_closed","cursor_id":7}` {
+		t.Errorf("the same as text: %s, %v", text, err)
+	}
 }
 
 // The numbers of cursors begin anew when the server does, so an old one may be the number of
 // another cursor then.
 func TestCursorsOfASession(t *testing.T) {
 	d := newDatabase("name")
-	var fetched atomic.Int32
+	var fetched, requests atomic.Int32
 	d.answer = func(a *asked) error {
+		requests.Add(1)
 		if a.kind == requestFetchNext && fetched.Add(1) == 1 {
 			return a.reply(refusal(faultCursorExpired))
 		}
@@ -438,12 +464,14 @@ func TestCursorsOfASession(t *testing.T) {
 	wantError(t, "a request in a session that is over", err, shamir.ErrSessionExpired, shamir.NotApplied)
 	d.swap(before)
 	server.ForgetSession()
-	sent := fetched.Load()
-	for _, request := range []shamir.Request{next, query.CancelCursorRequest(7)} {
-		_, err = client.Do(patient(t), request)
-		wantError(t, "a cursor of the last session", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+	sent := requests.Load()
+	_, err = client.Do(patient(t), next)
+	wantError(t, "a cursor of the last session", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+	// It has ended with its session, and the number may be that of another one now.
+	if reply, err := client.Do(patient(t), query.CancelCursorRequest(7)); err != nil || reply.Kind != "cursor_closed" {
+		t.Errorf("closing a cursor of the last session: %+v, %v", reply, err)
 	}
-	if fetched.Load() != sent {
+	if requests.Load() != sent {
 		t.Error("the server was asked for a cursor of another session")
 	}
 }

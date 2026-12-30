@@ -31,7 +31,7 @@ func against(t *testing.T, kind address.Kind, ctx context.Context, o channel.Opt
 		if server != nil {
 			server(raw)
 		}
-		<-over
+		peer.Held(over)
 	}()
 	c, err := channel.Open(ctx, l.Endpoint, o)
 	if err == nil {
@@ -39,7 +39,7 @@ func against(t *testing.T, kind address.Kind, ctx context.Context, o channel.Opt
 	}
 	close(over)
 	l.Close()
-	<-done
+	peer.Soon(t, "the end of the listener", done)
 	return err
 }
 
@@ -76,7 +76,7 @@ func TestOpenIsGivenUp(t *testing.T) {
 		}()
 		_, err := channel.Open(ctx, l.Endpoint, channel.Options{})
 		wantFault(t, "an upgrade that is not answered", err, fault.ErrLocal)
-		if err := <-done; err != nil {
+		if err := peer.Soon(t, "the end of the listener", done); err != nil {
 			t.Error(err)
 		}
 	})
@@ -112,7 +112,7 @@ func TestCertificate(t *testing.T) {
 					_, _ = l.Accept()
 				}()
 				_, err := channel.Open(patient(t), l.Endpoint, o)
-				<-done
+				peer.Soon(t, "the end of the listener", done)
 				if f := wantFault(t, what, err, fault.ErrIdentity); f.Code != channel.CodeCertificate {
 					t.Errorf("%s: %v", what, err)
 				}
@@ -148,7 +148,7 @@ func TestUpgradeIsRefused(t *testing.T) {
 				if _, err := c.ReadUpgrade(); err == nil {
 					_ = c.WriteRaw([]byte(answer))
 				}
-				<-over
+				peer.Held(over)
 			}()
 			c, err := channel.Open(patient(t), l.Endpoint, channel.Options{})
 			if c != nil || err == nil || errors.Is(err, fault.ErrLocal) {
@@ -156,7 +156,7 @@ func TestUpgradeIsRefused(t *testing.T) {
 			}
 			close(over)
 			l.Close()
-			<-done
+			peer.Soon(t, "the end of the listener", done)
 		})
 	}
 	// The one word that is missing is the subprotocol.
@@ -178,6 +178,6 @@ func TestUpgradeIsRefused(t *testing.T) {
 		}()
 		_, err := channel.Open(patient(t), l.Endpoint, channel.Options{})
 		wantFault(t, "no subprotocol", err, fault.ErrProtocol)
-		<-done
+		peer.Soon(t, "the end of the listener", done)
 	})
 }

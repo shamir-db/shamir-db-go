@@ -79,6 +79,8 @@ func TestOpen(t *testing.T) {
 		"a new server without a memory":     {addr, password, []shamir.Option{shamir.TrustNewServer()}},
 		"the same in the address":           {addr + "&accept_new_host=1", password, nil},
 		"a function that has to keep a pin": {addr, password, []shamir.Option{shamir.WithPinFunc(known), shamir.TrustNewServer()}},
+		"a function and a pin":              {addr, password, []shamir.Option{shamir.WithPinFunc(known), shamir.WithPin(pin)}},
+		"two stores":                        {addr, password, []shamir.Option{shamir.WithPinFunc(known), shamir.WithPinFile("pins.json")}},
 	} {
 		_, err := shamir.Open(patient(t), test.addr, test.credentials, test.options...)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
@@ -130,7 +132,7 @@ func TestManyRequestsAtOnce(t *testing.T) {
 		}()
 	}
 	for range count {
-		if err := <-errs; err != nil {
+		if err := peer.Soon(t, "the answer to a request", errs); err != nil {
 			t.Error(err)
 		}
 	}
@@ -198,31 +200,93 @@ func TestConfirmedOperations(t *testing.T) {
 	wantSeen(t, d, append(slices.Clone(once), once...)...)
 }
 
-// Everything that a client has started ends with Close, also when requests are at work.
+// Everything that a client has started ends with Close, also when requests are at work. The
+// server is busy and does not confirm the logout: a context that is cancelled gives it no
+// more than 2 seconds, however late its deadline is.
 func TestCloseWithRequestsAtWork(t *testing.T) {
+	for name, cancelled := range map[string]func(cancel func()){
+		"before": func(cancel func()) { cancel() },
+		"during": func(cancel func()) { time.AfterFunc(50*time.Millisecond, cancel) },
+	} {
+		d := newDatabase("name")
+		reached, release := make(chan struct{}, 1), make(chan struct{})
+		d.answer = func(a *asked) error {
+			reached <- struct{}{}
+			peer.Held(release)
+			return errCut
+		}
+		client, _ := start(t, d)
+		failed, closed := make(chan error, 1), make(chan error, 1)
+		go func() {
+			_, err := client.Execute(context.Background(), "app", inBatch["write"])
+			failed <- err
+		}()
+		peer.Soon(t, "the write at the server", reached)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Hour)
+		cancelled(cancel)
+		go func() { closed <- client.Close(ctx) }()
+		if err := peer.Soon(t, "the end of Close", closed); err == nil {
+			t.Errorf("%s: the logout was not confirmed, and Close does not say so", name)
+		}
+		wantError(t, name+": a write at work", peer.Soon(t, "the error of the write", failed), shamir.ErrClosed, shamir.OutcomeUnknown)
+		close(release)
+		wantNoGoroutines(t)
+		cancel()
+	}
+}
+
+// Close ends the reading of names too, and the request that waits for them was never sent.
+func TestCloseWhileNamesAreRead(t *testing.T) {
 	d := newDatabase("name")
 	reached, release := make(chan struct{}, 1), make(chan struct{})
-	d.answer = func(a *asked) error {
+	d.before = func(*asked, string) error {
 		reached <- struct{}{}
-		<-release
+		peer.Held(release)
 		return errCut
 	}
 	client, _ := start(t, d)
 	failed := make(chan error, 1)
 	go func() {
-		_, err := client.Execute(patient(t), "app", inBatch["write"])
+		_, err := client.Execute(context.Background(), "app", inBatch["write"])
 		failed <- err
 	}()
-	<-reached
-	// The server is busy and does not confirm the logout.
-	ctx, cancel := context.WithCancel(patient(t))
-	cancel()
-	if err := client.Close(ctx); err == nil {
+	peer.Soon(t, "the reading of names at the server", reached)
+	ended, end := context.WithCancel(context.Background())
+	end()
+	if err := client.Close(ended); err == nil {
 		t.Error("the logout was not confirmed, and Close does not say so")
 	}
-	wantError(t, "a write at work", <-failed, shamir.ErrClosed, shamir.OutcomeUnknown)
+	wantError(t, "a write that waits for names", peer.Soon(t, "the error of the write", failed), shamir.ErrClosed, shamir.NotApplied)
 	close(release)
 	wantNoGoroutines(t)
+}
+
+// waitsForNames is where a request waits for an answer about names.
+const waitsForNames = "dictionary.(*question).wait"
+
+// wantWaiting waits until so many goroutines are in a function: only then a test knows that
+// they wait there.
+func wantWaiting(t *testing.T, function string, count int) {
+	t.Helper()
+	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+		waiting := 0
+		for stack := range strings.SplitSeq(stacks(), "\n\n") {
+			if strings.Contains(stack, function+"(") {
+				waiting++
+			}
+		}
+		switch {
+		case waiting == count:
+			return
+		case time.Now().After(end):
+			t.Fatalf("%d goroutines are in %s, want %d", waiting, function, count)
+		}
+	}
+}
+
+func stacks() string {
+	all := make([]byte, 4<<20)
+	return string(all[:runtime.Stack(all, true)])
 }
 
 // wantNoGoroutines waits until no goroutine of a client is left. Those of the server in the
@@ -230,10 +294,9 @@ func TestCloseWithRequestsAtWork(t *testing.T) {
 func wantNoGoroutines(t *testing.T) {
 	t.Helper()
 	const module = "github.com/shamir-db/shamir-db-go"
-	stacks := make([]byte, 4<<20)
 	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
 		var left []string
-		for stack := range strings.SplitSeq(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+		for stack := range strings.SplitSeq(stacks(), "\n\n") {
 			if strings.Contains(stack, module+"/internal/") && !strings.Contains(stack, module+"/tests/") {
 				left = append(left, stack)
 			}
@@ -264,8 +327,8 @@ func TestCloseWithoutAPlace(t *testing.T) {
 			failed <- err
 		}()
 	}
-	<-reached
-	<-reached
+	peer.Soon(t, "the first write at the server", reached)
+	peer.Soon(t, "the second write at the server", reached)
 	// A third one waits for a place until its context ends.
 	soon, cancel := context.WithTimeout(patient(t), 10*time.Millisecond)
 	defer cancel()
@@ -275,7 +338,7 @@ func TestCloseWithoutAPlace(t *testing.T) {
 		t.Errorf("the logout: %v", err)
 	}
 	for range 2 {
-		wantError(t, "a write at work", <-failed, shamir.ErrClosed, shamir.OutcomeUnknown)
+		wantError(t, "a write at work", peer.Soon(t, "the error of the write", failed), shamir.ErrClosed, shamir.OutcomeUnknown)
 	}
 	if got := server.Events(); !slices.Equal(got, []string{"key", "logout"}) {
 		t.Errorf("the server saw %q", got)

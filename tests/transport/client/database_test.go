@@ -54,17 +54,17 @@ var (
 func m(pairs ...any) msgpack.Map {
 	out := msgpack.Map{}
 	for i := 0; i < len(pairs); i += 2 {
-		key := pairs[i]
-		if number, ok := key.(int); ok {
-			key = uint64(number)
-		}
-		value := pairs[i+1]
-		if number, ok := value.(int); ok {
-			value = uint64(number)
-		}
-		out = append(out, msgpack.Entry{Key: key, Value: value})
+		out = append(out, msgpack.Entry{Key: unsigned(pairs[i]), Value: unsigned(pairs[i+1])})
 	}
 	return out
+}
+
+// unsigned lets a test write 3 for the uint64 that the wire has.
+func unsigned(v any) any {
+	if number, ok := v.(int); ok {
+		return uint64(number)
+	}
+	return v
 }
 
 func member(v any, number int) any {
@@ -291,7 +291,8 @@ func (a *asked) batchID() uint64 {
 func (a *asked) reply(tree any) error {
 	body, err := msgpack.Encode(tree)
 	if err != nil {
-		return err
+		// An error would only end the connection, and the test would take that for a cut.
+		panic(fmt.Sprintf("the test makes a reply that can not be written: %v", err))
 	}
 	return a.Reply(a.id, body)
 }
@@ -314,7 +315,7 @@ const someID = "8C2kCzsB2fJy9MiZos1mS"
 func row(id string, fields ...any) any {
 	record := msgpack.Map{}
 	for i := 0; i < len(fields); i += 2 {
-		record = append(record, msgpack.Entry{Key: ids.FieldKey(fields[i].(uint64)), Value: fields[i+1]})
+		record = append(record, msgpack.Entry{Key: ids.FieldKey(fields[i].(uint64)), Value: unsigned(fields[i+1])})
 	}
 	return m(recordFull, m(0, msgpack.Packed{Value: record}, 1, id))
 }

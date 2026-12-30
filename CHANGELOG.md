@@ -27,7 +27,7 @@
   `Run`, `Fetch`, `Do` and `DoNamed` for requests, `Close`. It learns the ids of field names
   by itself, puts the tags into confirmed operations, opens another connection when one
   breaks, and asks a silent server for a sign of life. `TrustNewServer` needs a store that
-  keeps the pin.
+  keeps the pin, and `WithPin` beside a store fills an empty one.
 - Results with rows as Go maps, `Decode` into structs with the tag `shamir`, and package
   `receipt` with types for the answers of administrative operations. Members of a newer
   server are named in `Reply.Unread`.

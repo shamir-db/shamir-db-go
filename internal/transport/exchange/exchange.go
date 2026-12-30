@@ -192,8 +192,8 @@ func (x *Exchange) SetCredentials(with link.Credentials) error { return x.keeper
 // Close logs out and ends the link and everything that New has started. Requests at work get
 // an unknown outcome. The error says that the server may keep the session until it runs out.
 //
-// The logout has a time of its own: 2 seconds when ctx has ended already, at least so long
-// when its deadline is near, and 5 seconds without a deadline.
+// The logout has the time of ctx, but 2 seconds in any case, also when ctx has ended already
+// or ends meanwhile, and 5 seconds at most when ctx has no deadline.
 func (x *Exchange) Close(ctx context.Context) error {
 	x.cancel()
 	x.watch.Wait()
@@ -202,19 +202,29 @@ func (x *Exchange) Close(ctx context.Context) error {
 		select {
 		case <-l.Over():
 		default:
-			own := logOut
-			if deadline, bounded := ctx.Deadline(); bounded {
-				own = max(leastLogOut, time.Until(deadline))
-			} else if ctx.Err() != nil {
-				own = leastLogOut
-			}
-			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), own)
+			own, cancel := forLogOut(ctx)
 			defer cancel()
-			err = l.LogOut(ctx)
+			err = l.LogOut(own)
 		}
 	}
 	x.keeper.Close()
 	return err
+}
+
+// forLogOut is the context of a logout, see Close.
+func forLogOut(ctx context.Context) (context.Context, context.CancelFunc) {
+	least, limit := time.Now().Add(leastLogOut), logOut
+	if deadline, bounded := ctx.Deadline(); bounded {
+		limit = max(leastLogOut, time.Until(deadline))
+	}
+	own, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+	// Cancelled is not the same as past its deadline. The timer needs no goroutine, and when
+	// it is too late it does nothing.
+	stop := context.AfterFunc(ctx, func() { time.AfterFunc(time.Until(least), cancel) })
+	return own, func() {
+		stop()
+		cancel()
+	}
 }
 
 // keepAlive is the goroutine that looks after the links.

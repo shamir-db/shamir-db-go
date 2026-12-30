@@ -36,6 +36,9 @@ type Server struct {
 	Handle func(s *Session, r Request) error
 	// Dictionaries come with every grant.
 	Dictionaries []frame.Dictionary
+	// Now is the clock of the server, time.Now when nil. A client whose clock a test moves
+	// needs the same one here: every challenge has a time.
+	Now func() time.Time
 
 	key     ed25519.PrivateKey
 	account *crypto.PasswordKeys
@@ -117,7 +120,7 @@ func (s *Server) rotation(public [32]byte) (previous ed25519.PrivateKey, items [
 	if s.previous == nil {
 		return nil, nil
 	}
-	old, until := [32]byte(s.previous[32:]), uint64(time.Now().Add(time.Hour).UnixNano())
+	old, until := [32]byte(s.previous[32:]), s.after(time.Hour)
 	return s.previous, []any{old[:], until, ed25519.Sign(s.previous, identity.RotationTranscript(old, public, until))}
 }
 
@@ -372,7 +375,16 @@ func receive(c *Conn) ([]any, error) {
 	return decoded.([]any), nil
 }
 
-func deadline() uint64 { return uint64(time.Now().Add(15 * time.Second).UnixNano()) }
+// deadline is the end of a challenge that is made now.
+func (s *Server) deadline() uint64 { return s.after(15 * time.Second) }
+
+func (s *Server) after(d time.Duration) uint64 {
+	now := time.Now
+	if s.Now != nil {
+		now = s.Now
+	}
+	return uint64(now().Add(d).UnixNano())
+}
 
 func random32() (out [32]byte) {
 	_, _ = rand.Read(out[:])
@@ -418,7 +430,7 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 	if want := s.account.Proof(message); items[0] != Account || !bytes.Equal(answer[0].([]byte), want[:]) {
 		return nil, errors.New("wrong account or password")
 	}
-	ok := frame.AuthOK{ServerKey: public, SessionID: random32(), ExpiresAtNS: deadline()}
+	ok := frame.AuthOK{ServerKey: public, SessionID: random32(), ExpiresAtNS: s.deadline()}
 	mac := crypto.HMAC(s.account.Server.Bytes(), message)
 	transcript := identity.FinalTranscript(ok, message, c.Binding)
 	var hint any
@@ -430,7 +442,7 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 		ok.ExpiresAtNS, []byte{}, uint64(0), uint64(5), hint, nil, []any{}); err != nil {
 		return nil, err
 	}
-	activation := frame.ActivationChallenge{Challenge: random32(), ExpiresAtNS: deadline(), SessionID: ok.SessionID}
+	activation := frame.ActivationChallenge{Challenge: random32(), ExpiresAtNS: s.deadline(), SessionID: ok.SessionID}
 	if err := send(c, uint64(0x20), activation.Challenge[:], activation.ExpiresAtNS, activation.SessionID[:]); err != nil {
 		return nil, err
 	}
@@ -458,7 +470,7 @@ func (s *Server) keyLogin(c *Conn, items []any) (*Session, error) {
 		SessionKey: [32]byte(items[6].([]byte)), Authority: s.Authority,
 	}
 	challenge := frame.KeyChallenge{
-		ConnectionNonce: random32(), ServerNonce: random32(), ChallengeID: [16]byte{1}, ExpiresAtNS: deadline(), ServerKey: public, ServerVersion: 1,
+		ConnectionNonce: random32(), ServerNonce: random32(), ChallengeID: [16]byte{1}, ExpiresAtNS: s.deadline(), ServerKey: public, ServerVersion: 1,
 	}
 	transcript := login.KeyChallengeTranscript(login.KeyHelloTranscript(hello, challenge, frame.Origin{}, c.Binding), challenge)
 	hash := crypto.SHA256(transcript)
@@ -493,7 +505,7 @@ func (s *Server) reconnect(c *Conn, items []any) (*Session, error) {
 		HandleDigest: login.HandleDigest(old.Handle), Generation: old.Generation, GenerationNonce: old.GenerationNonce,
 		ClientNonce: [32]byte(items[2].([]byte)), ServerNonce: random32(), NewConnectionNonce: randomSecret(), Audience: login.Audience,
 		Listener: c.Binding.Listener, Transport: uint8(c.Binding.Transport), Mode: uint8(c.Binding.Mode), Exporter: c.Binding.Exporter,
-		ServerKey: public, ServerVersion: 1, ExpiresAtNS: deadline(),
+		ServerKey: public, ServerVersion: 1, ExpiresAtNS: s.deadline(),
 	}
 	transcript := login.ReconnectTranscript(challenge)
 	if err := send(c, uint64(0x31), challenge.HandleDigest[:], challenge.Generation, challenge.GenerationNonce.Bytes(),
@@ -526,7 +538,7 @@ func (h holder) verify(transcript, proof []byte) bool {
 func (s *Server) open(event string, old *frame.Grant, holds holder, connection crypto.Secret) *frame.Grant {
 	grant := &frame.Grant{
 		Identity: randomSecret(), Handle: randomSecret(), Generation: 1, GenerationNonce: randomSecret(),
-		ConnectionNonce: connection, ExpiresAtNS: uint64(time.Now().Add(8 * time.Hour).UnixNano()),
+		ConnectionNonce: connection, ExpiresAtNS: s.after(8 * time.Hour),
 		Dictionaries: s.Dictionaries,
 	}
 	if old != nil {

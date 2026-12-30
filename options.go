@@ -106,8 +106,8 @@ type PinStore interface {
 	// Pin gives the pin of a server, or nil for one that was never saved. An error is not
 	// the same: then the client does not connect.
 	Pin(ctx context.Context, server string) (*Pin, error)
-	// Save puts pin in the place of previous. When another one than previous is stored it
-	// changes nothing and returns ErrPinChanged.
+	// Save puts pin in the place of previous. When another one than previous is stored, and
+	// not pin itself, it changes nothing and returns ErrPinChanged.
 	Save(ctx context.Context, server string, previous *Pin, pin Pin) error
 }
 
@@ -183,9 +183,10 @@ const (
 type Option func(*options)
 
 type options struct {
-	limits         Limits
+	limits Limits
+	// stores and pins count how often a store and a pin were given.
 	store          identity.Store
-	stores         int
+	stores, pins   int
 	pin            *Pin
 	acceptNew      bool
 	acceptRotation bool
@@ -219,10 +220,14 @@ func WithLimits(limits Limits) Option {
 }
 
 // WithPin expects the server with this pin. It can stand in the address too: ?pin=...
+//
+// Beside WithPinFile or WithPins it is the pin of the first login: a store without a pin of
+// this server gets it when the login has proven it. Another pin in the store is
+// ErrPinMismatch, and nothing is changed there.
 func WithPin(pin Pin) Option {
 	return func(o *options) {
 		o.pin = &pin
-		o.stores++
+		o.pins++
 	}
 }
 
@@ -270,9 +275,10 @@ func WithPinFunc(pin func(ctx context.Context, server string) (*Pin, error)) Opt
 func TrustNewServer() Option { return func(o *options) { o.acceptNew = true } }
 
 // TrustRotation follows a change of the key of the server that its old key has signed, and
-// saves the new pin where WithPinFile or WithPins keep it; beside WithPin it is forgotten
-// when the program ends. Whoever has stolen the old key can sign such a change too. Without
-// it such a change is ErrPinRotated.
+// saves the new pin where WithPinFile or WithPins keep it; without one of them it is
+// forgotten when the program ends, and with one a WithPin of the old key has to go then.
+// Whoever has stolen the old key can sign such a change too. Without this option such a
+// change is ErrPinRotated.
 func TrustRotation() Option { return func(o *options) { o.acceptRotation = true } }
 
 // WithRoots also wants the TLS certificate of the server signed by one of these authorities
@@ -287,13 +293,13 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 	trust := link.Trust{AcceptNew: o.acceptNew || target.AcceptNew, AcceptRotation: o.acceptRotation, Pins: o.store}
 	pin := (*identity.Pin)(o.pin)
 	if target.Pin != nil {
-		o.stores++
+		o.pins++
 		pin = target.Pin
 	}
-	if o.stores > 1 {
-		return trust, invalid("the pin of the server is given in more than one way", nil)
+	if o.stores > 1 || o.pins > 1 {
+		return trust, invalid("the pin of the server, or the store for it, is given more than once", nil)
 	}
-	if _, isFunction := o.store.(asked); isFunction && (trust.AcceptNew || trust.AcceptRotation) {
+	if _, isFunction := o.store.(asked); isFunction && (trust.AcceptNew || trust.AcceptRotation || pin != nil) {
 		return trust, invalid("a function can not keep a new pin: use WithPins or WithPinFile", nil)
 	}
 	if trust.AcceptNew && trust.Pins == nil {
@@ -303,11 +309,16 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 	if trust.Pins == nil {
 		// It lasts as long as the client: after a reconnect it is the same server.
 		trust.Pins = identity.NewMemoryStore()
-		if pin != nil {
-			if err := trust.Pins.Save(ctx, target.Endpoint.Authority(), nil, *pin); err != nil {
-				return trust, err
-			}
-		}
+	}
+	if pin == nil {
+		return trust, nil
+	}
+	trust.First = pin
+	server := target.Endpoint.Authority()
+	// A store that fails is told by the login, which asks it again.
+	if stored, err := trust.Pins.Pin(ctx, server); err == nil && stored != nil && !stored.Equal(*pin) {
+		return trust, &Error{Code: ErrPinMismatch, Message: fmt.Sprintf("the store has the pin %s of the server %s, and the program expects %s: "+
+			"when the server has changed its key, leave out the older one", stored, server, pin), Outcome: NotApplied}
 	}
 	return trust, nil
 }

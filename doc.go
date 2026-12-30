@@ -38,8 +38,8 @@
 //
 // A login proves that the server has the key whose SHA-256 is its pin, on this very
 // connection, so no certificate is needed for that. The pin comes from the administrator, in
-// the address, by WithPin or in a file; or TrustNewServer takes that of the first connection
-// and saves it in the file.
+// the address or by WithPin, and WithPinFile beside it keeps it for the next start; or
+// TrustNewServer takes that of the first connection and saves it in the file.
 //
 // # Field names
 //

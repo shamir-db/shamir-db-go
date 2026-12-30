@@ -162,7 +162,7 @@ func (p *passwordLogin) onActivation(_ context.Context, in []byte) ([]byte, erro
 		return nil, at(step, err)
 	}
 	if now > c.ExpiresAtNS {
-		return nil, fault.New(fault.Protocol, fault.CodeExpired, step, "the challenge has expired")
+		return nil, expired(step)
 	}
 	key, err := ActivationKey(p.keys.Client, p.message)
 	if err != nil {
