@@ -1,0 +1,25 @@
+{
+  "files": {
+    "crates/net/shamir-connect/test-vectors/argon2id_default.json": "2db89c108c80b0031466e9db5804e0a8695d9e35e50b38eb462f8ada3555faa0",
+    "crates/net/shamir-connect/test-vectors/auth_key_enrollment_v1.json": "004537a1624879e1c2a1916a66e03f83af8964b36516eb9a9e63f8393b4ab4e7",
+    "crates/net/shamir-connect/test-vectors/auth_key_session_v1.json": "71a32f06703361e938d82f812386f79e4586312415897498f65bac391cb57fe7",
+    "crates/net/shamir-connect/test-vectors/auth_message_default.json": "7f201e14a72b83a2c8553ceb9403d9f3ae602766a7ea153f2ed552396e8fe23a",
+    "crates/net/shamir-connect/test-vectors/challenge_identity_v2.json": "331281a839c4d6346336447071548baf5f3801ee2f39ffd44b0a8edb101d9737",
+    "crates/net/shamir-connect/test-vectors/challenge_layout_v2.json": "214accf2e521bb863f6a454cf3839f9a7cff415b57ef7adbcc6918c50fef0ca0",
+    "crates/net/shamir-connect/test-vectors/challenge_outer_layout_v2.json": "3225051c98531454123730c0e80c048f953d2bafd420af334df8e7f9908b80f3",
+    "crates/net/shamir-connect/test-vectors/fake_blob_default.json": "2084a396e4029dd4f7513d9d845693aa5b3f410f1212e2644cf5b937214456aa",
+    "crates/net/shamir-connect/test-vectors/http_login_transcript_v1.json": "060c279136d2fa4d7a3a674412face65cf4aeb08fbfdc7c74ac3e819ee494e93",
+    "crates/net/shamir-connect/test-vectors/identity_rotation_signed_by_old.json": "3b69a427e338ab03cedaff142fd771e8e6452d20545130a4f28e617e9e0181c3",
+    "crates/net/shamir-connect/test-vectors/identity_sig_default.json": "74d81affca5e2ee3fe1c7239a4fedccaa82750751d2dc39f4d3ab371e9011d1e",
+    "crates/net/shamir-connect/test-vectors/kdf_canonical_string_default.json": "6447a13379202457a780f77cf6fe027a6a9c2ada3091340e4e38507384bd86ef",
+    "crates/net/shamir-connect/test-vectors/numeric_session_envelopes.json": "b54566dcb79b2fcc6278a9fe6c4b8002c156e9d91933d40b36e7c3ca8f782219",
+    "crates/net/shamir-connect/test-vectors/rest_request_proof_v1.json": "2942c56bd8a4c54e8e5f62301455bf5b3e61e4006981fdf06d616fa0056e860b",
+    "crates/net/shamir-connect/test-vectors/resumption_ticket_roundtrip.json": "3ec38592cf39863c672ac3da18b3c4e56f43c7b2ffcd5b4446987dc7237f5074",
+    "crates/net/shamir-connect/test-vectors/scram_flow_default.json": "a0dad163416b2a8a5f4f2fb46695e8a6a9443ea8b82b63b72e298febc0e96899",
+    "crates/net/shamir-connect/test-vectors/session_frames_v1.json": "7797dcddb65b82497065de9dcde9e4a2be551be25a20c1df3dde889391e0554f",
+    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json": "104614bbf9738f1b09b273c546d12757a46d39b86799aeaff4b06a27295224c2",
+    "docs/guide-docs/client-server-protocol-spec/future-replies.txt": "24e8d0d8976a9f73b2a5c2e332911b5142dc9d6cb787c42b0cdb08b3ace0c2f9",
+    "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json": "6917fa4f36fd47540615196ff429129f8964c132a083b81759bdd2beee8d1ce8"
+  },
+  "source_commit": "83ba6ff520eef11b58fcae2f9ec9dbbff8629952"
+}

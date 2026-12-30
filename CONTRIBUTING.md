@@ -1,0 +1,73 @@
+# Contributing
+
+This repository is the Go client for ShamirDB. Its public API and wire support
+are still under development; do not assume compatibility guarantees that are
+not documented by the server.
+
+## CI and checks
+
+CI targets Linux and Windows with Go 1.26 and Go 1.27. It runs formatting,
+`go vet`, `staticcheck`, `go test -race`, `go mod tidy -diff`, `govulncheck`,
+and dependency-license review. License review follows only the server's
+[`deny.toml`][deny] `[licenses].allow` list; do not add license exceptions.
+
+The permitted local checks are:
+
+```sh
+gofmt -d .
+go vet ./...
+go mod tidy -diff
+staticcheck ./...
+python3 scripts/check_layout.py
+```
+
+All other checks, including tests and `govulncheck`, run in CI only. Do not
+build or test locally. `gofmt -d .` reports formatting differences without
+editing files.
+
+## Repository layout
+
+Keep each checked directory to at most **7 direct entries** and each checked
+source file to at most **1000 physical lines**. The layout checker uses tracked
+files; directories named `generated` and `testdata` are excluded from checking
+(their directory entry still counts in the parent). Run
+`python3 scripts/check_layout.py` to inspect the limits.
+
+## Server contract drift
+
+The server repository at `https://github.com/shamir-db/shamir-db` is the source
+of truth for protocol and client-facing contracts.
+
+- Update from the sibling server checkout with
+  `python3 -B scripts/contract.py update --repo ../.. --commit SHA`. Local
+  updates use committed Git blobs only and are read-only with respect to Git;
+  the requested commit must be reachable from at least one local
+  `refs/remotes/origin/*` tracking ref. The command does not fetch and refuses
+  when no usable origin tracking ref exists or the commit is not reachable.
+- Without `--repo`, update reads from the canonical upstream repository
+  `https://github.com/shamir-db/shamir-db`; other GitHub repositories are
+  rejected. `--commit SHA` selects the requested upstream commit.
+- `python3 -B scripts/contract.py check --repo ../..` checks the snapshot
+  against the commit recorded in its manifest using committed blobs only;
+  `check` also accepts `--commit SHA`, but refuses if it differs from that
+  recorded commit.
+- `python3 -B scripts/contract.py drift` compares contract content with the
+  latest upstream `master`; the weekly drift job is content-only, so unrelated
+  server commit movement does not count as contract drift.
+
+The CLI returns 0 for a successful update/check, 1 when check or drift finds
+content differences, and 2 for an invalid request or source/access error. Local
+update refusal messages begin `contract.py: error:` and distinguish a missing
+origin tracking ref (`local update refused: no origin remote-tracking refs are
+available`) from a commit outside those refs (`local update refused: commit
+<sha> is not reachable from origin remote-tracking refs`). If `--commit` is
+omitted, local update selects `HEAD` and applies the same reachability check.
+No fetch, worktree source, or non-origin remote is used.
+
+The source-list configuration is `scripts/contract-sources.json`. The snapshot
+manifest at `testdata/contract/manifest.json` records the server commit and
+SHA-256 hashes of the copied contract files; it does not record the source-list
+path. Update and review the source list and snapshot together so the selected
+sources and recorded revision describe the same contract snapshot.
+
+[deny]: https://github.com/shamir-db/shamir-db/blob/master/deny.toml
