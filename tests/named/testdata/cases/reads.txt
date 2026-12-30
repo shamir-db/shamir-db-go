@@ -550,3 +550,64 @@
 }
 ---
 {0: {0: "users", 1: {0: [0], 1: false}, 7: {2: {0: {1: 1000}, 1: {0: 9}, 2: 3, 3: 1}}}}
+
+=== batch [main] | $query into fields and columns named like parts of a result
+{
+    "source": {"from": "users"},
+    "groups": {
+        "from": "users",
+        "select": {"items": [{"type": "count_all"}]},
+        "group_by": {"fields": [["address", "city"]]}
+    },
+    "renamed": {
+        "from": "users",
+        "select": {"items": [{"type": "field", "path": ["name"], "alias": "_id"}]}
+    },
+    "reading": {
+        "from": "users",
+        "where": {
+            "op": "in",
+            "field": ["age"],
+            "values": [
+                {"$query": "source", "path": "[0].records"},
+                {"$query": "source", "path": "[].count"},
+                {"$query": "source", "path": "records.records[1].records"},
+                {"$query": "source", "path": "[0].address._id"},
+                {"$query": "groups", "path": "[0].city"},
+                {"$query": "groups", "path": "[0].count"},
+                {"$query": "groups", "path": "[0]._id"},
+                {"$query": "renamed", "path": "[0]._id"}
+            ]
+        }
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+  1: {0: {0: {0: "users", 1: {0: [{3: {0: 0}}], 1: false}, 3: {0: [[5, 300]], 2: [1]}}}, 1: true},
+  2: {0: {0: {0: "users", 1: {0: [{1: {0: [2], 1: 0}}], 1: false}}}, 1: true},
+  3: {
+    0: {
+      0: {
+        0: "users",
+        1: {0: [0], 1: false},
+        2: {
+          11: {
+            0: [3],
+            1: [
+              {8: {0: 0, 1: [{1: 0}, {0: 13}]}},
+              {8: {0: 0, 1: [2, {0: 14}]}},
+              {8: {0: 0, 1: [{1: 1}, {0: 13}]}},
+              {8: {0: 0, 1: [{1: 0}, {0: 5}, {0: 15}]}},
+              {8: {0: 1, 1: [{1: 0}, {4: 1}]}},
+              {8: {0: 1, 1: [{1: 0}, {4: 0}]}},
+              {8: {0: 1, 1: [{1: 0}, 5]}},
+              {8: {0: 2, 1: [{1: 0}, {4: 0}]}}
+            ]
+          }
+        }
+      }
+    },
+    1: true
+  }
+}

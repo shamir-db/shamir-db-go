@@ -11,14 +11,15 @@ import (
 // mainRepo is the repository of a table that names none.
 const mainRepo = "main"
 
-// maxOperations is how many operations one body has at most.
-const maxOperations = 1000
-
 // tableMembers hold the table of a data operation, the first of them counts.
 var tableMembers = []string{"insert_into", "update", "delete_from", "from", "set"}
 
-// inMain are the operations that work in `main` when they name no repository.
-var inMain = []string{"call", "create_index", "create_table", "set_table_schema", "add_schema_rule", "remove_schema_rule"}
+// inMain are the operations that work in `main` when they name no repository and whose
+// dictionary has to be declared: they send field ids, or their reply has some.
+var inMain = []string{
+	"call", "create_index", "create_table", "set_table_schema", "add_schema_rule", "remove_schema_rule",
+	"get_table_schema", "describe_table", "changes_since",
+}
 
 // repoOfTable is the first of [repository, table], else `main`.
 func repoOfTable(table any) string {
@@ -167,8 +168,8 @@ func (w *walk) batch(members []*schema.Member, m tree.Members, at *tree.Place, i
 		if err != nil {
 			return nil, err
 		}
-		if queries.Len() > maxOperations {
-			return nil, at.Fail(tree.KindLimit, "a body holds at most %d operations", maxOperations)
+		if queries.Len() > maxEntries {
+			return nil, at.Fail(tree.KindLimit, "a body holds at most %d operations", maxEntries)
 		}
 		for name, entry := range queries.All() {
 			short, err := alias(name, at.Key(name))
@@ -180,6 +181,10 @@ func (w *walk) batch(members []*schema.Member, m tree.Members, at *tree.Place, i
 			}
 			in.body[short] = operation{slot: uint64(len(in.body)), entry: entry}
 		}
+	}
+	only, _ := m.Get("return_only")
+	if aliases, _ := tree.ItemsOf(only); len(aliases) > maxEntries {
+		return nil, at.Key("return_only").Fail(tree.KindLimit, "a body returns at most %d operations", maxEntries)
 	}
 	return w.members(members, m, at, in)
 }
@@ -215,17 +220,15 @@ func (w *walk) queries(node any, at *tree.Place, in scope) (any, error) {
 
 // entry lowers an operation and what may stand beside it: `after`, `when`.
 func (w *walk) entry(node any, at *tree.Place, in scope) (any, error) {
+	if in.bodies >= maxBodies {
+		return nil, at.Fail(tree.KindLimit, "operations nest deeper than %d levels", maxBodies)
+	}
 	m, err := membersOf(node, at)
 	if err != nil {
 		return nil, err
 	}
 	members := w.queryEntry.Members.All()
-	op := m
-	for _, member := range members {
-		if member.Number != w.num.entryOp {
-			op = op.Without(member.Name)
-		}
-	}
+	op := w.operationOf(m)
 	in = in.inRepo(repositoryOf(op))
 	entries := make(msgpack.Map, 0, len(members))
 	for _, member := range members {
@@ -241,6 +244,16 @@ func (w *walk) entry(node any, at *tree.Place, in scope) (any, error) {
 		}
 	}
 	return entries, nil
+}
+
+// operationOf are the members of an entry that belong to its operation.
+func (w *walk) operationOf(entry tree.Members) tree.Members {
+	for _, member := range w.queryEntry.Members.All() {
+		if member.Number != w.num.entryOp {
+			entry = entry.Without(member.Name)
+		}
+	}
+	return entry
 }
 
 // aliasSlot lowers the name of another operation of the body.
@@ -356,12 +369,8 @@ func (w *walk) subBatch(members []*schema.Member, m tree.Members, at *tree.Place
 		if err != nil {
 			return nil, err
 		}
-		for name, node := range bindings.All() {
-			lowered, err := w.filterValue(node, at.Key(name), in)
-			if err != nil {
-				return nil, err
-			}
-			bound = append(bound, msgpack.Entry{Key: uint64(len(bound)), Value: lowered})
+		if bindings.Len() > maxEntries {
+			return nil, at.Fail(tree.KindLimit, "a body takes at most %d bindings", maxEntries)
 		}
 		for name := range bindings.All() {
 			param, err := alias(name, at.Key(name))
@@ -372,6 +381,13 @@ func (w *walk) subBatch(members []*schema.Member, m tree.Members, at *tree.Place
 				return nil, givenTwice(param, at.Key(name))
 			}
 			params[param] = uint64(len(params))
+		}
+		for name, node := range bindings.All() {
+			lowered, err := w.filterValue(node, at.Key(name), in)
+			if err != nil {
+				return nil, err
+			}
+			bound = append(bound, msgpack.Entry{Key: uint64(len(bound)), Value: lowered})
 		}
 	}
 	body, err := w.nested(m, "batch", params, at, in)
@@ -440,7 +456,8 @@ func (w *walk) nested(m tree.Members, name string, params map[string]uint64, at 
 	if err != nil {
 		return nil, err
 	}
-	in.params, in.nested = params, true
+	in.params = params
+	in.bodies++
 	return w.batch(w.body.Members.All(), body, at, in)
 }
 
@@ -465,4 +482,62 @@ func (w *walk) call(members []*schema.Member, m tree.Members, at *tree.Place, in
 	}
 	in.repo = name
 	return w.members(members, m, at, in)
+}
+
+// Operation is what a request has numbered in one of its operations: whoever reads the
+// reply gives the numbers their names back.
+type Operation struct {
+	// Alias is the name of the operation in its body; the read of a cursor has none.
+	Alias string
+	// Name is what the operation does: `from`, `insert_into`, `batch`.
+	Name string
+	// Repo is the repository of its field names.
+	Repo string
+	// Columns are the labels of its output columns, by their slots. A query of whole
+	// records and every other operation has none.
+	Columns []string
+	// Operations are those of the body inside, by their slots.
+	Operations []Operation
+}
+
+// Operations describes a request that Request has accepted.
+func Operations(root any) ([]Operation, error) {
+	plan, err := load()
+	if err != nil {
+		return nil, internal(err)
+	}
+	w := &walk{plan: plan}
+	if get(root, "op") == "create_cursor" {
+		return []Operation{w.describe("", get(root, "query"))}, nil
+	}
+	return w.describeBody(get(root, "batch")), nil
+}
+
+func (w *walk) describeBody(body any) []Operation {
+	var operations []Operation
+	queries, _ := tree.MembersOf(get(body, "queries"))
+	for name, entry := range queries.All() {
+		operations = append(operations, w.describe(base(name), entry))
+	}
+	return operations
+}
+
+func (w *walk) describe(alias string, entry any) Operation {
+	m, _ := tree.MembersOf(entry)
+	o := Operation{Alias: alias, Repo: repositoryOrMain(entry)}
+	if found, err := w.nameOfOperation(w.operationOf(m), nil); err == nil {
+		o.Name = found.Name
+	}
+	if m.Has("from") {
+		if read, err := columnsOf(m, nil); err == nil && !read.all {
+			o.Columns = read.names
+		}
+	}
+	body, nested := bodyOf(m)
+	if !nested {
+		// A subscription may run a body for each event.
+		body = get(entry, "deliver", "batch", "batch")
+	}
+	o.Operations = w.describeBody(body)
+	return o
 }

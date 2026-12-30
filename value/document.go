@@ -3,6 +3,7 @@ package value
 import (
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids"
@@ -12,8 +13,8 @@ import (
 
 // DocumentFromWire decodes one Rust DVal value from its MessagePack tree.
 // Arrays become List values, and document maps become FieldMap values keyed by
-// nonzero field IDs. Executable and reflective-key extensions are retained as
-// msgpack.Ext values after their payloads have been validated.
+// nonzero field IDs. An integer is an int64 when it fits into one, else a uint64, and
+// the two extensions of a document are a Computed and a Reflected.
 func DocumentFromWire(input any) (any, error) {
 	return documentFromWire(input, 0)
 }
@@ -23,7 +24,12 @@ func documentFromWire(input any, depth int) (any, error) {
 		return nil, errors.New("value: document nesting limit exceeded")
 	}
 	switch v := input.(type) {
-	case nil, bool, int64, uint64, float32, float64, string:
+	case nil, bool, int64, float32, float64, string:
+		return v, nil
+	case uint64:
+		if v <= math.MaxInt64 {
+			return int64(v), nil
+		}
 		return v, nil
 	case []byte:
 		return append([]byte(nil), v...), nil
@@ -40,13 +46,36 @@ func documentFromWire(input any, depth int) (any, error) {
 	case msgpack.Map:
 		return documentMapFromWire(v, depth)
 	case msgpack.Ext:
-		if err := validateDocumentExtension(v); err != nil {
-			return nil, err
-		}
-		return msgpack.Ext{Type: v.Type, Data: append([]byte(nil), v.Data...)}, nil
+		return documentExtensionFromWire(v)
 	default:
 		return nil, unsupported(input)
 	}
+}
+
+// The extensions of a document value.
+const (
+	extComputed  = 1
+	extReflected = 2
+)
+
+func documentExtensionFromWire(ext msgpack.Ext) (any, error) {
+	if err := validateDocumentExtension(ext); err != nil {
+		return nil, err
+	}
+	if ext.Type == extComputed {
+		return Computed(slices.Clone(ext.Data)), nil
+	}
+	decoded, err := msgpack.Decode(ext.Data)
+	if err != nil {
+		return nil, fmt.Errorf("value: invalid document extension: %w", err)
+	}
+	pair, _ := decoded.([]any)
+	if len(pair) != 2 {
+		return nil, errors.New("value: a reflected field is its scope and its id")
+	}
+	scope, _ := pair[0].(uint64)
+	field, _ := pair[1].(uint64)
+	return Reflected{Scope: scope, Field: FieldID(field)}, nil
 }
 
 func documentMapFromWire(entries msgpack.Map, depth int) (FieldMap, error) {
@@ -104,14 +133,24 @@ func documentToWire(input any, depth int) (any, error) {
 		return documentFieldMapToWire(FieldMap(v), depth)
 	case msgpack.Map:
 		return documentMapToWire(v, depth)
-	case msgpack.Ext:
-		if err := validateDocumentExtension(v); err != nil {
+	case Computed:
+		return checkedExtension(msgpack.Ext{Type: extComputed, Data: slices.Clone([]byte(v))})
+	case Reflected:
+		data, err := msgpack.Encode([]any{v.Scope, uint64(v.Field)})
+		if err != nil {
 			return nil, err
 		}
-		return msgpack.Ext{Type: v.Type, Data: append([]byte(nil), v.Data...)}, nil
+		return checkedExtension(msgpack.Ext{Type: extReflected, Data: data})
 	default:
 		return nil, unsupported(input)
 	}
+}
+
+func checkedExtension(ext msgpack.Ext) (any, error) {
+	if err := validateDocumentExtension(ext); err != nil {
+		return nil, err
+	}
+	return ext, nil
 }
 
 func documentSliceToWire(values []any, depth int) ([]any, error) {

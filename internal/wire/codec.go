@@ -32,12 +32,19 @@ type Refusal struct {
 	// Path begins with the name of the type: `DbRequest.execute.batch.queries.0`.
 	Path   string
 	Reason string
+	// Limit: the value is right, but larger or deeper than the server accepts.
+	Limit bool
 }
 
 func (refusal *Refusal) Error() string { return "wire: " + refusal.Path + ": " + refusal.Reason }
 
 func refuse(format string, args ...any) error {
 	return &Refusal{Reason: fmt.Sprintf(format, args...)}
+}
+
+// beyond is the refusal of a value that passes a limit.
+func beyond(format string, args ...any) error {
+	return &Refusal{Reason: fmt.Sprintf(format, args...), Limit: true}
 }
 
 // within puts a step in front of the path of a refusal.
@@ -110,6 +117,11 @@ func newCodec(tables *schema.Tables, rules map[string]rule, checks map[string]ch
 	return c, nil
 }
 
+// RequestLimits are those of one request of the server.
+func RequestLimits() msgpack.Limits {
+	return msgpack.Limits{Bytes: msgpack.MaxBytes, Values: msgpack.MaxRequestValues, Depth: msgpack.MaxDepth}
+}
+
 // EncodeRequest writes a DbRequest. The tree is checked and not changed.
 func EncodeRequest(tree any) ([]byte, error) { return encode("DbRequest", tree) }
 
@@ -120,7 +132,7 @@ func encode(typeName string, tree any) ([]byte, error) {
 	if err := Check(typeName, tree); err != nil {
 		return nil, err
 	}
-	return msgpack.Encode(tree)
+	return msgpack.EncodeWithin(tree, RequestLimits())
 }
 
 // Check says whether a tree is an exact value of the type. The tree is not changed.
@@ -157,6 +169,29 @@ func DecodeType(typeName string, body []byte) (any, error) {
 		return nil, err
 	}
 	return walk(typeName, tree, true, typeName == "DbResponse")
+}
+
+// ReadTree reads a value inside of a reply that was decoded before: the `value` of a
+// QueryResult, whose type depends on the operation, or the changes of a replication. It
+// is tolerant like the reply. The tree is changed in place.
+func ReadTree(typeName string, tree any) (any, error) { return walk(typeName, tree, true, true) }
+
+// DecodeRecord reads a record as it is stored: a change of `changes_since` or of a
+// replication, or a whole row. The server passes on the bytes that some client has
+// written, so a number may take more bytes than it needs.
+func DecodeRecord(body []byte) (any, error) {
+	c, err := load()
+	if err != nil {
+		return nil, err
+	}
+	record, err := msgpack.DecodeAnyWidth(body)
+	if err != nil {
+		return nil, err
+	}
+	if err := (walker{codec: c}).document(document{reflected: true}, record, 1, 0); err != nil {
+		return nil, within(err, "record")
+	}
+	return record, nil
 }
 
 func find(typeName string) (*codec, *schema.Ref, error) {

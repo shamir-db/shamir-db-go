@@ -9,8 +9,16 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/schema"
 )
 
-// maxDepth is how deep arrays and maps may be nested, those of an extension included.
-const maxDepth = 256
+const (
+	// maxDepth is how deep arrays and maps may be nested, those of an extension included.
+	maxDepth = msgpack.MaxDepth
+	// maxNesting is how deep the server follows filters, values and expressions.
+	maxNesting = 64
+	// maxOperationDepth is how many operations may stand inside of each other.
+	maxOperationDepth = 10
+	// maxEntries is how many operations, bindings, results or scopes a body has.
+	maxEntries = 1000
+)
 
 // walker reads a value by the tables.
 type walker struct {
@@ -19,6 +27,9 @@ type walker struct {
 	owned bool
 	// tolerant: an unknown member is dropped. Only an owned tree is read so.
 	tolerant bool
+	// nesting counts the filters, values and expressions around, operations the
+	// operations.
+	nesting, operations int
 }
 
 // value reads one value and gives its canonical form. depth is that of the value: 1 for
@@ -46,7 +57,20 @@ func (w walker) value(ref *schema.Ref, value any, depth int) (any, error) {
 
 func (w walker) named(typ *schema.Type, value any, depth int) (any, error) {
 	if depth > maxDepth+1 {
-		return nil, refuse("nested too deep")
+		return nil, beyond("nested deeper than %d levels", maxDepth)
+	}
+	switch typ {
+	case w.num.filter, w.num.operand, w.num.selectExpr:
+		if w.nesting >= maxNesting {
+			return nil, beyond("nested deeper than %d levels", maxNesting)
+		}
+		w.nesting++
+	case w.num.operation:
+		if w.operations >= maxOperationDepth {
+			return nil, beyond("operations are nested deeper than %d levels", maxOperationDepth)
+		}
+		w.operations++
+		w.nesting = 0
 	}
 	if typ.Flags.Rule {
 		return w.rules[typ.Index](w, value, depth)

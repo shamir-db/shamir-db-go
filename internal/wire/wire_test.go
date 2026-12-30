@@ -277,6 +277,12 @@ func TestEveryType(t *testing.T) {
 // accept checks that a tree is exact, and that reading its bytes gives it again.
 func accept(t *testing.T, typeName string, tree any) {
 	t.Helper()
+	acceptAs(t, typeName, tree, tree)
+}
+
+// acceptAs is accept for a tree that is read into another form.
+func acceptAs(t *testing.T, typeName string, tree, want any) {
+	t.Helper()
 	if err := Check(typeName, tree); err != nil {
 		t.Errorf("%v: %v", tree, err)
 		return
@@ -285,7 +291,7 @@ func accept(t *testing.T, typeName string, tree any) {
 	decoded, err := DecodeType(typeName, body)
 	if err != nil {
 		t.Errorf("%s %x: %v", typeName, body, err)
-	} else if again := pack(t, decoded); !bytes.Equal(again, body) {
+	} else if again := pack(t, decoded); !bytes.Equal(again, pack(t, want)) {
 		t.Errorf("%s: %x became %x", typeName, body, again)
 	}
 }
@@ -373,7 +379,12 @@ func testEnum(t *testing.T, s samples, typ *schema.Type) {
 			reject(t, typ.Name, long, variant.Name)
 			continue
 		}
-		accept(t, typ.Name, long)
+		if typ.Name == "DbResponse" {
+			// A reply is read into its short form.
+			acceptAs(t, typ.Name, long, variant.Number)
+		} else {
+			accept(t, typ.Name, long)
+		}
 		if short, err := read(t, typ, long); err != nil || short != any(variant.Number) {
 			t.Errorf("a reply with %v became %v, %v", long, short, err)
 		}
@@ -489,6 +500,52 @@ func TestTreesOfTheCallerAreNotChanged(t *testing.T) {
 	}
 }
 
+// The type of a result depends on its operation, so whoever knows it reads it again. An
+// event of a replication is as tolerant as a reply.
+func TestTreesInsideOfAReply(t *testing.T) {
+	result := m(1, list(m(24, m(0, "value", 77, "later"))), 77, "later")
+	reply := m(3, m(0, m(0, u(1), 1, m(0, m(1, list(), 4, m(0, result))), 2, list(), 4, u(1))))
+	decoded, err := DecodeResponse(pack(t, reply))
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := memberOf(memberOf(memberOf(memberOf(memberOf(decoded, 3), 0), 1), 0), 4)
+	read, err := ReadTree("TMap<OpSlot,QueryResult>", value)
+	if want := m(0, m(1, list(m(24, m(0, "value"))))); err != nil || !bytes.Equal(pack(t, read), pack(t, want)) {
+		t.Errorf("got %v, %v, want %v", read, err, want)
+	}
+	for _, wrong := range []any{m(0, m(77, nil)), m(0, m(1, list(), 1, list())), m(0, m(1, list()), 0, m(1, list())), u(1)} {
+		if read, err := ReadTree("TMap<OpSlot,QueryResult>", wrong); err == nil {
+			t.Errorf("%v was read as %v", wrong, read)
+		}
+	}
+	change := m(0, "t", 1, []byte{1}, 2, u(0), 3, nil)
+	event := func(change any, rest ...any) any {
+		return append(m(0, "main", 1, u(1), 2, u(1), 3, u(0), 4, u(1), 5, list(change), 6, list()), m(rest...)...)
+	}
+	exact := pack(t, list(event(change)))
+	later := pack(t, list(event(append(change, m(9, "later")...), 8, "later")))
+	for _, body := range [][]byte{exact, later} {
+		if events, err := DecodeType("Vec<ReplicatedEvent>", body); err != nil || !bytes.Equal(pack(t, events), exact) {
+			t.Errorf("%x was read as %v, %v", body, events, err)
+		}
+	}
+}
+
+// The server counts the values of a request, so one that it would refuse is not sent.
+func TestRequestWithTooManyValues(t *testing.T) {
+	request := func(dimensions int) any {
+		where := m(25, m(0, list(u(1)), 1, many(dimensions, float32(0)), 2, u(1)))
+		return m(2, m(0, u(5), 1, "db", 2, m(0, u(1), 7, m(0, m(0, m(0, m(0, "t", 2, where)))))))
+	}
+	if _, err := EncodeRequest(request(1000)); err != nil {
+		t.Error(err)
+	}
+	if _, err := EncodeRequest(request(msgpack.MaxRequestValues)); err == nil || !strings.Contains(err.Error(), "more than 2097152 values") {
+		t.Errorf("got %v", err)
+	}
+}
+
 func TestPathOfARefusal(t *testing.T) {
 	item := m(1, m(0, list(u(1), u(0)), 1, u(0)))
 	read := m(0, "t", 1, m(0, list(item)))
@@ -511,7 +568,7 @@ func TestDepthIsBounded(t *testing.T) {
 		"QueryValue": array, "QueryResultValue": array, "CatalogueLeaf": array, "DVal": array, "Filter": not,
 	} {
 		var refusal *Refusal
-		if err := Check(typeName, tree); !errors.As(err, &refusal) || !strings.Contains(refusal.Reason, "nested") {
+		if err := Check(typeName, tree); !errors.As(err, &refusal) || !refusal.Limit {
 			t.Errorf("%s: a tree without an end: got %v", typeName, err)
 		}
 	}

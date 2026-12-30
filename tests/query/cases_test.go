@@ -103,11 +103,11 @@ func encode(t testing.TB, request *named.Request) []byte {
 		}
 		names[wanted.Repo] = dictionary
 	}
-	body, err := request.Encode(names)
+	encoded, err := request.Encode(names)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return body
+	return encoded.Body
 }
 
 func TestCases(t *testing.T) {

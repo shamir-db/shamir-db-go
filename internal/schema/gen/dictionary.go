@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"fmt"
@@ -9,35 +10,65 @@ import (
 	"strings"
 )
 
-// source is the part of the dictionary the tables are made of.
+// source is the dictionary. What the tables do not need is named by `unused`, so that a
+// member which the dictionary gets later stops the generator.
 type source struct {
+	unused
 	Types map[string]sourceType `json:"types"`
 }
 
+// unused are the members that say nothing about the bytes.
+type unused struct {
+	SchemaVersion     ignored `json:"schema_version"`
+	Numbering         ignored `json:"numbering"`
+	Roots             ignored `json:"roots"`
+	Removed           ignored `json:"removed"`
+	Crate             ignored `json:"crate"`
+	Path              ignored `json:"path"`
+	Verdict           ignored `json:"verdict"`
+	Reason            ignored `json:"reason"`
+	UnreachableReason ignored `json:"unreachable_reason"`
+	Requires          ignored `json:"requires"`
+	DecodeHelpers     ignored `json:"decode_helpers"`
+	Ops               ignored `json:"ops"`
+	Note              ignored `json:"note"`
+}
+
+type ignored struct{}
+
+func (ignored) UnmarshalJSON([]byte) error { return nil }
+
 type sourceType struct {
-	Kind     string          `json:"kind"`
-	Impl     string          `json:"impl"`
-	Serde    []sourceFact    `json:"serde"`
-	Reserved []uint64        `json:"reserved"`
-	Fields   []sourceField   `json:"fields"`
-	Variants []sourceVariant `json:"variants"`
+	unused
+	Kind      string          `json:"kind"`
+	Impl      string          `json:"impl"`
+	Serde     []sourceFact    `json:"serde"`
+	Reserved  []uint64        `json:"reserved"`
+	WireShape json.RawMessage `json:"wire_shape"`
+	Fields    []sourceField   `json:"fields"`
+	Variants  []sourceVariant `json:"variants"`
 }
 
 type sourceVariant struct {
-	ID     *uint64       `json:"id"`
-	Name   string        `json:"name"`
-	Wire   string        `json:"wire"`
-	Shape  string        `json:"shape"`
-	Fields []sourceField `json:"fields"`
+	unused
+	ID        *uint64         `json:"id"`
+	Name      string          `json:"name"`
+	Wire      string          `json:"wire"`
+	Shape     string          `json:"shape"`
+	Serde     []sourceFact    `json:"serde"`
+	WireShape json.RawMessage `json:"wire_shape"`
+	Fields    []sourceField   `json:"fields"`
 }
 
 type sourceField struct {
-	ID        *uint64      `json:"id"`
-	NumericID *uint64      `json:"numeric_id"`
-	Name      string       `json:"name"`
-	Wire      string       `json:"wire"`
-	Type      string       `json:"type"`
-	Serde     []sourceFact `json:"serde"`
+	unused
+	ID        *uint64         `json:"id"`
+	NumericID *uint64         `json:"numeric_id"`
+	Name      string          `json:"name"`
+	Wire      string          `json:"wire"`
+	Type      string          `json:"type"`
+	Serde     []sourceFact    `json:"serde"`
+	WireShape json.RawMessage `json:"wire_shape"`
 }
 
 type sourceFact struct {
@@ -51,6 +82,13 @@ type typeSet struct {
 	// handWritten are the types whose codec is not derived: each has to be
 	// named by a correction.
 	handWritten []string
+	// reserved are the numbers a type has given up: `retire` or `spare` decides
+	// about those of a struct.
+	reserved map[string][]uint64
+	// shapes are the forms the dictionary describes in words that this generator does
+	// not read, by the type or the member that has them: `Row`, `Row 3`,
+	// `Mode::off 0`. A correction has to say what is written there.
+	shapes map[string]string
 }
 
 // typeLine is one type, as a line of the tables with the lines of its variants.
@@ -107,13 +145,19 @@ var (
 
 func readDictionary(data []byte) (*typeSet, error) {
 	var dictionary source
-	if err := json.Unmarshal(data, &dictionary); err != nil {
+	reader := json.NewDecoder(bytes.NewReader(data))
+	reader.DisallowUnknownFields()
+	if err := reader.Decode(&dictionary); err != nil {
 		return nil, err
 	}
 	if len(dictionary.Types) == 0 {
 		return nil, fmt.Errorf("it has no types")
 	}
-	types := &typeSet{byName: make(map[string]*typeLine, len(dictionary.Types))}
+	types := &typeSet{
+		byName:   make(map[string]*typeLine, len(dictionary.Types)),
+		reserved: map[string][]uint64{},
+		shapes:   map[string]string{},
+	}
 	for name, entry := range dictionary.Types {
 		line, err := lineOf(name, entry)
 		if err != nil {
@@ -123,9 +167,45 @@ func readDictionary(data []byte) (*typeSet, error) {
 		if entry.Impl != "derived" {
 			types.handWritten = append(types.handWritten, name)
 		}
+		if len(entry.Reserved) > 0 {
+			types.reserved[name] = entry.Reserved
+		}
+		types.noteShapes(name, entry)
 	}
 	slices.Sort(types.handWritten)
 	return types, nil
+}
+
+// noteShapes remembers what the dictionary says in a `wire_shape`.
+func (types *typeSet) noteShapes(name string, entry sourceType) {
+	note := func(place string, shape json.RawMessage) {
+		if len(shape) > 0 {
+			types.shapes[place] = string(shape)
+		}
+	}
+	ofFields := func(owner string, fields []sourceField) {
+		for index, field := range fields {
+			note(fmt.Sprintf("%s %d", owner, field.number(index)), field.WireShape)
+		}
+	}
+	note(name, entry.WireShape)
+	ofFields(name, entry.Fields)
+	for _, variant := range entry.Variants {
+		owner := name + "::" + variant.Wire
+		note(owner, variant.WireShape)
+		ofFields(owner, variant.Fields)
+	}
+}
+
+// number is that of the field: given, or its place.
+func (field sourceField) number(index int) uint64 {
+	switch {
+	case field.NumericID != nil:
+		return *field.NumericID
+	case field.ID != nil:
+		return *field.ID
+	}
+	return uint64(index)
 }
 
 func lineOf(name string, entry sourceType) (*typeLine, error) {
@@ -154,11 +234,6 @@ func lineOf(name string, entry sourceType) (*typeLine, error) {
 		line.variants = append(line.variants, variantLine{
 			number: number, name: variant.Wire, shape: variant.Shape, flags: map[string]bool{}, members: members,
 		})
-	}
-	for _, number := range entry.Reserved {
-		if used[number] {
-			return nil, fmt.Errorf("%s: variant %d is reserved and used", name, number)
-		}
 	}
 	line.sort()
 	return line, nil
@@ -199,18 +274,12 @@ func membersOf(owner string, fields []sourceField) ([]memberText, error) {
 }
 
 func memberOf(index int, field sourceField) (memberText, error) {
-	member := memberText{number: uint64(index), name: field.Wire, typ: typeText(field.Type)}
+	member := memberText{number: field.number(index), name: field.Wire, typ: typeText(field.Type)}
 	if member.name == "" {
 		member.name = field.Name
 	}
-	if field.ID != nil {
-		member.number = *field.ID
-	}
-	if field.NumericID != nil {
-		if field.ID != nil && *field.ID != *field.NumericID {
-			return member, fmt.Errorf("two numbers, %d and %d", *field.ID, *field.NumericID)
-		}
-		member.number = *field.NumericID
+	if field.ID != nil && field.NumericID != nil && *field.ID != *field.NumericID {
+		return member, fmt.Errorf("two numbers, %d and %d", *field.ID, *field.NumericID)
 	}
 	var facts []string
 	adapted, defaulted := false, false

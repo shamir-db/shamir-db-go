@@ -9,12 +9,12 @@ package lower
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/schema"
-	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // Use says what becomes of a name that has no id.
@@ -35,19 +35,42 @@ type Names interface {
 	Note(repo, name string, use Use)
 	// Incarnation names the dictionary of a repository, if there is one.
 	Incarnation(repo string) (incarnation [16]byte, ok bool)
-	// Draft reports that the tree is only checked and never sent, so nothing inside
-	// of it is encoded.
-	Draft() bool
 }
+
+// NeverIssued is the id that no dictionary gives: a name nobody has written, in a read.
+// Further such names of a repository count down from it; the server keeps the upper half
+// of the ids for them.
+const NeverIssued = math.MaxUint64
+
+const (
+	// queryVersion is the version of the query language that the server takes
+	// (CURRENT_QUERY_LANG_VERSION).
+	queryVersion = 5
+	versionName  = "query_version"
+)
+
+const (
+	// maxNesting is how deep filters, values and expressions stand inside of each other.
+	maxNesting = 64
+	// maxData is the same for stored data, the outermost value included.
+	maxData = maxNesting + 1
+	// maxBodies is how many operations stand inside of each other.
+	maxBodies = 10
+	// maxEntries is how many operations, bindings or results one body has.
+	maxEntries = 1000
+)
 
 // walk is the state of one walk over one request.
 type walk struct {
 	*plan
 	names Names
-	// repos are the repositories of the scope table.
-	repos []string
-	// labels remembers the output columns of an operation that others read.
-	labels map[*value.Member]map[string]uint64
+	// repos are the repositories to declare, declared those of the scope table that was
+	// written.
+	repos, declared []string
+	// targets are the operations that a `$query` went through.
+	targets map[tree.Identity]*target
+	// stepValues counts what the steps of all paths take on the wire.
+	stepValues int
 }
 
 // scope is what a value has to know of the place it stands in. Each step into a
@@ -63,8 +86,10 @@ type scope struct {
 	// body are the operations that `$query` and `after` name, params the bindings.
 	body   map[string]operation
 	params map[string]uint64
-	// nested: the scope table stands at the root only.
-	nested bool
+	// bodies counts the operations around; the scope table stands at the root only.
+	bodies int
+	// nesting counts the filters, values or expressions around.
+	nesting int
 	// read are the columns of the query around, outputs says that a name may be one.
 	read    *columns
 	outputs bool
@@ -90,14 +115,31 @@ func (in scope) part(place operandPlace) scope {
 	return in
 }
 
+// deeper is the scope inside of the filter, value or expression in this place.
+func (in scope) deeper(limit int, at *tree.Place) (scope, error) {
+	if in.nesting >= limit {
+		return in, at.Fail(tree.KindLimit, "nested deeper than %d levels", limit)
+	}
+	in.nesting++
+	return in, nil
+}
+
+// Lowered is a request in the form of the wire.
+type Lowered struct {
+	Tree any
+	// Repos is the scope table that Tree has: the place of a repository is its slot.
+	Repos []string
+}
+
 // Request lowers one request. repos and readsOnly come from Repositories and ReadsOnly.
-func Request(root any, names Names, repos []string, readsOnly bool) (any, error) {
+func Request(root any, names Names, repos []string, readsOnly bool) (Lowered, error) {
 	plan, err := load()
 	if err != nil {
-		return nil, internal(err)
+		return Lowered{}, internal(err)
 	}
-	w := &walk{plan: plan, names: names, repos: repos, labels: map[*value.Member]map[string]uint64{}}
-	return w.request(root, readsOnly)
+	w := &walk{plan: plan, names: names, repos: repos, targets: map[tree.Identity]*target{}}
+	lowered, err := w.request(root, readsOnly)
+	return Lowered{Tree: lowered, Repos: w.declared}, err
 }
 
 func internal(err error) error { return (*tree.Place)(nil).Fail(tree.KindInternal, "%v", err) }
@@ -119,6 +161,12 @@ func (w *walk) request(root any, readsOnly bool) (any, error) {
 	variant := w.root.Variant(name)
 	if variant == nil {
 		return nil, at.Key("op").Refuse("there is no request %s; expected one of %s", tree.Quote(name), variantsOf(w.root))
+	}
+	// Another version may have another shape, so this is judged first.
+	if isMember(variant.Members.All(), versionName) {
+		if err := currentVersion(m, at.Key(versionName)); err != nil {
+			return nil, err
+		}
 	}
 	in := scope{repo: mainRepo, use: Write}
 	if readsOnly {
@@ -150,6 +198,23 @@ func (w *walk) request(root any, readsOnly bool) (any, error) {
 		return nil, err
 	}
 	return one(variant.Number, payload), nil
+}
+
+// currentVersion: the server takes its own version only, and one that is left out is 0.
+func currentVersion(m tree.Members, at *tree.Place) error {
+	node, given := m.Get(versionName)
+	if !given {
+		return at.Refuse("the member is missing; expected %d", queryVersion)
+	}
+	view, err := tree.Look(node, at)
+	if err != nil {
+		return err
+	}
+	version, err := unsigned(view, math.MaxUint32, node, at)
+	if err == nil && version != uint64(queryVersion) {
+		err = at.Refuse("expected version %d, found %d", queryVersion, version)
+	}
+	return err
 }
 
 // inRepo changes the repository when the place names one.
@@ -264,6 +329,9 @@ func (w *walk) member(entries msgpack.Map, member *schema.Member, m tree.Members
 		lowered = member.Default.Value
 	case ref.Op != schema.OpOption:
 		err = at.Refuse("the member is missing")
+	case !member.Optional:
+		// Left out it would do more than its author may have meant.
+		err = at.Refuse("the member is missing; write null if it is meant")
 	}
 	if err != nil {
 		return nil, err
@@ -277,7 +345,7 @@ func (w *walk) member(entries msgpack.Map, member *schema.Member, m tree.Members
 // scopes is the table of the dictionaries whose ids the request uses.
 func (w *walk) scopes(required bool, at *tree.Place, in scope) ([]any, error) {
 	table := []any{}
-	if in.nested {
+	if in.bodies > 0 {
 		return table, nil
 	}
 	for _, repo := range w.repos {
@@ -285,6 +353,7 @@ func (w *walk) scopes(required bool, at *tree.Place, in scope) ([]any, error) {
 		switch {
 		case ok:
 			table = append(table, []any{repo, incarnation[:]})
+			w.declared = append(w.declared, repo)
 		case required:
 			return nil, at.Fail(tree.KindName, "repository %s has no dictionary to declare", tree.Quote(repo))
 		}
@@ -363,21 +432,4 @@ func (w *walk) record(typ *schema.Type, m tree.Members, at *tree.Place, in scope
 		return nil, err
 	}
 	return entries, nil
-}
-
-// pack encodes what the wire carries inside of a BIN or an extension.
-func (w *walk) pack(packed any) ([]byte, error) {
-	if w.names.Draft() {
-		return nil, nil
-	}
-	return Encode(packed)
-}
-
-// Encode writes the tree of a request. Only a limit of the wire can refuse it.
-func Encode(request any) ([]byte, error) {
-	body, err := msgpack.Encode(request)
-	if err != nil {
-		return nil, (*tree.Place)(nil).Fail(tree.KindLimit, "the request does not fit on the wire: %v", err)
-	}
-	return body, nil
 }

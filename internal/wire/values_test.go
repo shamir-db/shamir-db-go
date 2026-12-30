@@ -2,6 +2,9 @@ package wire
 
 import (
 	"errors"
+	"fmt"
+	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
@@ -184,6 +187,179 @@ func TestOtherValues(t *testing.T) {
 	}
 }
 
+func many(count int, item any) []any {
+	items := make([]any, count)
+	for i := range items {
+		items[i] = item
+	}
+	return items
+}
+
+// Only `having` and `order_by` name output columns.
+func TestOutputColumnsOfAQuery(t *testing.T) {
+	column := func(slot int) any { return m(0, u(slot)) }
+	name := func(alias int) any { return m(1, m(0, list(u(2)), 1, u(alias))) }
+	count := func(alias int) any { return m(3, m(0, u(alias))) }
+	exists := func(target any) any { return m(17, m(0, target)) }
+	order := func(target any) any { return m(0, list(m(0, target, 1, u(0)))) }
+	query := func(items []any, rest ...any) any { return append(m(0, "t", 1, m(0, items)), m(rest...)...) }
+	keys := list(list(u(2)), list(u(3)))
+	for _, test := range []struct {
+		name  string
+		query any
+		words string
+	}{
+		{"order by a column", query(list(name(0), count(1)), 4, order(column(1))), ""},
+		{"order by no column", query(list(name(0), count(1)), 4, order(column(2))), "ReadQuery: the output column 2 is not visible"},
+		{"order by a column of whole records", query(list(u(0)), 4, order(column(0))), "column 0 is not visible"},
+		{"order without a selection", m(0, "t", 4, order(column(0))), "column 0 is not visible"},
+		{"condition on a column", query(list(name(0)), 2, exists(column(0))), "column 0 is not visible"},
+		{"condition on a column, deep inside", query(list(name(0)), 2, m(21, m(0, m(0, m(0, list(u(1)), 1, call("f", m(7, m(0, column(0))))))))), "column 0 is not visible"},
+		{"selection of a column", query(list(m(1, m(0, column(0), 1, u(0))))), "column 0 is not visible"},
+		{"computed selection of a column", query(list(m(6, m(0, m(4, m(0, column(0))), 1, u(0))))), "column 0 is not visible"},
+		{"argument that is a column", query(list(m(5, m(0, "f", 1, list(m(7, m(0, column(0)))), 2, u(0))))), "column 0 is not visible"},
+		{"groups, one of them selected", query(list(name(0), count(1)), 3, m(0, keys, 1, exists(column(2)), 2, list(u(0), u(2))), 4, order(column(2))), ""},
+		{"groups with columns of their own", query(list(name(0), count(1)), 3, m(0, keys, 2, list(u(2), u(3)))), ""},
+		{"groups of whole records", query(list(u(0)), 3, m(0, keys, 2, list(u(1), u(2)))), ""},
+		{"groups without a selection", m(0, "t", 3, m(0, keys, 2, list(u(1), u(2)))), ""},
+		{"group in the wrong column", query(list(name(0), count(1)), 3, m(0, keys, 2, list(u(0), u(3)))), "grouping key 1 has the output slot 2, not 3"},
+		{"group in the column of another item", query(list(name(0), count(1)), 3, m(0, list(list(u(3))), 2, list(u(1)))), "grouping key 0 has the output slot 2, not 1"},
+		{"condition on a group that is none", query(list(count(0)), 3, m(0, list(list(u(3))), 1, exists(column(2)), 2, list(u(1)))), "column 2 is not visible"},
+	} {
+		if test.words == "" {
+			accept(t, "ReadQuery", test.query)
+		} else {
+			reject(t, "ReadQuery", test.query, test.words)
+		}
+	}
+}
+
+// What is right in itself and more than the server takes.
+func TestLimitsOfTheServer(t *testing.T) {
+	limited := func(name, typeName string, tree any, words string) {
+		t.Helper()
+		err := Check(typeName, tree)
+		var refusal *Refusal
+		if words == "" && err == nil {
+			return
+		}
+		if words == "" || !errors.As(err, &refusal) || !refusal.Limit || !strings.Contains(refusal.Reason, words) {
+			t.Errorf("%s: got %.200v, want a limit with %q", name, err, words)
+		}
+	}
+	numbered := func(count int, value any) msgpack.Map {
+		entries := make(msgpack.Map, count)
+		for i := range entries {
+			entries[i] = msgpack.Entry{Key: uint64(i), Value: value}
+		}
+		return entries
+	}
+	batch := func(queries msgpack.Map, rest ...any) msgpack.Map {
+		return append(m(0, u(1), 2, false, 7, queries, 8, true), m(rest...)...)
+	}
+	entry := m(0, m(0, m(0, "t")))
+	for count, words := range map[int]string{1000: "", 1001: "at most 1000"} {
+		limited("operations", "BatchRequest", batch(numbered(count, entry)), words)
+		limited("results", "BatchRequest", batch(numbered(1, entry), 9, many(count, u(0))), words)
+		limited("bindings", "SubBatchOp", m(0, batch(msgpack.Map{}), 1, numbered(count, u(0))), words)
+		scopes := make([]any, count)
+		for i := range scopes {
+			scopes[i] = list(fmt.Sprint(i), make([]byte, 16))
+		}
+		limited("scopes", "Scopes", scopes, words)
+	}
+	not := func(depth int) any {
+		filter := any(m(17, m(0, list(u(1)))))
+		for range depth {
+			filter = m(21, m(0, filter))
+		}
+		return filter
+	}
+	array := func(depth int) any {
+		value := any(u(0))
+		for range depth {
+			value = m(6, list(value))
+		}
+		return value
+	}
+	sum := func(depth int) any {
+		expression := any(m(5, m(0, u(0))))
+		for range depth {
+			expression = m(0, m(0, expression, 1, m(5, m(0, u(0)))))
+		}
+		return expression
+	}
+	nested := func(operations int) any {
+		body := batch(numbered(1, entry))
+		for range operations - 1 {
+			body = batch(numbered(1, m(0, m(66, m(0, body)))))
+		}
+		return body
+	}
+	document := func(depth int) any {
+		var value any
+		for range depth {
+			value = list(value)
+		}
+		return value
+	}
+	limited("filters", "Filter", not(63), "")
+	limited("filters", "Filter", not(64), "deeper than 64")
+	limited("values", "FilterValue", array(63), "")
+	limited("values", "FilterValue", array(64), "deeper than 64")
+	limited("values in a filter", "Filter", m(0, m(0, list(u(1)), 1, array(62))), "")
+	limited("values in a filter", "Filter", m(0, m(0, list(u(1)), 1, array(63))), "deeper than 64")
+	limited("expressions", "SelectExpr", sum(63), "")
+	limited("expressions", "SelectExpr", sum(64), "deeper than 64")
+	limited("operations inside of each other", "BatchRequest", nested(10), "")
+	limited("operations inside of each other", "BatchRequest", nested(11), "deeper than 10")
+	limited("documents", "LiteralDVal", document(64), "")
+	limited("documents", "LiteralDVal", document(65), "deeper than 64")
+	// An operand in a document is counted on its own.
+	operand := m(9, m(0, m(1, m(0, "f", 1, list(array(62))))))
+	limited("operands", "WriteDVal", list(msgpack.PackedExt{Type: 1, Value: operand}), "")
+	limited("operands", "WriteDVal", list(msgpack.PackedExt{Type: 1, Value: m(9, m(0, m(1, m(0, "f", 1, list(array(63))))))}), "deeper than 64")
+}
+
+// A row that is not encoded yet is checked like its bytes.
+func TestValuesThatAreNotEncodedYet(t *testing.T) {
+	row := field(1, msgpack.PackedExt{Type: 1, Value: parameter})
+	insert := func(row any) any { return m(0, "t", 2, list(row)) }
+	if err := Check("InsertOp", insert(msgpack.Packed{Value: row})); err != nil {
+		t.Error(err)
+	}
+	body := pack(t, insert(msgpack.Packed{Value: row}))
+	if decoded, err := DecodeType("InsertOp", body); err != nil || string(pack(t, decoded)) != string(body) {
+		t.Errorf("%x was read as %v, %v", body, decoded, err)
+	}
+	for _, wrong := range []any{
+		msgpack.Packed{Value: list()},
+		msgpack.Packed{Value: field(0, u(1))},
+		msgpack.Packed{Value: field(1, msgpack.PackedExt{Type: 1, Value: u(0)})},
+		msgpack.Packed{Value: field(1, msgpack.PackedExt{Type: 2, Value: list(u(0), u(1))})},
+	} {
+		reject(t, "InsertOp", insert(wrong), "InsertOp.values[0]")
+	}
+}
+
+// The server passes on the bytes of a record as some client has written them.
+func TestRecordsWithWideNumbers(t *testing.T) {
+	wide := []byte{0xde, 0, 1, 0xc5, 0, 1, 5, 0xcf, 0, 0, 0, 0, 0, 0, 0, 7}
+	if row, err := DecodeRecord(wide); err != nil || !reflect.DeepEqual(row, any(field(5, u(7)))) {
+		t.Errorf("got %v, %v", row, err)
+	}
+	reply := m(22, m(0, wide))
+	if decoded, err := DecodeType("QueryRecord", pack(t, reply)); err != nil || string(pack(t, decoded)) != string(pack(t, reply)) {
+		t.Errorf("a whole row: %v, %v", decoded, err)
+	}
+	reject(t, "InsertRow", wide, "cannot be read")
+	for _, wrong := range [][]byte{{0xc1}, {0x81, 1, 1}, {0x81, 0xc4, 1, 0, 1}, {0xd4, 3, 0}} {
+		if row, err := DecodeRecord(wrong); err == nil {
+			t.Errorf("%x was read as %v", wrong, row)
+		}
+	}
+}
+
 func TestMembersThatDependOnEachOther(t *testing.T) {
 	scope := func(repo string) any { return list(repo, make([]byte, 16)) }
 	selected := func(alias int) any { return m(1, m(0, list(u(1)), 1, u(alias))) }
@@ -274,6 +450,13 @@ func TestMembersThatDependOnEachOther(t *testing.T) {
 		{"DictionaryEntries", list(list(u(3), "a"), list(u(3), "b")), "DictionaryEntries[1]: "},
 		{"DictionaryEntries", list(list(u(1), "a"), list(u(3), "a")), "DictionaryEntries[1]: "},
 		{"DictionaryEntries", list(list(u(1), "")), "DictionaryEntries[0]: "},
+		{"DictionaryEntries", list(list(u(1), strings.Repeat("n", 256))), ""},
+		{"DictionaryEntries", list(list(u(1), strings.Repeat("n", 257))), "1 to 256 bytes"},
+		{"InternerTouchOp", m(0, "main", 1, list("a", strings.Repeat("n", 256)), 2, make([]byte, 16)), ""},
+		{"InternerTouchOp", m(0, "main", 1, list(""), 2, make([]byte, 16)), "1 to 256 bytes"},
+		{"InternerTouchOp", m(0, "main", 1, list(strings.Repeat("n", 257)), 2, make([]byte, 16)), "1 to 256 bytes"},
+		{"InternerTouchOp", m(0, "main", 1, many(257, "n"), 2, make([]byte, 16)), "at most 256 names"},
+		{"ChgrpOp", m(0, m(0, m(0, "app"))), "member 1 (group) is missing"},
 		{"RequestEnvelope", list(u(1), []byte{1}, nil, []byte{1}), "the role is not 0"},
 		{"RequestEnvelope", list(u(0), []byte{1}, nil), "an array of 4"},
 	} {
@@ -311,13 +494,13 @@ var faultCases = []struct {
 	{"retired member of a new code", m(0, u(114), 1, nil), false, false},
 	{"member of another type", m(0, u(10), 5, "row"), false, false},
 	{"nil for a member", m(0, u(10), 5, nil), false, false},
-	{"path without a repository", m(0, u(6), 3, list(u(1))), false, false},
+	{"path without a repository", m(0, u(6), 3, list(u(1))), false, true},
 	{"empty path", m(0, u(6), 2, u(7), 3, list()), false, false},
 	{"path with field 0", m(0, u(6), 2, u(7), 3, list(u(0))), false, false},
-	{"ambiguous output without its column", m(0, u(13), 4, list(u(0))), false, false},
-	{"ambiguous output with a path", m(0, u(13), 2, u(7), 3, list(u(1)), 4, list(u(0)), 6, u(1)), false, false},
-	{"column of another code", m(0, u(6), 6, u(1)), false, false},
-	{"operation of another code", m(0, u(6), 4, list(u(0))), false, false},
+	{"ambiguous output without its column", m(0, u(13), 4, list(u(0))), false, true},
+	{"ambiguous output with a path", m(0, u(13), 2, u(7), 3, list(u(1)), 4, list(u(0)), 6, u(1)), false, true},
+	{"column of another code", m(0, u(6), 6, u(1)), false, true},
+	{"operation of another code", m(0, u(6), 4, list(u(0))), false, true},
 	{"leaves that are no array", m(0, u(10), 10, u(1)), false, false},
 	{"no leaves", m(0, u(10), 10, list()), false, false},
 	{"too many leaves", m(0, u(10), 10, make([]any, maxLeafFaults+1)), false, false},
@@ -339,32 +522,71 @@ func TestFaults(t *testing.T) {
 	}
 }
 
-// What a newer server adds to a fault is not in the tree.
+// What a newer server adds to a fault is not in the tree, and neither is a fault inside
+// whose code says nothing here.
 func TestCanonicalFault(t *testing.T) {
-	reply := m(14, m(0, u(10), 11, "later", 10, list(m(0, u(114), 5, "row"), m(0, u(6), 11, u(1)))))
-	want := m(14, m(0, u(10), 10, list(m(0, u(114)), m(0, u(6)))))
-	decoded, err := DecodeResponse(pack(t, reply))
-	if err != nil || string(pack(t, decoded)) != string(pack(t, want)) {
-		t.Errorf("got %v, %v, want %v", decoded, err, want)
+	leaf := m(0, u(114), 5, "row")
+	for _, test := range []struct{ fault, want any }{
+		{m(0, u(10), 11, "later", 10, list(leaf, m(0, u(6), 11, u(1)))), m(0, u(10), 10, list(m(0, u(6))))},
+		{m(0, u(10), 10, list(leaf)), m(0, u(10))},
+		{m(0, u(114), 2, "other"), m(0, u(114))},
+	} {
+		decoded, err := DecodeResponse(pack(t, m(14, test.fault)))
+		if err != nil || string(pack(t, decoded)) != string(pack(t, m(14, test.want))) {
+			t.Errorf("got %v, %v, want %v", decoded, err, test.want)
+		}
 	}
 }
 
 func TestInterpretFault(t *testing.T) {
+	number := func(number uint64) *uint64 { return &number }
 	for _, test := range []struct {
 		payload any
 		want    FaultError
-		text    string
 	}{
-		{m(0, u(114), 11, "later"), FaultError{Code: 114, Unknown: true, WriteOutcomeUnknown: true}, "unknown_fault(114)"},
-		{m(0, u(10)), FaultError{Code: 10}, "fault(10)"},
+		{m(0, u(114), 11, "later"), FaultError{Code: 114, Label: "unknown_fault(114)", Unknown: true, WriteOutcomeUnknown: true}},
+		{m(0, u(15)), FaultError{Code: 15, Label: "tx_conflict"}},
+		{m(0, u(43)), FaultError{Code: 43, Label: "exists"}},
+		{
+			m(0, u(6), 2, u(0), 3, list(u(5), u(6)), 4, list(u(1), u(0)), 5, u(7), 7, u(8), 8, u(9), 9, u(10), 10, list(m(0, u(92), 5, u(1)))),
+			FaultError{
+				Code: 6, Label: "validation", Repo: number(0), Path: []uint64{5, 6}, OpTrace: []uint64{1, 0},
+				RowIndex: number(7), IterationIndex: number(8), GrammarMember: number(9), NumericLimit: number(10),
+				Faults: []*FaultError{{Code: 92, Label: "too_long", RowIndex: number(1)}},
+			},
+		},
+		{m(0, u(13), 4, list(), 6, u(2)), FaultError{Code: 13, Label: "ambiguous_output", OpTrace: []uint64{}, Column: number(2)}},
 	} {
 		err := InterpretFault(test.payload)
 		var fault *FaultError
-		if !errors.As(err, &fault) || *fault != test.want || err.Error() != test.text {
-			t.Errorf("InterpretFault(%v) = %#v, want %#v", test.payload, err, test.want)
+		if !errors.As(err, &fault) || !reflect.DeepEqual(*fault, test.want) || err.Error() != test.want.Label {
+			t.Errorf("InterpretFault(%v) = %+v, want %+v", test.payload, err, test.want)
 		}
 	}
 	if (*FaultError)(nil).Error() != "<nil>" {
 		t.Error("a missing fault has a text")
+	}
+}
+
+// After these codes a write may be applied. The list is that of the TypeScript client;
+// the contract has no copy of it to compare with.
+func TestUnknownOutcomes(t *testing.T) {
+	want := map[string]bool{
+		"wal_outcome_unknown": true, "wal_durability": true, "schema_migration_in_doubt": true, "internal": true,
+		"timeout": true, "schema_migration_postcondition_failed": true,
+	}
+	for _, variant := range testCodec(t).num.fault.codes.Variants() {
+		var fault *FaultError
+		if err := InterpretFault(m(0, variant.Number)); !errors.As(err, &fault) {
+			t.Errorf("%s: got %v", variant.Name, err)
+			continue
+		}
+		if fault.WriteOutcomeUnknown != want[fault.Label] {
+			t.Errorf("%s: the outcome of a write is unknown: %v", fault.Label, fault.WriteOutcomeUnknown)
+		}
+		delete(want, fault.Label)
+	}
+	if len(want) > 0 {
+		t.Errorf("no code has the labels %v", want)
 	}
 }

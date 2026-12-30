@@ -198,6 +198,15 @@ func (w *walk) plainValue(typ *schema.Type, node any, at *tree.Place) (any, erro
 	return nil, at.Refuse("expected %s, found %s", variantsOf(typ), tree.KindOf(node))
 }
 
+// selectExpr lowers an expression of a selection.
+func (w *walk) selectExpr(node any, at *tree.Place, in scope) (any, error) {
+	in, err := in.deeper(maxNesting, at)
+	if err != nil {
+		return nil, err
+	}
+	return w.enum(w.expressionType, node, at, in)
+}
+
 func (w *walk) number(node any, at *tree.Place, _ scope) (any, error) {
 	return w.plainValue(w.numberType, node, at)
 }
