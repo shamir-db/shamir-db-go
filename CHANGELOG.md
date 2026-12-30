@@ -15,6 +15,9 @@
 - Login with a password and with a key, reconnect and signed requests, internal
   and without a network. First dependencies: `golang.org/x/crypto` for Argon2id
   and `golang.org/x/text` for the normal form of account names.
+- Package `query`: builders of reads, filters, expressions, writes, calls, batches,
+  cursors and subscriptions. A request is written as named JSON text or lowered to the
+  numeric wire without text.
 - Connections, internal: TCP with TLS 1.3, TCP without TLS on loopback, native
   WebSocket, Unix sockets and named pipes; requests and their replies by number,
   reconnect with growing pauses, and a file for the pins of known servers. New

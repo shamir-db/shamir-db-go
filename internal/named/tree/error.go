@@ -34,7 +34,7 @@ type Error struct {
 	Kind Kind
 	// Path is the place: `$.batch.queries.a.where.field[0]`.
 	Path string
-	// Message shows at most 64 characters of a text of the caller.
+	// Message shows names of the caller, at most 64 characters of each, and never a value.
 	Message string
 }
 
@@ -43,7 +43,7 @@ func (e *Error) Error() string { return "named: " + e.Path + ": " + e.Message }
 // maxShown is the longest part of a name or a text that a refusal shows.
 const maxShown = 64
 
-// Clip cuts a text to what a refusal shows of it.
+// Clip cuts a name to what a refusal shows of it.
 func Clip(text string) string {
 	end := 0
 	for range maxShown {
@@ -56,5 +56,5 @@ func Clip(text string) string {
 	return text[:end] + "..."
 }
 
-// Quote gives a text of the caller for a refusal.
+// Quote gives a name of the caller for a refusal. A value is not shown: it may be a secret.
 func Quote(text string) string { return strconv.Quote(Clip(text)) }

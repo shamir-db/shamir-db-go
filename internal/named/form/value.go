@@ -1,0 +1,398 @@
+package form
+
+import (
+	"encoding/json"
+	"math"
+	"math/big"
+	"reflect"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
+	"github.com/shamir-db/shamir-db-go/value"
+)
+
+// Kind says what stands behind an Expression.
+type Kind uint8
+
+// The kinds of an expression. The zero value is none: a variable that nobody has set.
+const (
+	// Computed is worked out by the server.
+	Computed Kind = iota + 1
+	// Constant is a value of the caller.
+	Constant
+	// Field is a field of the record around.
+	Field
+)
+
+// Expression is a Go value of a public package that stands for an expression. Nothing
+// else is one, whatever a map of the caller looks like.
+type Expression interface {
+	Expression() (Part, Kind)
+}
+
+// Place says what may stand where a value is given.
+type Place uint8
+
+// The places of a value.
+const (
+	// Operand is compared, given to a function or bound: there are no maps.
+	Operand Place = iota
+	// Stored is written into a record, where expressions may stand among the data.
+	Stored
+	// Data is data only.
+	Data
+)
+
+// maxDepth ends the walk into a value that contains itself. What the server takes is
+// less and is checked later.
+const maxDepth = 256
+
+// Value copies a Go value into a tree, as the package comment of query lists them.
+func Value(given any, place Place) Part {
+	node, err := place.value(given, 0)
+	if err != nil {
+		return Part{Err: err}
+	}
+	return Part{Tree: node}
+}
+
+// IdentityName is the name under which replies carry the record id.
+const IdentityName = "_id"
+
+// Record is Value for the fields of a record, or for an expression that gives one. The
+// record id is no field of it: the server would store one of this name beside the id, and
+// find no record by it.
+func Record(given any) Part {
+	part := Value(given, Stored)
+	fields, _ := part.Tree.(value.Object)
+	if data, isMarked := Single(fields, "$map"); isMarked {
+		fields, _ = data.(value.Object)
+	}
+	for _, field := range fields {
+		if field.Name == IdentityName {
+			err := Refuse("the record id is given by the server and cannot be written or used as a key")
+			return Part{Err: In(err, tree.Quote(field.Name))}
+		}
+	}
+	return part
+}
+
+// Values does the same for the arguments of a call; what names one of them in a mistake.
+func Values(given []any, what string) ([]any, error) {
+	nodes := make([]any, len(given))
+	for i, item := range given {
+		node, err := Operand.value(item, 0)
+		if err != nil {
+			return nil, In(err, Item(what, i))
+		}
+		nodes[i] = node
+	}
+	return nodes, nil
+}
+
+// Item names one of several in a step of a mistake: `argument 0`.
+func Item(what string, index int) string { return what + " " + strconv.Itoa(index) }
+
+func (place Place) value(given any, depth int) (any, error) {
+	if depth > maxDepth {
+		return nil, Refuse("values are nested deeper than %d levels", maxDepth)
+	}
+	switch given := given.(type) {
+	case nil:
+		return nil, nil
+	case bool:
+		return given, nil
+	case int:
+		return int64(given), nil
+	case int8:
+		return int64(given), nil
+	case int16:
+		return int64(given), nil
+	case int32:
+		return int64(given), nil
+	case int64:
+		return given, nil
+	case uint:
+		return uint64(given), nil
+	case uint8:
+		return uint64(given), nil
+	case uint16:
+		return uint64(given), nil
+	case uint32:
+		return uint64(given), nil
+	case uint64:
+		return given, nil
+	case float32:
+		return finite(float64(given))
+	case float64:
+		return finite(given)
+	case json.Number:
+		return parsed(given)
+	case string:
+		return given, Text(given)
+	case []byte:
+		return append([]byte{}, given...), nil
+	case big.Int:
+		return integer(&given), nil
+	case *big.Int:
+		if given == nil {
+			return nil, Refuse("a nil *big.Int is no number")
+		}
+		return integer(given), nil
+	case value.Decimal:
+		return decimal(given)
+	case value.RecordID:
+		return given, nil
+	case []any:
+		return listOf(place, given, depth)
+	case value.List:
+		return listOf(place, given, depth)
+	case []string:
+		return listOf(place, given, depth)
+	case []int:
+		return listOf(place, given, depth)
+	case []int64:
+		return listOf(place, given, depth)
+	case []float32:
+		return listOf(place, given, depth)
+	case []float64:
+		return listOf(place, given, depth)
+	case []bool:
+		return listOf(place, given, depth)
+	case []map[string]any:
+		return listOf(place, given, depth)
+	case value.Set:
+		return nil, Refuse("a request carries no sets: give a list")
+	case map[string]any:
+		if place == Operand {
+			return nil, errNoMap
+		}
+		members := make(value.Object, 0, len(given))
+		for name, inner := range given {
+			members = append(members, value.Member{Name: name, Value: inner})
+		}
+		slices.SortFunc(members, func(a, b value.Member) int { return strings.Compare(a.Name, b.Name) })
+		return place.members(members, depth)
+	case value.Object:
+		if place == Operand {
+			return nil, errNoMap
+		}
+		return place.members(slices.Clone(given), depth)
+	case Expression:
+		return place.expression(given)
+	}
+	return nil, unknown(given)
+}
+
+var errNoMap = Refuse("a map is no value here: only a record that is written holds maps")
+
+// unknown refuses a Go type and says what to do with one that is close.
+func unknown(given any) error {
+	hint := ""
+	switch reflect.TypeOf(given).Kind() {
+	case reflect.Slice, reflect.Array:
+		hint = ": make a list of it with query.List"
+	case reflect.Map:
+		hint = ": convert it to map[string]any"
+	}
+	return Refuse("a value of the Go type %T has no form in a request%s", given, hint)
+}
+
+func listOf[T any](place Place, given []T, depth int) (any, error) {
+	items := make([]any, len(given))
+	for i, item := range given {
+		node, err := place.value(item, depth+1)
+		if err != nil {
+			return nil, In(err, Item("item", i))
+		}
+		items[i] = node
+	}
+	return items, nil
+}
+
+// members converts a map in place; the slice belongs to this package already.
+func (place Place) members(members value.Object, depth int) (any, error) {
+	for i, member := range members {
+		node, err := place.value(member.Value, depth+1)
+		if err != nil {
+			return nil, In(err, tree.Quote(member.Name))
+		}
+		members[i].Value = node
+	}
+	return tree.UserMap(members), nil
+}
+
+func (place Place) expression(given Expression) (any, error) {
+	if IsNil(given) {
+		return nil, Refuse("a nil %T is no value", given)
+	}
+	part, kind := given.Expression()
+	switch {
+	case part.Err != nil:
+		return nil, part.Err
+	case kind == 0:
+		return nil, Refuse("the expression is empty: a variable of the Go type %T was never set", given)
+	case kind == Constant:
+	case place == Data:
+		return nil, Refuse("only data may stand here, not an expression")
+	case place == Stored && copiesField(part.Tree, false, 0):
+		return nil, Refuse("a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result")
+	}
+	return part.Tree, nil
+}
+
+// copiesField reports whether an expression reads a field elsewhere than as an argument of
+// a function, the only place where the server allows it in a record that is written.
+func copiesField(node any, isArgument bool, depth int) bool {
+	if depth > maxDepth {
+		return false
+	}
+	if _, isField := Single(node, "$ref"); isField {
+		return !isArgument
+	}
+	call, isCall := Single(node, "$fn")
+	if isCall {
+		node = call
+	}
+	inside := func(inner any, isArgument bool) bool { return copiesField(inner, isArgument, depth+1) }
+	switch node := node.(type) {
+	case []any:
+		return slices.ContainsFunc(node, func(item any) bool { return inside(item, false) })
+	case value.Object:
+		return slices.ContainsFunc(node, func(member value.Member) bool {
+			if args, isList := member.Value.([]any); isList && isCall && member.Name == "args" {
+				return slices.ContainsFunc(args, func(arg any) bool { return inside(arg, true) })
+			}
+			return inside(member.Value, false)
+		})
+	}
+	return false
+}
+
+// Fields finds the fields of the record around that an operand reads, by itself or in the
+// condition of a choice. found gets the address of each, as FieldPath.Target gives it.
+func Fields(node any, found func(target any)) { fields(node, found, 0) }
+
+func fields(node any, found func(target any), depth int) {
+	if depth > maxDepth {
+		return
+	}
+	switch node := node.(type) {
+	case []any:
+		for _, item := range node {
+			fields(item, found, depth+1)
+		}
+	case value.Object:
+		for _, member := range node {
+			if member.Name == "$ref" || member.Name == "field" {
+				found(member.Value)
+				continue
+			}
+			fields(member.Value, found, depth+1)
+		}
+	}
+}
+
+// Comparable refuses what the server compares in another way than anybody would think.
+// ordered says that the values are not only equal or not.
+func Comparable(node any, ordered bool) error {
+	switch node := node.(type) {
+	case []any:
+		return Refuse("a list is equal to nothing on the server: ask with In, ContainsAny or ContainsAll for its items")
+	case value.Decimal:
+		if ordered {
+			return Refuse(`a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64 if the field holds numbers`)
+		}
+	case uint64, *big.Int:
+		if ordered && isWide(node) {
+			return Refuse("an integer outside of int64 has no order here, because it is compared as text and finds no smaller number: compare with an int64 or a float64")
+		}
+	}
+	return nil
+}
+
+// Numeric refuses what the server cannot calculate with, although it is a number here: it
+// would give no result at all.
+func Numeric(node any) error {
+	switch node := node.(type) {
+	case value.Decimal:
+		return Refuse("a decimal is a text for the server, which cannot calculate with it: give an integer or a float64")
+	case uint64, *big.Int:
+		if isWide(node) {
+			return Refuse("an integer outside of int64 is a text for the server, which cannot calculate with it: give a float64")
+		}
+	}
+	return nil
+}
+
+// isWide reports whether an integer is outside of int64. A filter has no literal for such
+// a one, and its text stands for it.
+func isWide(number any) bool {
+	small, isUnsigned := number.(uint64)
+	return !isUnsigned || small > math.MaxInt64
+}
+
+// integer gives an integer the type of the smallest size that holds it.
+func integer(number *big.Int) any {
+	switch {
+	case number.IsInt64():
+		return number.Int64()
+	case number.IsUint64():
+		return number.Uint64()
+	}
+	return new(big.Int).Set(number)
+}
+
+func finite(number float64) (any, error) {
+	if math.IsNaN(number) || math.IsInf(number, 0) {
+		return nil, Refuse("NaN and the infinities have no form in a request")
+	}
+	return number, nil
+}
+
+// parsed takes a number that package json has read: one without a fraction or an exponent
+// is an integer, any other a float.
+func parsed(given json.Number) (any, error) {
+	text := given.String()
+	if !json.Valid([]byte(text)) {
+		return nil, Refuse("the text of the json.Number is no number of JSON")
+	}
+	if whole, isInteger := new(big.Int).SetString(text, 10); isInteger {
+		return integer(whole), nil
+	}
+	number, err := strconv.ParseFloat(text, 64)
+	if err != nil {
+		return nil, Refuse("the json.Number does not fit into 64 bits")
+	}
+	return number, nil
+}
+
+// decimal takes the decimals that a request can carry: no exponent, no `+`.
+func decimal(given value.Decimal) (any, error) {
+	if _, err := tree.Look(given, nil); err != nil {
+		return nil, Refuse("the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`")
+	}
+	return given, nil
+}
+
+// Number is a float in a place whose type is a float: there a whole number is written
+// plainly, as the other clients do.
+func Number(given float32) (any, error) {
+	number := float64(given)
+	if _, err := finite(number); err != nil {
+		return nil, err
+	}
+	// The shortest text of the 32 bits, `0.1`, gives the same bits back; the exact value
+	// is long.
+	short, err := strconv.ParseFloat(strconv.FormatFloat(number, 'g', -1, 32), 64)
+	if err == nil && float32(short) == given {
+		number = short
+	}
+	isWhole := number == math.Trunc(number) && math.Abs(number) < 1<<53
+	if isMinusZero := number == 0 && math.Signbit(number); isWhole && !isMinusZero {
+		return int64(number), nil
+	}
+	return number, nil
+}

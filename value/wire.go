@@ -401,7 +401,7 @@ func fromWireWithSchema(wire any, schema WireSchema, depth int) (any, error) {
 		switch value := wire.(type) {
 		case string:
 			if _, valid := integer.SetString(value, 10); !valid || integer.String() != value {
-				return nil, fmt.Errorf("value: invalid decimal big integer %q", value)
+				return nil, errors.New("value: invalid decimal big integer")
 			}
 		case uint64:
 			integer.SetUint64(value)

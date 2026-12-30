@@ -441,7 +441,7 @@ func describe(ref *schema.Ref) string {
 	}
 }
 
-// kindOf names a value of the wire in a refusal.
+// kindOf names a value of the wire in a refusal, and never shows it.
 func kindOf(value any) string {
 	switch value := value.(type) {
 	case nil:
@@ -449,9 +449,9 @@ func kindOf(value any) string {
 	case bool:
 		return "a boolean"
 	case uint64:
-		return strconv.FormatUint(value, 10)
+		return "an unsigned integer"
 	case int64:
-		return strconv.FormatInt(value, 10)
+		return "a negative integer"
 	case float32:
 		return "a float32"
 	case float64:
