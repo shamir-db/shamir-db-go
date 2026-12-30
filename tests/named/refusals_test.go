@@ -494,4 +494,9 @@ func TestRefusalsAreShort(t *testing.T) {
 	if err == nil || len(err.Error()) > 200 {
 		t.Errorf("got %.300v", err)
 	}
+	// This one comes from the check of the numeric form.
+	_, err = named.Parse([]byte(entryOf(`{"create_index": "i", "table": "t", "fields": [["a"]], "vector_metric": "` + string(name) + `"}`)))
+	if err == nil || !strings.Contains(err.Error(), "the vector metric") || len(err.Error()) > 300 {
+		t.Errorf("got %.400v", err)
+	}
 }

@@ -47,6 +47,20 @@ func beyond(format string, args ...any) error {
 	return &Refusal{Reason: fmt.Sprintf(format, args...), Limit: true}
 }
 
+// maxShown is the longest part of a text of the body that a refusal shows.
+const maxShown = 64
+
+func clip(text string) string {
+	shown := 0
+	for at := range text {
+		if shown == maxShown {
+			return text[:at] + "..."
+		}
+		shown++
+	}
+	return text
+}
+
 // within puts a step in front of the path of a refusal.
 func within(err error, step string) error {
 	var refusal *Refusal

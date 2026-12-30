@@ -159,6 +159,10 @@ class RemoteSource:
             "Accept": "application/vnd.github+json",
             "User-Agent": "shamir-db-contract-copy",
         })
+        # Hosted machines share one address, and with it the small anonymous limit.
+        token = os.environ.get("GITHUB_TOKEN")
+        if token and url.startswith(self.api + "/"):
+            request.add_unredirected_header("Authorization", "Bearer " + token)
         try:
             with urllib.request.urlopen(request, timeout=DEFAULT_TIMEOUT) as response:
                 return response.read()
