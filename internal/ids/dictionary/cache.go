@@ -76,16 +76,17 @@ func (c *Cache) Close(cause error) {
 
 const (
 	// rounds bounds how often one call asks about one repository: for its names, for names
-	// to register, and again when it was replaced meanwhile.
+	// to register, and again when the server has another dictionary meanwhile.
 	rounds = 6
 	// maxPlaces bounds the repositories that are kept. Beyond it the one goes that was not
 	// used for longest.
 	maxPlaces = 1 << 10
 )
 
-// ErrReplaced says that a repository was dropped and made again, or that it is gone, so that
-// nobody knows the names of its former ids any more.
-var ErrReplaced = errors.New("the repository was replaced: the field ids of the reply belong to a dictionary that is gone")
+// ErrReplaced says that the server does not have the dictionary of a reply any more, so that
+// nobody knows the names of its ids. The repository was dropped, or the server was started again.
+var ErrReplaced = errors.New("the field ids of the reply belong to a dictionary that is gone: " +
+	"the server was started again, or the repository was dropped, and maybe made anew")
 
 // Error is why the names of a repository could not be learned.
 type Error struct {
@@ -337,7 +338,7 @@ func (c *Cache) learn(ctx context.Context, at address, fields []named.WantedFiel
 			return nil, nil, q.err
 		}
 	}
-	return nil, nil, &Error{Repo: at.repo, Err: errors.New("it was replaced again and again")}
+	return nil, nil, &Error{Repo: at.repo, Err: errors.New("the server has another dictionary each time")}
 }
 
 // need is what is not known yet for a request.

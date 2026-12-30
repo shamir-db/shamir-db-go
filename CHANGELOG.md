@@ -38,6 +38,17 @@
   `Confirm` was called. The checksum of a migration is computed here and is the same as in
   the other clients.
 - `query.GetRecordRequest`, one record by its id without a batch.
+- Transactions of several requests: `Client.Begin` with `Tx.Execute`, `Run`, `Commit` and
+  `Rollback`, and `shamir.Transact`, which can do all of it again after a proven conflict
+  (`TxRepeats`). `Error.Restart` marks such a conflict.
+- `Client.Cursor` with an iterator over the rows, and `shamir.Rows` for rows of a type.
+- `Client.ChangesSince`, an iterator over the commits in the journal of a repository, with the
+  position to go on from. A journal that does not go back so far is `ErrJournalGap`, and
+  versions that end before the position are `ErrRepositoryReplaced`. A repository that was made
+  again and has come further does not show: its example compares `LineageID` and `HistoryEpoch`.
+- `Client.Subscribe`: the records that are there, the changes after them, and the results of a
+  batch or a call for each change, all with names. The end of a subscription is always an
+  error that says why and how to go on. `Do` still refuses a subscription.
 - `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
 
 ### Fixed
@@ -45,3 +56,5 @@
   new record.
 - The refusal of a filter on the record id says what to use in its place.
 - The kinds of the operations of a schema migration were read one number too low.
+- The comment of `query.SubscribeOp.FromVersion`: the changes begin with that version, not
+  after it.

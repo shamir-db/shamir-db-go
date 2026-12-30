@@ -15,6 +15,7 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
@@ -376,4 +377,402 @@ func TestAnExpiredSession(t *testing.T) {
 	if got := server.Events(); got[len(got)-1] != "key" {
 		t.Errorf("the server saw %q", got)
 	}
+}
+
+// wantLast wants these to be the last events of the server.
+func wantLast(t *testing.T, d *database, want ...string) {
+	t.Helper()
+	got := d.seen()
+	if got = got[max(0, len(got)-len(want)):]; !slices.Equal(got, want) {
+		t.Errorf("at last the server saw %q, want %q", got, want)
+	}
+}
+
+func cutNow(a *asked) (any, error) {
+	a.Cut()
+	return nil, errCut
+}
+
+// The server has opened a transaction, and nobody has heard of it. It ends that by itself, and
+// until then the client asks again.
+func TestACutWhileATransactionBegins(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	l.begin = func(a *asked) (any, error) {
+		if l.last == 1 {
+			return cutNow(a)
+		}
+		return nil, nil
+	}
+	refused := 0
+	l.occupied = func() {
+		if refused++; refused == 2 {
+			l.open = 0
+		}
+	}
+	client, _ := start(t, d)
+	_, err := client.Begin(patient(t), "app")
+	wantError(t, "a transaction that nobody has heard of", err, shamir.ErrConnection, shamir.NotApplied)
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "begin refused", "begin refused", "begin 2", "rollback 2")
+
+	// Another one than its own is nothing to wait for.
+	if _, err := client.Do(patient(t), shamir.NamedJSON(`{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, err = client.Begin(patient(t), "app")
+	wantError(t, "a session with a transaction of somebody else", err, "tx_already_open", shamir.NotApplied)
+	wantLast(t, d, "begin 3", "begin refused")
+}
+
+// The session has the transaction still, so the next one begins with its end.
+func TestACutWhileATransactionIsRolledBack(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	cuts := 0
+	l.rollback = func(a *asked) (any, error) {
+		if cuts++; cuts == 1 {
+			return cutNow(a)
+		}
+		return nil, nil
+	}
+	client, _ := start(t, d)
+	tx := mustBegin(t, client)
+	wantError(t, "a rollback without an answer", tx.Rollback(patient(t)), shamir.ErrConnection, shamir.NotApplied)
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Errorf("once more: %v", err)
+	}
+	_, err := tx.Commit(patient(t))
+	wantError(t, "a commit after that", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "rollback 1", "rollback 1", "begin 2", "rollback 2")
+}
+
+// The answer to an opening comes when nobody waits for it, and the rollback after it is cut off.
+// The session has the transaction still, so the next one begins with its end.
+func TestACutWhileALateTransactionIsRolledBack(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	cuts := 0
+	l.rollback = func(a *asked) (any, error) {
+		if cuts++; cuts == 1 {
+			return cutNow(a)
+		}
+		return nil, nil
+	}
+	reached := make(chan struct{}, 1)
+	var late *asked
+	d.answer = func(a *asked) error {
+		switch {
+		case a.kind == requestBegin && late == nil:
+			late = a
+			reached <- struct{}{}
+			return nil
+		case a.kind == requestExecute:
+			// The word that the late reply can go.
+			return errors.Join(a.reply(batch(m(1, []any{}))), l.answer(late))
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d)
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := client.Begin(ctx, "app")
+		failed <- err
+	}()
+	peer.Soon(t, "the request for a transaction", reached)
+	cancel()
+	wantError(t, "a transaction that nobody waits for", peer.Soon(t, "the end of the call", failed), shamir.ErrCanceled, shamir.NotApplied)
+	if _, err := client.Execute(patient(t), "app", inBatch["read"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	// The server refuses the next one as long as the client does not know of the cut.
+	got := slices.DeleteFunc(d.seen(), func(event string) bool { return event == "begin refused" })
+	if want := []string{"read main", "begin 1", "rollback 1", "rollback 1", "begin 2", "rollback 2"}; !slices.Equal(got, want) {
+		t.Errorf("the server saw %q, want %q", got, want)
+	}
+}
+
+// A rollback does not wait for the batch that it is to stop. The server ends the batch
+// with the transaction, or comes to its end when it has begun already.
+func TestARollbackBesideABatch(t *testing.T) {
+	for name, succeeds := range map[string]bool{"refused": false, "carried out": true} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			reached := make(chan struct{}, 1)
+			var waiting *asked
+			d.answer = func(a *asked) error {
+				switch {
+				case a.kind == requestInTx:
+					waiting = a
+					reached <- struct{}{}
+					return nil
+				case a.kind != requestRollback || waiting == nil:
+					return l.answer(a)
+				}
+				both := []*asked{a, waiting}
+				if waiting = nil; succeeds {
+					slices.Reverse(both)
+				}
+				return errors.Join(l.answer(both[0]), l.answer(both[1]))
+			}
+			client, _ := start(t, d)
+			tx := mustBegin(t, client)
+			failed := make(chan error, 1)
+			go func() {
+				results, err := tx.Execute(patient(t), inBatch["write"])
+				if succeeds != (results != nil) {
+					err = errors.Join(err, fmt.Errorf("the results are %v", results))
+				}
+				failed <- err
+			}()
+			peer.Soon(t, "the batch at the server", reached)
+			if err := tx.Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			err := peer.Soon(t, "the end of the batch", failed)
+			if !succeeds {
+				if failure := wantError(t, "the batch", err, shamir.ErrTransactionNotFound, shamir.NotApplied); !strings.Contains(failure.Message, "was rolled back") {
+					t.Errorf("the error does not say why: %v", failure)
+				}
+			} else if err != nil {
+				t.Error(err)
+			}
+			// Whatever the batch has said, nothing is in effect.
+			_, err = tx.Commit(patient(t))
+			if failure := wantError(t, "a commit after that", err, shamir.ErrTransactionNotFound, shamir.NotApplied); !strings.Contains(failure.Message, "nothing of it is in effect") {
+				t.Errorf("the error does not say what is left: %v", failure)
+			}
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			want := []string{"begin 1", "read main", "rollback 1", "batch in 1", "begin 2", "rollback 2"}
+			if succeeds {
+				want[2], want[3] = want[3], want[2]
+			}
+			wantSeen(t, d, want...)
+		})
+	}
+}
+
+// The commit was at work, so the rollback has left the end to it. But it was never sent, so the
+// transaction is rolled back after all: here by the next one, because there is no place before.
+func TestARollbackBesideACommitThatIsNotSent(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	d.answer = func(a *asked) error {
+		if a.kind == requestExecute {
+			reached <- struct{}{}
+			peer.Held(release)
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Requests: 2}))
+	tx := mustBegin(t, client)
+	read, failed := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := client.Execute(patient(t), "app", inBatch["read"])
+		read <- err
+	}()
+	peer.Soon(t, "the request that takes the place", reached)
+	ctx, cancel := context.WithCancel(patient(t))
+	defer cancel()
+	go func() {
+		_, err := tx.Commit(ctx)
+		failed <- err
+	}()
+	wantWaiting(t, "exchange.(*Exchange).DoLate", 1)
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "read main")
+	cancel()
+	failure := wantError(t, "the commit", peer.Soon(t, "the end of the commit", failed), shamir.ErrCanceled, shamir.NotApplied)
+	if failure.Retryable {
+		t.Error("the error says that another commit may succeed")
+	}
+	close(release)
+	if err := peer.Soon(t, "the other request", read); err != nil {
+		t.Error(err)
+	}
+	_, err := tx.Commit(patient(t))
+	wantError(t, "another commit", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "rollback 1", "begin 2", "rollback 2")
+}
+
+// When a rollback can not be sent, because every place of the connection is taken, the next
+// transaction begins with it.
+func TestARollbackWithoutAPlace(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	d.answer = func(a *asked) error {
+		if a.kind == requestExecute {
+			reached <- struct{}{}
+			peer.Held(release)
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Requests: 2}))
+	tx := mustBegin(t, client)
+	read := make(chan error, 1)
+	go func() {
+		_, err := client.Execute(patient(t), "app", inBatch["read"])
+		read <- err
+	}()
+	peer.Soon(t, "the request that takes the place", reached)
+	ended, cancel := context.WithCancel(patient(t))
+	cancel()
+	wantError(t, "a rollback without a place", tx.Rollback(ended), shamir.ErrCanceled, shamir.NotApplied)
+	close(release)
+	if err := peer.Soon(t, "the other request", read); err != nil {
+		t.Error(err)
+	}
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "rollback 1", "begin 2", "rollback 2")
+}
+
+// The end of a context stops Transact at every step, and leaves nothing open.
+func TestTransactWithAnEndedContext(t *testing.T) {
+	for name, test := range map[string]struct {
+		before bool
+		// fault is that of the commit.
+		fault int
+		code  shamir.Code
+		want  []string
+	}{
+		"before":                {before: true, code: shamir.ErrCanceled},
+		"within the function":   {code: shamir.ErrCanceled, want: []string{"begin 1", "rollback 1"}},
+		"after a conflict only": {fault: faultConflict, code: shamir.ErrTransactionConflict, want: []string{"begin 1", "commit 1"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			client, _ := start(t, d)
+			ctx, cancel := context.WithCancel(patient(t))
+			defer cancel()
+			l.mu.Lock()
+			l.commit = func(*asked) (any, error) { return aborted(1, test.fault), nil }
+			l.mu.Unlock()
+			if test.before {
+				cancel()
+			}
+			runs := 0
+			_, err := shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+				runs++
+				if test.fault == 0 {
+					cancel()
+					return nil
+				}
+				// The context ends once the commit is answered, before another try.
+				_, err := tx.Commit(ctx)
+				cancel()
+				return err
+			}, shamir.TxRepeats(3))
+			wantError(t, name, err, test.code, shamir.NotApplied)
+			if test.before != (runs == 0) || runs > 1 {
+				t.Errorf("the function has run %d times", runs)
+			}
+			wantSeen(t, d, test.want...)
+		})
+	}
+}
+
+// What a transaction says of itself when the connection is lost.
+func TestWhatIsLeftOfATransaction(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	batches := 0
+	l.batch = func(a *asked) (any, error) {
+		if batches++; batches%2 == 0 {
+			return cutNow(a)
+		}
+		return nil, nil
+	}
+	client, _ := start(t, d)
+	for _, test := range []struct {
+		first query.Batch
+		says  string
+	}{
+		{inBatch["write"], "nothing of it is in effect"},
+		{query.NewBatch().Add("a", ddl.CreateTable("new")), "only its administrative operations are in effect"},
+	} {
+		tx := mustBegin(t, client)
+		if _, err := tx.Execute(patient(t), test.first); err != nil {
+			t.Fatal(err)
+		}
+		_, err := tx.Execute(patient(t), inBatch["read"])
+		if failure := wantError(t, "a read that is cut", err, shamir.ErrConnection, shamir.NotApplied); failure.Retryable {
+			t.Error("the same request can not succeed in a transaction that is gone")
+		}
+		_, err = tx.Execute(patient(t), inBatch["read"])
+		if failure := wantError(t, "another one", err, shamir.ErrTransactionNotFound, shamir.NotApplied); !strings.Contains(failure.Message, test.says) {
+			t.Errorf("the error does not say that %s: %v", test.says, failure)
+		}
+	}
+}
+
+// Close ends what is open, and each of them says so.
+func TestCloseWithATransactionAndACursor(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	s := playCursors(d, []string{"Ada"}, []string{"Bo"})
+	d.answer = func(a *asked) error {
+		if a.kind == requestBegin {
+			return l.answer(a)
+		}
+		return s.answer(a)
+	}
+	client, server := start(t, d)
+	tx, cursor := mustBegin(t, client), mustOpen(t, client)
+	if err := client.Close(patient(t)); err != nil {
+		t.Error(err)
+	}
+	names, err := readAll(patient(t), cursor)
+	if wantError(t, "the cursor", err, shamir.ErrClosed, shamir.NotApplied); names != "Ada " {
+		t.Errorf("the cursor gives %q", names)
+	}
+	_, err = tx.Commit(patient(t))
+	wantError(t, "the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	_, err = client.Begin(patient(t), "app")
+	wantError(t, "another transaction", err, shamir.ErrClosed, shamir.NotApplied)
+	if got := server.Events(); !slices.Equal(got, []string{"key", "logout"}) {
+		t.Errorf("the server saw %q", got)
+	}
+	wantNoGoroutines(t)
+}
+
+// The program gets no cursor when the first page can not be named, so the client ends it on the
+// server.
+func TestACursorWhoseRowsHaveNoNames(t *testing.T) {
+	d := newDatabase("name")
+	s := playCursors(d, []string{"Ada"}, []string{"Bo"})
+	s.own = func(a *asked) (any, error) {
+		if a.kind != requestCreateCursor {
+			return nil, nil
+		}
+		return m(replyPage, m(0, shelfID, 1, m(1, []any{row(someID, uint64(99), "a field without a name")}), 2, true)), nil
+	}
+	client, _ := start(t, d)
+	_, err := client.Cursor(patient(t), "app", query.From("users"))
+	wantError(t, "a page without names", err, shamir.ErrProtocol, shamir.Applied)
+	wantLast(t, d, "open 7", "read main", "cancel 7")
 }

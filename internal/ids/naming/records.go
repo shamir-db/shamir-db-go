@@ -1,6 +1,9 @@
 package naming
 
 import (
+	"errors"
+	"fmt"
+
 	"github.com/shamir-db/shamir-db-go/internal/ids"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
@@ -395,4 +398,163 @@ func (w *walk) recordChange(v any, at *tree.Place, in scope) (any, error) {
 		w.push("value", record)
 	}
 	return w.close(start), nil
+}
+
+// Pushes is what the events of a subscription are named by.
+type Pushes struct {
+	// sources are the repositories of the watched tables, by their place.
+	sources []string
+	// inside is the plan of what runs for each event, a batch or a call. It is nil when the
+	// changes themselves are delivered.
+	inside *Plan
+	repos  []string
+}
+
+// CallAlias is the alias of the one result of a call that a subscription delivers.
+const CallAlias = "call"
+
+// Pushes is the plan for the events of a request whose first operation is a `subscribe`.
+func (p *Plan) Pushes(request *named.Request) *Pushes {
+	op := &p.operations[0]
+	pushes := &Pushes{sources: op.Sources, repos: p.repos}
+	deliver := request.Get("batch", "queries", op.Alias, "deliver")
+	call, isCall := tree.Get(deliver, "call")
+	_, isBatch := tree.Get(deliver, "batch")
+	switch {
+	case isCall:
+		repo := mainRepo
+		if given, isNamed := tree.Get(call, "repo"); isNamed {
+			repo, _ = tree.TextOf(given)
+		}
+		pushes.inside = &Plan{operations: []named.Operation{{Alias: CallAlias, Name: "call", Repo: repo}}, repos: p.repos}
+	case isBatch:
+		pushes.inside = &Plan{operations: op.Operations, repos: p.repos}
+	}
+	return pushes
+}
+
+// Operations are those that run for each event, nil when the changes themselves are delivered.
+func (p *Pushes) Operations() []named.Operation {
+	if p.inside == nil {
+		return nil
+	}
+	return p.inside.operations
+}
+
+// Push is the decoded data of one event.
+type Push struct {
+	pushes *Pushes
+	reader wire.Reader
+	tree   any
+	// reply is what the batch or the call has given.
+	reply *Opened
+}
+
+// Open decodes the data of an event.
+func (p *Pushes) Open(data []byte) (*Push, error) {
+	t, err := load()
+	if err != nil {
+		return nil, err
+	}
+	raw, err := msgpack.Decode(data)
+	if err != nil {
+		return nil, fmt.Errorf("the event is no MessagePack: %w", err)
+	}
+	push := &Push{pushes: p}
+	number, payload := variantOf(raw)
+	if number != t.num.delivered {
+		push.tree, err = push.reader.Read(t.events.Name, raw)
+		return push, err
+	}
+	if p.inside == nil {
+		return nil, errors.New("the event has the results of a batch, and the subscription asks for none")
+	}
+	// It is a reply without its root.
+	push.reply = &Opened{plan: p.inside}
+	return push, push.reply.read(t, msgpack.Map{{Key: t.num.batch, Value: msgpack.Map{{Key: t.num.batchResponse, Value: payload}}}})
+}
+
+// Pushed is an event with its names; exactly one of its members is set.
+type Pushed struct {
+	Change *Change
+	// Reply is what the batch or the call has given.
+	Reply *Reply
+	// Refusal is why the batch or the call has failed, or why the subscription ends.
+	Refusal *Refusal
+}
+
+// Change is a record that was written or removed.
+type Change struct {
+	Table   string
+	Deleted bool
+	// Key is the key of the record, []byte for a record id.
+	Key any
+	// Value is the record. Told is false when the event has none.
+	Value any
+	Told  bool
+	// Version is that of the commit, 0 for a record that was there before the subscription.
+	Version uint64
+	// Incarnation is empty when the event does not tell it.
+	Incarnation []byte
+}
+
+// Named gives the event its names. An *Unnamed says which ids lack one, see Opened.Named.
+func (p *Push) Named(names Names, last bool) (*Pushed, error) {
+	if p.reply != nil {
+		reply, err := p.reply.Named(names, Values, last)
+		if err != nil {
+			return nil, err
+		}
+		return &Pushed{Reply: reply}, nil
+	}
+	t, err := load()
+	if err != nil {
+		return nil, err
+	}
+	w := &walk{tables: t, plan: &Plan{repos: p.pushes.repos}, reader: &p.reader, names: names, found: map[string]map[uint64]string{}}
+	number, payload := variantOf(p.tree)
+	pushed := &Pushed{}
+	if number == t.num.notDelivered {
+		fault := interpret(memberOf(payload, t.num.whyNot))
+		if fault == nil {
+			return nil, errors.New("the event has a fault that cannot be read")
+		}
+		named := w.fault(fault)
+		pushed.Refusal = &Refusal{Fault: named, Message: messageOf(named)}
+	} else if pushed.Change, err = w.pushedChange(t.events.VariantAt(number).Members.All()[0].Type.Type, payload, p.pushes.sources); err != nil {
+		return nil, err
+	}
+	if len(w.missing) > 0 || !last && len(w.missingInFaults) > 0 {
+		return nil, unnamed(w.missing, w.missingInFaults)
+	}
+	return pushed, nil
+}
+
+func (w *walk) pushedChange(typ *schema.Type, payload any, sources []string) (*Change, error) {
+	members := map[string]any{}
+	entries, _ := payload.(msgpack.Map)
+	for _, entry := range entries {
+		number, _ := entry.Key.(uint64)
+		if member := typ.Members.At(number); member != nil {
+			members[member.Name] = entry.Value
+		}
+	}
+	source, _ := members["source_ordinal"].(uint64)
+	if source >= uint64(len(sources)) {
+		return nil, fmt.Errorf("the event is of the source number %d, counted from 0, and the subscription has only %d", source, len(sources))
+	}
+	c := &Change{Deleted: members["op"] == any(w.num.deleted)}
+	c.Table, _ = members["table"].(string)
+	c.Version, _ = members["commit_version"].(uint64)
+	if incarnation := members["incarnation"]; incarnation != nil {
+		c.Incarnation = bytesOf(incarnation)
+	}
+	var err error
+	if c.Key, err = w.data(members["key"], sources[source]); err != nil {
+		return nil, err
+	}
+	value, told := members["value"]
+	c.Told = told
+	c.Value, err = w.data(value, sources[source])
+	return c, err
 }

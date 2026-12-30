@@ -2,8 +2,9 @@
 // sends ids and gets ids back. It learns them from the grant of a session, by reading and by
 // registering names. Whoever needs the same names at the same time waits for one answer.
 //
-// A dictionary belongs to one instance of a repository, which its incarnation names. A
-// repository that was dropped and made again has another one, whose ids mean something else.
+// The server gives each dictionary an incarnation when it loads the repository, and keeps that in
+// memory only. So another one says that the ids may mean something else, and not why: the
+// repository was dropped and made again, or the server was only started again.
 package dictionary
 
 import (
@@ -15,7 +16,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 )
 
-// Dictionary is the dictionary of one instance of a repository. Names are only added.
+// Dictionary is one incarnation of the dictionary of a repository. Names are only added.
 type Dictionary struct {
 	incarnation [16]byte
 

@@ -111,8 +111,10 @@ type tables struct {
 	words    []bool
 
 	root, recordType, transactionType, change, grants, operands *schema.Type
-	resultType                                                  *schema.Ref
-	num                                                         numbers
+	// events are the data of the pushes of a subscription.
+	events     *schema.Type
+	resultType *schema.Ref
+	num        numbers
 }
 
 // numbers are those that the code needs, by their names in the tables.
@@ -126,9 +128,11 @@ type numbers struct {
 	rowValue, rowID                                  uint64
 	subscribed, grantSub, grantError                 uint64
 	changeKey, changeValue                           uint64
+	batch, delivered, notDelivered, whyNot, deleted  uint64
 	identityTarget, receiptIncarnation               uint64
 	receiptMark, receiptNames                        uint64
 	cursorClosed, closedID                           uint64
+	cursorPage, pageCursor, pageMore                 uint64
 }
 
 var load = sync.OnceValues(func() (*tables, error) {
@@ -144,7 +148,7 @@ var load = sync.OnceValues(func() (*tables, error) {
 
 		root: find.Type("DbResponse"), recordType: find.Type("QueryRecord"), transactionType: find.Type("TransactionInfo"),
 		change: find.Type("ChangesSinceRecordChange"), grants: find.Type("SubscriptionResultValue"),
-		operands: find.Type("FilterValue"),
+		operands: find.Type("FilterValue"), events: find.Type("SubscriptionData"),
 		num: numbers{
 			timeoutFault:  find.VariantMember("DbResponse", "as_of_visibility_timeout", "fault"),
 			replError:     find.Variant("ReplResponse", "error"),
@@ -176,6 +180,12 @@ var load = sync.OnceValues(func() (*tables, error) {
 			changeKey:   find.Member("ChangesSinceRecordChange", "key"),
 			changeValue: find.Member("ChangesSinceRecordChange", "value"),
 
+			batch:        find.Variant("DbResponse", "batch"),
+			delivered:    find.Variant("SubscriptionData", "ReactiveSuccess"),
+			notDelivered: find.Variant("SubscriptionData", "ReactiveError"),
+			whyNot:       find.Member("ReactiveError", "error"),
+			deleted:      find.Variant("SubscriptionDataOp", "Delete"),
+
 			identityTarget:     find.Variant("FieldTarget", "record_identity"),
 			receiptIncarnation: find.VariantMember("DictionaryReceipt", "dump", "incarnation"),
 			receiptMark:        find.VariantMember("DictionaryReceipt", "dump", "watermark"),
@@ -183,6 +193,9 @@ var load = sync.OnceValues(func() (*tables, error) {
 
 			cursorClosed: find.Variant("DbResponse", "cursor_closed"),
 			closedID:     find.VariantMember("DbResponse", "cursor_closed", "cursor_id"),
+			cursorPage:   find.Variant("DbResponse", "cursor_page"),
+			pageCursor:   find.VariantMember("DbResponse", "cursor_page", "cursor_id"),
+			pageMore:     find.VariantMember("DbResponse", "cursor_page", "has_more"),
 		},
 	}
 	for name, own := range ownFunctions() {

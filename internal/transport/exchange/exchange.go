@@ -157,6 +157,13 @@ func (x *Exchange) Do(ctx context.Context, l *link.Link, body []byte) ([]byte, e
 	return reply, x.explain(l, err)
 }
 
+// DoLate is Do for a request whose reply matters also when nobody waits for it any more, see
+// link.Link.DoLate.
+func (x *Exchange) DoLate(ctx context.Context, l *link.Link, body []byte, late func(reply []byte)) ([]byte, error) {
+	reply, err := l.DoLate(ctx, body, late)
+	return reply, x.explain(l, err)
+}
+
 // Subscribe is Do for a request that subscribes. The pushes of l are kept from now on, also
 // before the reply is read: with the reply comes settle, to be called when every granted
 // subscription was taken from Pushes. When ctx ends before the reply is there, late gets it

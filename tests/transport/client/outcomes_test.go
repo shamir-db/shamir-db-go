@@ -10,6 +10,7 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
@@ -452,5 +453,481 @@ func TestNoRetryOfWhatMayHaveRun(t *testing.T) {
 	wantError(t, "two writes, one of which was refused", err, shamir.ErrTransactionConflict, shamir.OutcomeUnknown)
 	if sent := requests.Load(); sent != 1 {
 		t.Errorf("the request was sent %d times", sent)
+	}
+}
+
+func mustBegin(t *testing.T, client *shamir.Client, options ...shamir.TxOption) *shamir.Tx {
+	t.Helper()
+	tx, err := client.Begin(patient(t), "app", options...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tx
+}
+
+// From Begin to Commit, and what is left to do with a transaction after that.
+func TestATransaction(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	var isolation, wait any
+	l.commit = func(a *asked) (any, error) {
+		wait = member(a.members, 1)
+		return m(replyCommitted, m(0, committed(1, m(1, m(0, 40, 1, 41, 2, 0))))), nil
+	}
+	d.answer = func(a *asked) error {
+		if a.kind == requestBegin {
+			l.mu.Lock()
+			isolation = member(a.members, 3)
+			l.mu.Unlock()
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d)
+	tx := mustBegin(t, client, shamir.TxIsolation(query.Serializable), shamir.TxWaitVisibleFor(50*time.Millisecond))
+	if tx.ID() != 1 || tx.SnapshotVersion() != 40 {
+		t.Errorf("the transaction is %d at %d", tx.ID(), tx.SnapshotVersion())
+	}
+	if _, err := tx.Execute(patient(t), inBatch["write"]); err != nil {
+		t.Fatal(err)
+	}
+	result, err := tx.Run(patient(t), users("name"))
+	if err != nil || len(result.Rows) != 1 || result.Rows[0].Fields["name"] != "Ada" {
+		t.Errorf("read %+v, %v", result, err)
+	}
+	// A commit that new readers do not see yet is no failure.
+	done, err := tx.Commit(patient(t))
+	if err != nil || done.Status != "committed" || done.CommitVersion != 41 || !done.Pending || done.PendingReason != "timeout" || done.VisibleThrough != 40 {
+		t.Errorf("the commit is %+v, %v", done, err)
+	}
+	l.mu.Lock()
+	if isolation != any(uint64(1)) || member(member(wait, 1), 0) != any(uint64(50)) {
+		t.Errorf("the server was asked for the isolation %v and the wait %v", isolation, wait)
+	}
+	l.mu.Unlock()
+
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Errorf("a rollback after the commit: %v", err)
+	}
+	_, err = tx.Execute(patient(t), inBatch["write"])
+	wantError(t, "a batch after the commit", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	_, err = tx.Commit(patient(t))
+	wantError(t, "a second commit", err, shamir.ErrTransactionNotFound, shamir.Applied)
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "batch in 1", "commit 1")
+}
+
+func TestARollback(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	tx := mustBegin(t, client)
+	// Mostly the end of the context is the reason for a rollback.
+	ended, cancel := context.WithCancel(patient(t))
+	cancel()
+	for range 2 {
+		if err := tx.Rollback(ended); err != nil {
+			t.Error(err)
+		}
+	}
+	_, err := tx.Commit(patient(t))
+	wantError(t, "a commit after the rollback", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "rollback 1", "begin 2", "rollback 2")
+}
+
+// The server allows one open transaction for each session, so the client begins one after
+// the other.
+func TestTwoTransactionsAtOnce(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	first := mustBegin(t, client)
+	type begun struct {
+		tx  *shamir.Tx
+		err error
+	}
+	second := make(chan begun, 1)
+	go func() {
+		tx, err := client.Begin(patient(t), "app")
+		second <- begun{tx, err}
+	}()
+	soon, cancel := context.WithTimeout(patient(t), 20*time.Millisecond)
+	defer cancel()
+	_, err := client.Begin(soon, "app")
+	wantError(t, "a transaction that waits too long for the first one", err, shamir.ErrCanceled, shamir.NotApplied)
+	if _, err := first.Commit(patient(t)); err != nil {
+		t.Error(err)
+	}
+	next := arrives(t, "the second transaction", second)
+	if next.err != nil {
+		t.Fatal(next.err)
+	}
+	if err := next.tx.Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "commit 1", "begin 2", "rollback 2")
+}
+
+// Only a proven conflict with another transaction lets all of it be done again.
+func TestConflicts(t *testing.T) {
+	create := query.NewBatch().Add("a", ddl.CreateTable("new"))
+	for name, test := range map[string]struct {
+		before  *query.Batch
+		fault   int
+		inBatch bool
+		code    shamir.Code
+		outcome shamir.Outcome
+		restart bool
+	}{
+		"at the commit":                         {fault: faultConflict, code: shamir.ErrTransactionConflict, outcome: shamir.NotApplied, restart: true},
+		"in a batch":                            {fault: faultLockTimeout, inBatch: true, code: shamir.ErrLockTimeout, outcome: shamir.NotApplied, restart: true},
+		"a value that is there already":         {fault: faultUnique, code: shamir.ErrUniqueViolation, outcome: shamir.NotApplied},
+		"behind an operation that is in effect": {before: &create, fault: faultConflict, code: shamir.ErrTransactionConflict, outcome: shamir.NotApplied},
+		"an end that the server does not know":  {fault: faultReopen, code: "wal_requires_reopen", outcome: shamir.OutcomeUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			client, _ := start(t, d)
+			tx := mustBegin(t, client)
+			if test.before != nil {
+				if _, err := tx.Execute(patient(t), *test.before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			l.mu.Lock()
+			refused := func(*asked) (any, error) { return refusal(test.fault), nil }
+			switch {
+			case test.inBatch:
+				l.batch = refused
+			case test.outcome == shamir.OutcomeUnknown:
+				l.commit = refused
+			default:
+				l.commit = func(*asked) (any, error) { return aborted(1, test.fault), nil }
+			}
+			l.mu.Unlock()
+			_, err := tx.Execute(patient(t), inBatch["write"])
+			if !test.inBatch {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = tx.Commit(patient(t))
+			}
+			failure := wantError(t, name, err, test.code, test.outcome)
+			if failure.Restart != test.restart || failure.Retryable {
+				t.Errorf("restart is %v, retryable %v", failure.Restart, failure.Retryable)
+			}
+		})
+	}
+}
+
+// Transact repeats a transaction after a conflict, as often as it may and never else.
+func TestTransact(t *testing.T) {
+	const cutAtCommit = -1
+	broken := errors.New("the program has changed its mind")
+	for name, test := range map[string]struct {
+		// commits are the faults of the commits, 0 for a success.
+		commits []int
+		repeats int
+		own     error
+		runs    int
+		code    shamir.Code
+		outcome shamir.Outcome
+	}{
+		"at once":                    {commits: []int{0}, repeats: 3, runs: 1},
+		"after two conflicts":        {commits: []int{faultConflict, faultConflict, 0}, repeats: 2, runs: 3},
+		"a conflict too many":        {commits: []int{faultConflict, faultConflict}, repeats: 1, runs: 2, code: shamir.ErrTransactionConflict, outcome: shamir.NotApplied},
+		"by default not once more":   {commits: []int{faultConflict}, runs: 1, code: shamir.ErrTransactionConflict, outcome: shamir.NotApplied},
+		"no conflict":                {commits: []int{faultUnique}, repeats: 3, runs: 1, code: shamir.ErrUniqueViolation, outcome: shamir.NotApplied},
+		"a commit without an answer": {commits: []int{cutAtCommit}, repeats: 3, runs: 1, code: shamir.ErrConnection, outcome: shamir.OutcomeUnknown},
+		"an error of the program":    {repeats: 3, own: broken, runs: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			commits := test.commits
+			l.commit = func(a *asked) (any, error) {
+				fault := commits[0]
+				commits = commits[1:]
+				switch fault {
+				case 0:
+					return nil, nil
+				case cutAtCommit:
+					a.Cut()
+					return nil, errCut
+				}
+				return aborted(l.open, fault), nil
+			}
+			client, _ := start(t, d)
+			runs := 0
+			done, err := shamir.Transact(patient(t), client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+				runs++
+				if _, err := tx.Execute(ctx, inBatch["write"]); err != nil {
+					return err
+				}
+				return test.own
+			}, shamir.TxRepeats(test.repeats))
+			if runs != test.runs {
+				t.Errorf("the function has run %d times, want %d", runs, test.runs)
+			}
+			switch {
+			case test.own != nil:
+				if err != broken {
+					t.Errorf("got %v", err)
+				}
+				wantSeen(t, d, "begin 1", "read main", "batch in 1", "rollback 1")
+			case test.code != "":
+				wantError(t, name, err, test.code, test.outcome)
+			case err != nil || done.CommitVersion != 41:
+				t.Errorf("got %+v, %v", done, err)
+			}
+			if test.code != "" && test.outcome == shamir.NotApplied || test.own != nil {
+				// The session is free for the next one.
+				if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+					t.Error(err)
+				}
+			}
+		})
+	}
+}
+
+func TestAPanicInATransaction(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Error("the panic is lost")
+			}
+		}()
+		_, _ = shamir.Transact(patient(t), client, "app", func(context.Context, *shamir.Tx) error { panic("at the disco") })
+	}()
+	wantSeen(t, d, "begin 1", "rollback 1")
+}
+
+// A transaction ends with its connection, whatever moment that is. The session may outlive
+// both, and then the client ends there what is left before it begins another one.
+func TestATransactionWithoutItsConnection(t *testing.T) {
+	cut := func(a *asked) (any, error) {
+		a.Cut()
+		return nil, errCut
+	}
+	for name, test := range map[string]struct {
+		batch, commit func(a *asked) (any, error)
+		// lost is the outcome of the call that meets the end, left that of a later commit.
+		lost, left shamir.Outcome
+	}{
+		"during a batch":  {batch: cut, lost: shamir.NotApplied, left: shamir.NotApplied},
+		"during a commit": {commit: cut, lost: shamir.OutcomeUnknown, left: shamir.OutcomeUnknown},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			l.batch, l.commit = test.batch, test.commit
+			client, server := start(t, d)
+			tx := mustBegin(t, client)
+			_, err := tx.Execute(patient(t), inBatch["write"])
+			if test.commit != nil {
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = tx.Commit(patient(t))
+			}
+			wantError(t, name, err, shamir.ErrConnection, test.lost)
+			_, err = tx.Execute(patient(t), inBatch["write"])
+			wantError(t, "a batch after that", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+			_, err = tx.Commit(patient(t))
+			wantError(t, "a commit after that", err, shamir.ErrTransactionNotFound, test.left)
+			if err := tx.Rollback(patient(t)); err != nil {
+				t.Errorf("a rollback after that: %v", err)
+			}
+			if got := server.Events(); len(got) != 1 {
+				t.Errorf("the client has connected for a transaction that is gone: %q", got)
+			}
+			before := len(d.seen())
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			if got := strings.Join(d.seen()[before:], ", "); got != "rollback 1, begin 2, rollback 2" {
+				t.Errorf("the server saw %q", got)
+			}
+		})
+	}
+}
+
+// When nobody waits for a batch any more, nobody knows what the transaction holds, so it is
+// never committed. A batch that only reads leaves nothing behind.
+func TestABatchThatNobodyWaitsFor(t *testing.T) {
+	for name, test := range map[string]struct {
+		batch string
+		code  shamir.Code
+		want  string
+	}{
+		"a write": {"write", shamir.ErrTransactionRollbackOnly, "rollback 1"},
+		"a read":  {"read", "", "commit 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			reached := make(chan struct{}, 1)
+			d.answer = func(a *asked) error {
+				if a.kind == requestInTx {
+					// It is never answered.
+					reached <- struct{}{}
+					return nil
+				}
+				return l.answer(a)
+			}
+			client, _ := start(t, d)
+			tx := mustBegin(t, client)
+			ctx, cancel := context.WithCancel(patient(t))
+			failed := make(chan error, 1)
+			go func() {
+				_, err := tx.Execute(ctx, inBatch[test.batch])
+				failed <- err
+			}()
+			arrives(t, "the batch at the server", reached)
+			cancel()
+			wantError(t, name+" that nobody waits for", arrives(t, "the end of the call", failed), shamir.ErrCanceled, shamir.NotApplied)
+			_, err := tx.Commit(patient(t))
+			if test.code != "" {
+				wantError(t, "a commit after that", err, test.code, shamir.NotApplied)
+			} else if err != nil {
+				t.Error(err)
+			}
+			if err := tx.Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			if got := d.seen(); got[len(got)-1] != test.want || len(got) != 3 {
+				t.Errorf("the server saw %q", got)
+			}
+		})
+	}
+}
+
+// Nobody waits any more for the reply that opens a transaction. It is rolled back all the
+// same, and before that no other one begins.
+func TestATransactionThatComesLate(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	reached := make(chan struct{}, 1)
+	var late *asked
+	d.answer = func(a *asked) error {
+		switch {
+		case a.kind == requestBegin && late == nil:
+			late = a
+			reached <- struct{}{}
+			return nil
+		case a.kind == requestExecute:
+			// The word that the late reply can go.
+			return errors.Join(l.answer(late), a.reply(batch(m(1, []any{}))))
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d)
+	if _, err := client.Do(patient(t), shamir.NamedJSON(`{"op": "ping"}`)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	begin := func(ctx context.Context) {
+		tx, err := client.Begin(ctx, "app")
+		if err == nil {
+			err = tx.Rollback(ctx)
+		}
+		failed <- err
+	}
+	go begin(ctx)
+	arrives(t, "the request for a transaction", reached)
+	cancel()
+	wantError(t, "a transaction that nobody waits for", arrives(t, "the end of the call", failed), shamir.ErrCanceled, shamir.NotApplied)
+	go begin(patient(t))
+	if _, err := client.Execute(patient(t), "app", inBatch["read"]); err != nil {
+		t.Fatal(err)
+	}
+	if err := arrives(t, "the next transaction", failed); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "ping", "read main", "begin 1", "rollback 1", "begin 2", "rollback 2")
+}
+
+// What the refusal of a commit proves when it was the only one that the client has sent.
+func TestCommitsThatAreRefused(t *testing.T) {
+	for name, test := range map[string]struct {
+		fault   int
+		code    shamir.Code
+		outcome shamir.Outcome
+		// events are what the server sees after the commit.
+		events string
+	}{
+		"the server has ended it": {faultTxNotFound, shamir.ErrTransactionNotFound, shamir.NotApplied, ""},
+		"no right":                {faultDenied, shamir.ErrAccessDenied, shamir.NotApplied, ""},
+		"a batch was refused":     {faultRollbackOnly, shamir.ErrTransactionRollbackOnly, shamir.NotApplied, "rollback 1"},
+		"a failure of the server": {faultInternal, "internal", shamir.OutcomeUnknown, ""},
+		"visible a little later":  {31, "", shamir.Applied, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			l.commit = func(*asked) (any, error) { return refusal(test.fault), nil }
+			client, _ := start(t, d)
+			tx := mustBegin(t, client)
+			done, err := tx.Commit(patient(t))
+			if test.code != "" {
+				wantError(t, name, err, test.code, test.outcome)
+			} else if err != nil || !done.Pending || done.Status != "committed" {
+				t.Errorf("got %+v, %v", done, err)
+			}
+			if err := tx.Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			if got := strings.Join(d.seen()[2:], ", "); got != test.events {
+				t.Errorf("after the commit the server saw %q, want %q", got, test.events)
+			}
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Errorf("the next transaction: %v", err)
+			}
+		})
+	}
+}
+
+func TestTransactionsThatAreWrong(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	for name, options := range map[string][]shamir.TxOption{
+		"repeats without a function": {shamir.TxRepeats(1)},
+		"a negative number":          {shamir.TxRepeats(-1)},
+		"a part of a millisecond":    {shamir.TxWaitVisibleFor(time.Microsecond)},
+		"no repository":              {shamir.TxRepo("")},
+		"an unknown isolation":       {shamir.TxIsolation("dirty")},
+	} {
+		_, err := client.Begin(patient(t), "app", options...)
+		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+	}
+	_, err := shamir.Transact(patient(t), client, "app", nil)
+	wantError(t, "no function", err, shamir.ErrInvalid, shamir.NotApplied)
+	wantSeen(t, d)
+
+	tx := mustBegin(t, client)
+	write := inBatch["write"]
+	for name, batch := range map[string]query.Batch{
+		"an isolation of its own":  write.Isolation(query.Snapshot),
+		"a wait of its own":        write.WaitVisible(),
+		"a durability of its own":  write.Durability(query.Synced),
+		"a mistake of the builder": query.NewBatch().Add("a", query.From("")),
+		"a subscription":           query.NewBatch().Add("a", query.Subscribe(query.Watch("users"))),
+	} {
+		_, err := tx.Execute(patient(t), batch)
+		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+	}
+	// None of them has touched the transaction.
+	if _, err := tx.Execute(patient(t), write.Transactional()); err != nil {
+		t.Error(err)
+	}
+	if _, err := tx.Commit(patient(t)); err != nil {
+		t.Error(err)
 	}
 }

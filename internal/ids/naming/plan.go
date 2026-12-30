@@ -163,9 +163,14 @@ func (p *Plan) Open(body []byte) (*Opened, error) {
 	if err != nil {
 		return o, fmt.Errorf("the reply is no MessagePack: %w", err)
 	}
-	o.Outcome, o.refused = p.verdict(t, raw)
+	return o, o.read(t, raw)
+}
+
+// read takes a reply that is no longer bytes.
+func (o *Opened) read(t *tables, raw any) (err error) {
+	o.Outcome, o.refused = o.plan.verdict(t, raw)
 	o.tree, err = o.reader.Read("DbResponse", raw)
-	return o, err
+	return err
 }
 
 // Tree is the decoded reply with the numbers of the wire, nil when it could not be read.
@@ -180,6 +185,22 @@ func (o *Opened) Refusal() *Refusal {
 	}
 	fault := &Fault{Code: o.refused.fault.Label, Known: !o.refused.fault.Unknown, Limit: o.refused.fault.NumericLimit}
 	return &Refusal{Fault: fault, Message: messageOf(fault), Outcome: o.refused.outcome, Retryable: o.refused.retryable}
+}
+
+// Page tells the number of the cursor of a page, and whether the server has more pages. It needs
+// no names, and is false for every other reply.
+func (o *Opened) Page() (cursor uint64, more bool) {
+	t, err := load()
+	if err != nil {
+		return 0, false
+	}
+	number, payload := variantOf(o.tree)
+	if number != t.num.cursorPage {
+		return 0, false
+	}
+	cursor, _ = memberOf(payload, t.num.pageCursor).(uint64)
+	more, _ = memberOf(payload, t.num.pageMore).(bool)
+	return cursor, more
 }
 
 // CursorClosed is the body of the reply to `cancel_cursor`. The server gives it also for a

@@ -384,3 +384,142 @@ func wantError(t testing.TB, what string, err error, code shamir.Code, outcome s
 	}
 	return failure
 }
+
+// Numbers of what belongs to a session: transactions, cursors, the journal, subscriptions.
+const (
+	requestBegin    = 4
+	requestInTx     = 5
+	requestCommit   = 6
+	requestRollback = 7
+	requestCancel   = 19
+
+	replyOpened     = 15
+	replyInTx       = 16
+	replyCommitted  = 17
+	replyRolledBack = 18
+	replyPage       = 22
+	replyClosed     = 23
+
+	opChanges     = 64
+	opSubscribe   = 68
+	opUnsubscribe = 69
+
+	faultUnsupported  = 9
+	faultUnknownTable = 40
+	faultTxNotFound   = 72
+	faultLockTimeout  = 76
+	faultTxOpen       = 103
+	faultRollbackOnly = 111
+)
+
+// arrives waits for a word that has to come. When it does not, the test ends and says so.
+func arrives[T any](t testing.TB, what string, from <-chan T) T {
+	t.Helper()
+	select {
+	case got := <-from:
+		return got
+	case <-time.After(patience):
+		t.Fatalf("waited in vain for %s", what)
+		panic("not reached")
+	}
+}
+
+// operation is the one operation of a batch: its number and its members.
+func (a *asked) operation() (number uint64, members any) {
+	queries, _ := member(a.batch(), 7).(msgpack.Map)
+	if len(queries) != 1 {
+		return 0, nil
+	}
+	operation, _ := member(queries[0].Value, 0).(msgpack.Map)
+	if len(operation) != 1 {
+		return 0, nil
+	}
+	number, _ = operation[0].Key.(uint64)
+	return number, operation[0].Value
+}
+
+// ledger plays the transactions of a session, which has one at a time. The database notes
+// what it was asked: "begin 1", "batch in 1", "commit 1", "rollback 1".
+type ledger struct {
+	d *database
+	// begin, batch, commit and rollback answer in its place, unless they give nil. An error
+	// ends the connection, and a transaction that is open stays so.
+	begin, batch, commit, rollback func(a *asked) (any, error)
+	// occupied runs before a transaction is refused because of another one.
+	occupied func()
+
+	mu         sync.Mutex
+	last, open uint64
+}
+
+func playTransactions(d *database) *ledger {
+	l := &ledger{d: d}
+	d.answer = l.answer
+	return l
+}
+
+func (l *ledger) answer(a *asked) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	number := func(at int) uint64 {
+		handle, _ := member(a.members, at).(uint64)
+		return handle
+	}
+	var own func(a *asked) (any, error)
+	var handle uint64
+	var word string
+	var reply any
+	switch a.kind {
+	case requestBegin:
+		if l.open != 0 {
+			if l.d.note("begin refused"); l.occupied != nil {
+				l.occupied()
+			}
+			return a.reply(refusal(faultTxOpen))
+		}
+		l.last++
+		l.open = l.last
+		handle, word, own = l.open, "begin", l.begin
+		reply = m(replyOpened, m(0, l.open, 1, 40, 2, "snapshot"))
+	case requestInTx:
+		handle, word, own = number(2), "batch in", l.batch
+		reply = m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{row(someID, uint64(1), "Ada")})), 2, []any{[]any{uint64(0)}}, 4, 5)))
+	case requestCommit:
+		handle, word, own = number(3), "commit", l.commit
+		reply = m(replyCommitted, m(0, committed(handle, 0)))
+	case requestRollback:
+		handle, word, own = number(1), "rollback", l.rollback
+		reply = m(replyRolledBack, m(0, handle))
+	default:
+		return a.reply(batch(m(1, []any{})))
+	}
+	l.d.note(fmt.Sprintf("%s %d", word, handle))
+	if handle != l.open {
+		return a.reply(refusal(faultTxNotFound))
+	}
+	if own != nil {
+		if other, err := own(a); err != nil {
+			return err
+		} else if other != nil {
+			reply = other
+		}
+	}
+	if (a.kind == requestCommit || a.kind == requestRollback) && !isRefused(reply, faultRollbackOnly) {
+		l.open = 0
+	}
+	return a.reply(reply)
+}
+
+// committed is the end of a transaction in effect. visibility 0 is `visible`.
+func committed(id uint64, visibility any) any {
+	return m(0, id, 1, 0, 5, 40, 6, 41, 7, true, 8, visibility)
+}
+
+// aborted is the end of a transaction for a fault, as the reply to its commit.
+func aborted(id uint64, fault int) any {
+	return m(replyCommitted, m(0, m(0, id, 1, 1, 2, m(0, fault), 3, fault)))
+}
+
+func isRefused(reply any, fault int) bool {
+	return member(member(reply, replyError), 0) == any(uint64(fault))
+}

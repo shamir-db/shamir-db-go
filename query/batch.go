@@ -637,13 +637,16 @@ func (op SubscribeOp) deliverBy(kind, step string, part form.Part) SubscribeOp {
 	return op
 }
 
-// Initial delivers the records that match already before the changes.
+// Initial delivers the records that match already before the changes, as they are, also when a
+// batch or a call is delivered for each change. All of them have to fit into the memory that the
+// client has for events, unless they are read faster than they come: for a large table read it
+// with a cursor instead, after the subscription has begun.
 func (op SubscribeOp) Initial() SubscribeOp {
 	op.initial = true
 	return op
 }
 
-// FromVersion delivers first what was committed after this version, as far as the
+// FromVersion delivers first what was committed in this version and after it, as far as the
 // journal of the repository goes back.
 func (op SubscribeOp) FromVersion(version uint64) SubscribeOp {
 	op.from = &version
