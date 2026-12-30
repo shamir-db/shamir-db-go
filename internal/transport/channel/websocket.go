@@ -40,6 +40,8 @@ type socket struct {
 	binding identity.Binding
 	ending  ending
 	closing sync.Once
+	// broken says that a write has failed and may have left a message open.
+	broken atomic.Bool
 }
 
 // underWebSocket is the TLS connection the library gets. It closes without a word:
@@ -158,7 +160,12 @@ func (s *socket) Write(ctx context.Context, payload []byte) error {
 	}
 	defer clear(message)
 	return during(ctx, writeGivenUp, s.abort, func() error {
+		// The library would wait for the open message for ever, whatever ctx says.
+		if s.broken.Load() {
+			return s.ending.of(fault.New(fault.Transport, fault.CodeIO, "", "an earlier frame was written only in part"))
+		}
 		if err := s.send(message); err != nil {
+			s.broken.Store(true)
 			return s.ending.of(fault.Wrap(fault.Transport, fault.CodeIO, "", "writing a frame failed", err))
 		}
 		return nil

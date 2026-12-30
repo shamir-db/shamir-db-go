@@ -288,6 +288,10 @@ func TestContextOfAFrame(t *testing.T) {
 			errors.Is(err, fault.ErrEnded) || errors.Is(err, fault.ErrClosed) {
 			t.Errorf("the cause is not the write: %v", err)
 		}
+		// It does not wait for the frame that was written only in part.
+		if err := client.Write(patient(t), small); !errors.Is(err, fault.ErrTransport) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("a write after one that was given up: %v", err)
+		}
 
 		// A peer that does not read. The system takes some of it first.
 		client, _ = connect(t, kind, channel.Options{})
