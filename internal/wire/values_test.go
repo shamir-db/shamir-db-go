@@ -468,6 +468,28 @@ func TestMembersThatDependOnEachOther(t *testing.T) {
 	}
 }
 
+// A refusal shows a text of the body only in part.
+func TestRefusalsShowPartOfAText(t *testing.T) {
+	shown := strings.Repeat("\u00e9", 64)
+	index := func(number int, text string) any { return m(0, "i", 1, "t", 2, list(), number, text) }
+	twice := func(key string) any { return msgpack.Map{{Key: key}, {Key: key}} }
+	for _, test := range []struct {
+		typeName, words string
+		of              func(text string) any
+	}{
+		{"CreateIndexOp", `the tokenizer "%s" is not known`, func(text string) any { return index(7, text) }},
+		{"CreateIndexOp", `the vector metric "%s" is not known`, func(text string) any { return index(12, text) }},
+		{"CreateIndexOp", `the vector quantization "%s" is not known`, func(text string) any { return index(13, text) }},
+		{"QueryValue", `the key "%s" is given twice`, twice},
+		{"QueryValue", `QueryValue.%s: an extension`, func(text string) any {
+			return msgpack.Map{{Key: text, Value: msgpack.Ext{Type: 1}}}
+		}},
+	} {
+		reject(t, test.typeName, test.of(shown), fmt.Sprintf(test.words, shown))
+		reject(t, test.typeName, test.of(shown+"n"), fmt.Sprintf(test.words, shown+"..."))
+	}
+}
+
 // faultCases are read twice: as a fault inside of a reply, which is exact, and as the
 // fault of an error reply, which may be newer than this module.
 var faultCases = []struct {

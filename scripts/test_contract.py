@@ -402,6 +402,27 @@ class ContractCliTest(unittest.TestCase):
         self.assertEqual(result, 2)
         self.assertIn("refusing to remove symlink from contract snapshot", stderr)
 
+    def test_the_token_goes_to_the_api_only(self):
+        seen = []
+
+        def refuse(request, timeout):
+            seen.append(request)
+            raise urllib.error.URLError("offline")
+
+        source = contract.RemoteSource(self.REPOSITORY_URL)
+        urls = [source.api + "/commits/master", source.raw.format("c" * 40) + "/a.json"]
+        for token in ("secret", ""):
+            with mock.patch.dict(contract.os.environ, {"GITHUB_TOKEN": token}), \
+                    mock.patch.object(contract.urllib.request, "urlopen", side_effect=refuse):
+                for url in urls:
+                    with self.assertRaises(contract.ContractError) as caught:
+                        source._get(url)
+                    self.assertNotIn("secret", str(caught.exception))
+        self.assertEqual([request.get_header("Authorization") for request in seen],
+                         ["Bearer secret", None, None, None])
+        # A redirect must not take the token to another host.
+        self.assertNotIn("Authorization", seen[0].headers)
+
     def test_remote_failures_are_mocked_only_at_http_boundary(self):
         class Response:
             def __init__(self, body):

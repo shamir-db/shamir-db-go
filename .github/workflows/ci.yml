@@ -72,6 +72,8 @@ jobs:
           go test ./internal/msgpack -run='^$' -fuzz='^FuzzReader$' -fuzztime=5s
           go test ./internal/named/tree -run='^$' -fuzz='^FuzzJSON$' -fuzztime=5s
           go test ./tests/named -run='^$' -fuzz='^FuzzRequest$' -fuzztime=5s
+          go test ./internal/session/frame -run='^$' -fuzz='^FuzzFrames$' -fuzztime=5s
+          go test ./internal/session/login -run='^$' -fuzz='^FuzzHandshake$' -fuzztime=5s
       - name: Tidy check
         shell: bash
         run: |
@@ -92,6 +94,8 @@ jobs:
       - name: Layout limits
         run: python -B scripts/check_layout.py
       - name: Contract check (remote default)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -B scripts/contract.py check
       - name: Generated output is committed
         if: ${{ !cancelled() }}

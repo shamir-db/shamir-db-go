@@ -247,6 +247,7 @@ func FuzzRequest(f *testing.F) {
 		entryOf(`{"from": "t", "group_by": {"fields": [["a"], ["a"]]}, "select": {"items": [{"type": "all"}]}}`),
 		entryOf(`{"batch": {"id": 1, "queries": {"a": {"for_each": {"queries": null}}}}}`),
 		entryOf(`{"insert_into": ["second", "t"], "values": [{"$map": {"name": {"$ref": ["age"]}}}]}`),
+		entryOf(`{"from": "t", "group_by": {"fields": [["x"], ["y"]]}, "pagination": {"mode": "After", "key": [{"x": 1, "y": 2}]}}`),
 	} {
 		f.Add([]byte(seed))
 	}
@@ -266,8 +267,7 @@ func FuzzRequest(f *testing.F) {
 		if err != nil || !bytes.Equal(again.Body, encoded.Body) {
 			t.Fatalf("a second time: %x, %v, not %x", again.Body, err, encoded.Body)
 		}
-		// Unknown names of a read share one id, so two of them may contradict each other.
-		if _, err := wire.DecodeRequest(encoded.Body); err != nil && haveAll(names, request.Wanted()) {
+		if _, err := wire.DecodeRequest(encoded.Body); err != nil {
 			t.Fatalf("the server refuses %x: %v", encoded.Body, err)
 		}
 		root, err := goTree(string(text))
@@ -282,18 +282,6 @@ func FuzzRequest(f *testing.F) {
 			t.Fatalf("of Go values: %x, %v, not %x", again.Body, err, encoded.Body)
 		}
 	})
-}
-
-// haveAll reports whether every name that a request wants has an id.
-func haveAll(names named.Names, wanted named.Wanted) bool {
-	for _, repo := range wanted {
-		for _, field := range repo.Fields {
-			if names[repo.Repo].IDs[field.Name] == 0 {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 func checkFuzzRefusal(t *testing.T, err error) {

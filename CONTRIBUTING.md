@@ -38,11 +38,12 @@ files; directories named `generated` and `testdata` are excluded from checking
 `internal/schema/data/tables.txt` lists every type of the numeric wire with its
 members, numbers and defaults. `go generate ./...` makes it from the server's
 `wire-dictionary.json` and from `corrections.txt` beside it, which says with a
-reason where the codec of the server does something else. The generator stops at
-what it does not understand, such as a `wire_shape` or a `reserved` number that
-no line of `corrections.txt` decides about. CI fails when the
-committed file is not the generated one; the artifact `generated-wire-tables`
-has the right one. The numeric codec (`internal/wire`) and the named requests
+reason where the codec of the server does something else. The generator writes a
+`default_value`, the `as` of a `wire_shape` and the document values of `only_in`
+by itself. It stops at everything else that changes the bytes, such as another
+`wire_shape` or a `reserved` number, until a line of `corrections.txt` decides
+about it. CI fails when the committed file is not the generated one; the artifact
+`generated-wire-tables` has the right one. The numeric codec (`internal/wire`) and the named requests
 (`internal/named`) read these tables, so neither has numbers of its own.
 
 ## Builders of requests

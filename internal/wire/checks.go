@@ -230,13 +230,13 @@ var stemmers = strings.Fields(`english en russian ru arabic ar danish da dutch n
 
 func checkCreateIndex(num *numbers, value any) error {
 	if name, ok := memberOf(value, num.tokenizer).(string); ok && !isTokenizer(name) {
-		return refuse("the tokenizer %q is not known", name)
+		return refuse("the tokenizer %q is not known", clip(name))
 	}
 	if name, ok := memberOf(value, num.metric).(string); ok && name != "l2" && name != "dot" && name != "cosine" {
-		return refuse("the vector metric %q is not known", name)
+		return refuse("the vector metric %q is not known", clip(name))
 	}
 	if name, ok := memberOf(value, num.quantization).(string); ok && strings.ToLower(name) != "sq8" {
-		return refuse("the vector quantization %q is not known", name)
+		return refuse("the vector quantization %q is not known", clip(name))
 	}
 	return nil
 }

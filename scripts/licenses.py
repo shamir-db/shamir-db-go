@@ -42,6 +42,7 @@ def check_report(
     main_module: str | None = None,
     require_external: bool = False,
     external_modules: list[str] | None = None,
+    required_modules: list[str] | None = None,
 ) -> list[str]:
     """Return deterministic violations from go-licenses' CSV report.
 
@@ -49,7 +50,8 @@ def check_report(
     They are not dependencies and the repository itself is dual-licensed, so
     rows in the main module are excluded from the dependency policy check. When
     the module graph is supplied, each report package is assigned to its longest
-    path-boundary module match and every external module must be represented.
+    path-boundary module match and every external module must be represented, or
+    every required module when that list is supplied.
     """
     violations = []
     external_rows = 0
@@ -101,7 +103,8 @@ def check_report(
     elif require_external and external_rows == 0:
         violations.append("go-licenses report contains no external dependency rows")
     if external_modules is not None:
-        for module in sorted(set(external_modules) - matched_modules):
+        required = external_modules if required_modules is None else required_modules
+        for module in sorted(set(required) - matched_modules):
             violations.append(
                 f"{module}: no matching package row in go-licenses report"
             )
@@ -140,6 +143,36 @@ def go_modules() -> tuple[str, list[str]]:
     return main_module, [module for module in modules if module != main_module]
 
 
+def used_modules(main_module: str) -> list[str]:
+    """Return the external modules that give a package to the build or the tests.
+
+    The module graph also names modules nothing here imports: they are in no
+    binary, and go-licenses has no row for them.
+    """
+    result = subprocess.run(
+        [
+            "go",
+            "list",
+            "-deps",
+            "-test",
+            "-f",
+            "{{with .Module}}{{.Path}}{{end}}",
+            "./...",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    if result.returncode:
+        detail = result.stderr.strip() or f"exit status {result.returncode}"
+        raise RuntimeError(f"go list -deps failed: {detail}")
+    modules = sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
+    if main_module not in modules:
+        raise RuntimeError("go list -deps did not include the main module")
+    return [module for module in modules if module != main_module]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -153,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
         if not dependencies:
             print("license check: OK (no external Go modules)")
             return 0
+        used = used_modules(main_module)
         if args.report is not None:
             report = args.report.read_text(encoding="utf-8")
         else:
@@ -184,6 +218,7 @@ def main(argv: list[str] | None = None) -> int:
         main_module,
         require_external=True,
         external_modules=dependencies,
+        required_modules=used,
     )
     if violations:
         for violation in violations:

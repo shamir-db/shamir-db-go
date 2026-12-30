@@ -82,6 +82,7 @@ class LicenseReportTests(unittest.TestCase):
                 side_effect=[
                     completed("github.com/example/project\n"),
                     completed("github.com/example/project\ngolang.org/x/example v1.0.0\n"),
+                    completed("github.com/example/project\n\ngolang.org/x/example\n"),
                 ],
             ):
                 self.assertEqual(licenses.main(["--report", str(report)]), 0)
@@ -158,6 +159,7 @@ class LicenseReportTests(unittest.TestCase):
             side_effect=[
                 completed("github.com/example/project\n"),
                 completed("github.com/example/project\ngolang.org/x/example v1.0.0\n"),
+                completed("github.com/example/project\n\ngolang.org/x/example\n"),
             ],
         ), tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "licenses.csv"
@@ -170,6 +172,7 @@ class LicenseReportTests(unittest.TestCase):
             side_effect=[
                 completed("github.com/example/project\n"),
                 completed("github.com/example/project\ngolang.org/x/example v1.0.0\n"),
+                completed("github.com/example/project\n\ngolang.org/x/example\n"),
             ],
         ), tempfile.TemporaryDirectory() as tmp:
             report = Path(tmp) / "licenses.csv"
@@ -179,6 +182,69 @@ class LicenseReportTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(licenses.main(["--report", str(report)]), 1)
+
+    def test_unused_module_of_the_graph_needs_no_row(self):
+        report = "example.org/used/pkg,https://example.org/LICENSE,MIT\n"
+        modules = ["example.org/used", "example.org/unused"]
+        self.assertEqual(
+            licenses.check_report(
+                report,
+                "github.com/example/project",
+                require_external=True,
+                external_modules=modules,
+                required_modules=["example.org/used"],
+            ),
+            [],
+        )
+        self.assertEqual(
+            licenses.check_report(
+                report,
+                "github.com/example/project",
+                require_external=True,
+                external_modules=modules,
+                required_modules=modules,
+            ),
+            ["example.org/unused: no matching package row in go-licenses report"],
+        )
+
+    def test_used_module_without_a_row_fails(self):
+        with mock.patch(
+            "licenses.subprocess.run",
+            side_effect=[
+                completed("github.com/example/project\n"),
+                completed(
+                    "github.com/example/project\n"
+                    "golang.org/x/example v1.0.0\n"
+                    "golang.org/x/other v1.0.0\n"
+                ),
+                completed(
+                    "github.com/example/project\n"
+                    "golang.org/x/example\n"
+                    "golang.org/x/other\n"
+                ),
+            ],
+        ), tempfile.TemporaryDirectory() as tmp:
+            report = Path(tmp) / "licenses.csv"
+            report.write_text(
+                "golang.org/x/example/pkg,https://example.org/LICENSE,BSD-3-Clause\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(licenses.main(["--report", str(report)]), 1)
+
+    def test_used_module_list_failure_fails_closed(self):
+        for used in (
+            completed(stderr="package graph failed", returncode=1),
+            completed(""),
+        ):
+            with mock.patch(
+                "licenses.subprocess.run",
+                side_effect=[
+                    completed("github.com/example/project\n"),
+                    completed("github.com/example/project\ngolang.org/x/example v1.0.0\n"),
+                    used,
+                ],
+            ):
+                self.assertEqual(licenses.main([]), 1)
 
     def test_module_list_failure_fails_closed(self):
         with mock.patch(
@@ -193,6 +259,7 @@ class LicenseReportTests(unittest.TestCase):
             side_effect=[
                 completed("github.com/example/project\n"),
                 completed("github.com/example/project\ngolang.org/x/example v1.0.0\n"),
+                completed("github.com/example/project\n\ngolang.org/x/example\n"),
                 completed(stderr="license discovery failed", returncode=2),
             ],
         ) as run:
