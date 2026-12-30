@@ -151,8 +151,6 @@ type Journal struct {
 	// there was one.
 	asked uint64
 	read  bool
-	// instance is the repository that has answered before, by its incarnation.
-	instance [16]byte
 
 	// position is the version of the last commit that a loop has got.
 	position atomic.Uint64
@@ -162,10 +160,17 @@ type Journal struct {
 // Journal.Position or Commit.Version what a program has remembered. The user has to be an
 // administrator, or have the right to it.
 //
-// A version belongs to one instance of the repository. When that is dropped and made again, its
-// versions begin anew, and a version that a program has stored before leads to nothing, or into
-// the middle of the new one. While a Journal lives it notices that, see Commits; a stored version
-// it can not check. Whoever drops a repository tells those who follow it.
+// A version belongs to one history of the repository. When that is dropped and made again, its
+// versions begin anew, and a former one leads to nothing, or into the middle of the new ones.
+// The client can not see that in general. A Journal says ErrRepositoryReplaced when the versions
+// have not come as far again as the last commit it has read. It does not judge a version that it
+// was given: that may be one of a commit which new readers do not see yet. For a version that
+// came from a journal, a lower receipt.Changes.VisibleThrough proves the same.
+//
+// A program that has to know it stores receipt.Repo.LineageID and HistoryEpoch of
+// ddl.DescribeRepo beside the version, and compares them before it goes on, see the example. A
+// restart of the server changes neither, unless the records are kept in memory only, or commits
+// may be lost that a replica has got.
 //
 //	journal := client.ChangesSince("app", position)
 //	for commit, err := range journal.Commits(ctx) {
@@ -203,8 +208,9 @@ func (j *Journal) Position() uint64 { return j.position.Load() }
 //
 //	ErrJournalGap          the journal does not have all changes after the position: read the
 //	                       tables anew and go on from Error.Gap.VisibleThrough
-//	ErrRepositoryReplaced  the repository is another one now, and the position means nothing
-//	                       there: read the tables anew, and the journal from its beginning
+//	ErrRepositoryReplaced  the versions of the repository end before the position, so it is
+//	                       another one now: read the tables anew, and the journal from its
+//	                       beginning. Not every other one shows, see Client.ChangesSince
 //
 // After another one, such as ErrConnection, a later loop goes on.
 func (j *Journal) Commits(ctx context.Context) iter.Seq2[Commit, error] {
@@ -253,8 +259,9 @@ func (j *Journal) next(ctx context.Context) ([]Commit, error) {
 		at, through = page["gap_at"], page["visible_through"]
 	}
 	if j.read && through != nil && unsigned(through) < j.asked {
-		// It never goes back in the same repository.
-		return nil, j.replaced("its server has lost the last commits")
+		// It never goes back in the same repository, and a restart of the server keeps it.
+		return nil, &Error{Code: ErrRepositoryReplaced, Outcome: NotApplied, Message: fmt.Sprintf("this journal has come to the version %d, and the repository ends at %d: "+
+			"it was dropped and made again, or its server has lost the last commits", j.asked, unsigned(through))}
 	}
 	if at != nil {
 		// Commits may stand beside it, from before and behind the gap. They would hide it.
@@ -276,15 +283,9 @@ func (j *Journal) next(ctx context.Context) ([]Commit, error) {
 	return commits, nil
 }
 
-func (j *Journal) replaced(or string) *Error {
-	return &Error{Code: ErrRepositoryReplaced, Outcome: NotApplied, Message: fmt.Sprintf("the repository is another one than that in which this journal has come to the version %d: "+
-		"it was dropped and made again, or %s", j.asked, or)}
-}
-
 // page asks for the commits after the last one.
 func (j *Journal) page(ctx context.Context) (map[string]any, error) {
-	repo := j.settings.repo
-	op := ddl.ChangesSince(j.asked).Repo(repo)
+	op := ddl.ChangesSince(j.asked).Repo(j.settings.repo)
 	if j.settings.page != 0 {
 		op = op.Limit(j.settings.page)
 	}
@@ -302,15 +303,6 @@ func (j *Journal) page(ctx context.Context) (map[string]any, error) {
 	result := replyOf(got.reply, lowered, got.scope).Results.Get(alone)
 	if result == nil || result.Receipt == nil {
 		return nil, &Error{Code: ErrProtocol, Message: "the server has answered without a page of the journal", Outcome: NotApplied}
-	}
-	// The server reads the journal of the instance that the request has declared, or refuses.
-	switch instance := got.scope.Names()[repo].Incarnation; {
-	case instance == [16]byte{}:
-		// The client may not read its names, and the server has answered all the same.
-	case j.instance == [16]byte{}:
-		j.instance = instance
-	case instance != j.instance:
-		return nil, j.replaced("its field names were made anew")
 	}
 	return result.Receipt, nil
 }

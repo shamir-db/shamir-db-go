@@ -252,7 +252,8 @@ func TestUpdateAndDeleteWithConditions(t *testing.T) {
 }
 
 // Another client drops a repository and makes it again, where the same numbers are other
-// fields. This one learns that from the refusal of the server and sends its write once more.
+// fields. This one learns that from the refusal of the server and sends its write once more. Whether
+// it is another repository, or the server was only started again, tells the name of its history.
 func TestReplacedRepository(t *testing.T) {
 	client, other := openAdmin(t), openAdmin(t)
 	db := newDatabase(t, client)
@@ -260,11 +261,18 @@ func TestReplacedRepository(t *testing.T) {
 	insert := func(client *shamir.Client, a, b string) {
 		mustRun(t, client, db, query.Insert("items", value.Object{{Name: a, Value: "for " + a}, {Name: b, Value: "for " + b}}).Repo("temp"))
 	}
+	lineage := func() string {
+		return fetch[receipt.Repo](t, other, db, ddl.DescribeRepo("temp")).LineageID
+	}
 	insert(client, "a", "b")
+	before := lineage()
 
 	mustRun(t, other, db, ddl.DropRepo("temp").Cascade().Confirm())
 	newRepo(t, other, db, "temp", "items")
 	insert(other, "b", "a")
+	if after := lineage(); before == "" || after == "" || after == before {
+		t.Errorf("the history was %q, and that of the new repository is %q", before, after)
+	}
 
 	insert(client, "a", "b")
 	for _, reader := range []*shamir.Client{client, other} {

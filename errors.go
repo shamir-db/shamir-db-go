@@ -89,7 +89,6 @@ const (
 	ErrVersionConflict      Code = "version_conflict"
 	ErrTransactionConflict  Code = "tx_conflict"
 	ErrTransactionNotFound  Code = "tx_not_found"
-	ErrDictionaryMismatch   Code = "dictionary_mismatch"
 	ErrConfirmationRequired Code = "hmac_required"
 	ErrReadOnly             Code = "read_only_replica"
 	ErrLockTimeout          Code = "lock_timeout"
@@ -102,6 +101,10 @@ const (
 	ErrSessionExpired       Code = "session_expired"
 	ErrResyncRequired       Code = "resync_required"
 
+	// ErrDictionaryMismatch: the ids of the field names belong to a dictionary that the server
+	// does not have any more. It was started again, or the repository was replaced: the code does
+	// not say which. The client sends a request once more with the present ids where it may.
+	ErrDictionaryMismatch Code = "dictionary_mismatch"
 	// ErrRepositoryReplaced: the repository is another one now, under the same name. Versions
 	// and positions of the former one mean nothing in it.
 	ErrRepositoryReplaced Code = "repository_replaced"

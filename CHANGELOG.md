@@ -43,12 +43,12 @@
   (`TxRepeats`). `Error.Restart` marks such a conflict.
 - `Client.Cursor` with an iterator over the rows, and `shamir.Rows` for rows of a type.
 - `Client.ChangesSince`, an iterator over the commits in the journal of a repository, with the
-  position to go on from. A journal that does not go back so far is `ErrJournalGap`, and one
-  of another repository under the same name `ErrRepositoryReplaced`.
+  position to go on from. A journal that does not go back so far is `ErrJournalGap`, and
+  versions that end before the position are `ErrRepositoryReplaced`. A repository that was made
+  again and has come further does not show: its example compares `LineageID` and `HistoryEpoch`.
 - `Client.Subscribe`: the records that are there, the changes after them, and the results of a
   batch or a call for each change, all with names. The end of a subscription is always an
-  error that says why and how to go on; with `Continuing` the next one makes sure that the
-  repository is still the same. `Do` still refuses a subscription.
+  error that says why and how to go on. `Do` still refuses a subscription.
 - `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
 - `Client.ChangePassword`: the server gets neither of the two passwords, the client goes on with
   the new one, and after a lost answer it finds out whether the change is in effect.

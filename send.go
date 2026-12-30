@@ -199,7 +199,7 @@ func (c *Client) send(ctx context.Context, request *named.Request, effects outco
 }
 
 // stale are the refusals after which the dictionaries of a request are not trusted: one of
-// them belongs to a repository that is gone, or does not have an id that the server knows.
+// them is gone, by a restart of the server too, or does not have an id that the server knows.
 var stale = []Code{ErrDictionaryMismatch, "unknown_field_id", "repository_replaced", ErrUnknownRepo, ErrUnknownDatabase}
 
 // forgetStale gives up the dictionaries of a request that was refused for them, whatever

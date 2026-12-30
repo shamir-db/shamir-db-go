@@ -9,7 +9,10 @@ type Repo struct {
 	Durability Durability `shamir:"durability"`
 	// Override is what was set for this repository only, nil for nothing.
 	Override *Durability `shamir:"durability_override"`
-	// LineageID and HistoryEpoch name the history that a replica continues.
+	// LineageID and HistoryEpoch name the history that a replica continues, and to which the
+	// versions of commits belong. A repository that was dropped and made again has another
+	// LineageID; HistoryEpoch grows when commits may be lost that others have seen. Both are left
+	// out while the repository is not open.
 	LineageID    string  `shamir:"lineage_id,nullzero"`
 	HistoryEpoch *uint64 `shamir:"history_epoch"`
 }

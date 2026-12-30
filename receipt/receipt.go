@@ -59,7 +59,8 @@ type Tables struct {
 
 // Names is the answer of an operation on the field names of a repository.
 type Names struct {
-	// Incarnation tells one repository of a name from the next one of the same name.
+	// Incarnation names the dictionary that the server has in memory now. It is another one after
+	// a restart too, so it does not tell one repository from the next one: see Repo.LineageID.
 	Incarnation []byte `shamir:"incarnation"`
 	// Epoch: every name with a number up to this one was there when the server answered.
 	Epoch uint64 `shamir:"epoch"`

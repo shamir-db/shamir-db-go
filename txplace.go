@@ -49,7 +49,9 @@ func (p *place) take(ctx context.Context, over <-chan struct{}, tx *Tx) (forgott
 			return holder, nil
 		}
 		p.mu.Unlock()
-		timer := time.NewTimer(wait)
+		// When its request ends, or its opening is answered, it has longestIdle from then on, and
+		// nobody says so here. So this looks again before that is over.
+		timer := time.NewTimer(min(wait, longestIdle))
 		select {
 		case <-left:
 		case <-timer.C:
@@ -129,6 +131,10 @@ func (t *transactions) begun(tx *Tx) {
 func (t *transactions) abandon(tx *Tx) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if t.last != nil && t.last != tx && t.last.session == tx.session {
+		// It has begun since, so the server has ended this one: a session has one at most.
+		return
+	}
 	t.last, t.abandoned = tx, true
 }
 
@@ -167,8 +173,14 @@ func (t *transactions) heard(session uint64) {
 	}
 }
 
-func (t *transactions) isUnheard(session uint64) bool {
+// isLeft reports whether the session may have a transaction that nobody works with. The server
+// ends it, or the next opening does where its number is known.
+func (t *transactions) isLeft(session uint64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return session != 0 && t.unheard == session
+	return session != 0 && (t.unheard == session || t.abandoned && t.last != nil && t.last.session == session)
 }
+
+// pauseForLeft waits less than a second before the server is asked once more. It ends such a
+// transaction after 30 to 35 seconds, and Begin has 35 by default: a long pause could miss it.
+func pauseForLeft(ctx context.Context, try int) error { return pause(ctx, min(try, 3)) }
