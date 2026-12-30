@@ -43,6 +43,14 @@ committed file is not the generated one; the artifact `generated-wire-tables`
 has the right one. The numeric codec (`internal/wire`) and the named requests
 (`internal/named`) read these tables, so neither has numbers of its own.
 
+## Builders of requests
+
+Package `query` makes requests, and `internal/named/form` turns the values of a caller
+into parts of one; a package with more operations implements `query.Operation` and uses
+both. A case of `tests/query` has the name that the same request has in
+`named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
+names every operation, variant and member of the package's scope that no case uses.
+
 ## Server contract drift
 
 The server repository at `https://github.com/shamir-db/shamir-db` is the source
