@@ -110,6 +110,8 @@ type Tx struct {
 	administers bool
 	// conflict is the error after which all of it can be done again.
 	conflict *Error
+	// unwanted: Rollback was called while the commit was at work.
+	unwanted bool
 	// begun is zero until the server has opened it, used is when the last request was over, and
 	// working counts those that are not.
 	begun, used time.Time
@@ -199,9 +201,10 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 			// The link has ended while the transaction of somebody else was on it.
 			continue
 		}
-		if errors.Is(err, codeAlreadyOpen) && c.transactions.isUnheard(tx.session) {
-			// The server has opened one, and nobody has heard of it. It ends that by itself.
-			ended := pause(ctx, try)
+		if errors.Is(err, codeAlreadyOpen) && c.transactions.isLeft(tx.session) {
+			// The session has one that nobody works with: mostly nobody has heard of it. The server
+			// ends it by itself, or the next try does.
+			ended := pauseForLeft(ctx, try)
 			if ended == nil {
 				try++
 				continue
@@ -264,8 +267,12 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 		// Nobody waits for the transaction any more.
 		defer tx.at.give(tx)
 		if opened, err := s.late(reply); err == nil && opened.Refusal == nil {
-			unwanted := &Tx{db: tx.db, id: unsigned(opened.Get("tx_handle"))}
-			_ = c.undo(context.Background(), s.link, unwanted.rollback(), nil)
+			unwanted := &Tx{db: tx.db, id: unsigned(opened.Get("tx_handle")), link: s.link, session: s.session}
+			var failure *Error
+			if err := c.undo(context.Background(), s.link, unwanted.rollback(), nil); errors.As(err, &failure) && failure.Fault == nil {
+				// The session may have it still, and the next one begins with its end.
+				c.transactions.abandon(unwanted)
+			}
 		}
 		answered.Store(true)
 		c.transactions.heard(s.session)
@@ -308,6 +315,10 @@ func (tx *Tx) SnapshotVersion() uint64 { return tx.snapshot }
 // A batch without an answer, because its ctx has ended, leaves ErrTransactionRollbackOnly too,
 // unless it only reads. Its outcome is NotApplied all the same: the client does not commit such
 // a transaction.
+//
+// Results are no promise that the transaction is still open. The server does not stop a batch
+// that it has begun, so one beside a Rollback may succeed; only Commit says that nothing of it is
+// in effect.
 func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) {
 	lowered, err := tx.batch(batch)
 	if err != nil {
@@ -417,12 +428,12 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 		return tx.client.exchange.DoLate(ctx, s.link, body, func([]byte) { tx.confirmed() })
 	})
 	if err != nil {
-		return tx.uncommitted(err)
+		return tx.uncommitted(ctx, err)
 	}
 	members, isCommit := got.reply.Get("transaction").(map[string]any)
 	if !isCommit {
 		err = &Error{Code: ErrProtocol, Message: "the server has answered the commit with a " + got.reply.Kind, Outcome: OutcomeUnknown}
-		return tx.uncommitted(err)
+		return tx.uncommitted(ctx, err)
 	}
 	tx.mu.Lock()
 	tx.done()
@@ -437,7 +448,7 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 const codePending Code = "write_committed_visibility_pending"
 
 // uncommitted reads the error of a commit.
-func (tx *Tx) uncommitted(err error) (*Transaction, error) {
+func (tx *Tx) uncommitted(ctx context.Context, err error) (*Transaction, error) {
 	var failure *Error
 	if !errors.As(err, &failure) {
 		return nil, err
@@ -448,6 +459,14 @@ func (tx *Tx) uncommitted(err error) (*Transaction, error) {
 	}
 	if done != nil {
 		return done, nil
+	}
+	tx.mu.Lock()
+	unwanted := tx.unwanted
+	tx.mu.Unlock()
+	if unwanted {
+		// It does nothing when the commit has ended the transaction.
+		_ = tx.Rollback(ctx)
+		failure.Retryable = false
 	}
 	return nil, err
 }
@@ -490,10 +509,13 @@ func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
 	return nil, confirmed
 }
 
-// Rollback undoes everything, also beside a batch that is at work. After a Commit, a Rollback
-// or the loss of the connection it does nothing and gives no error, so that
-// `defer tx.Rollback(ctx)` is always right; a Commit that is at work decides alone. It has 2
-// seconds of its own when ctx has ended.
+// Rollback undoes everything, also beside a batch that is at work, although that may still
+// succeed, see Execute. After a Commit, a Rollback or the loss of the connection it does nothing
+// and gives no error, so that `defer tx.Rollback(ctx)` is always right. It has 2 seconds of its
+// own when ctx has ended.
+//
+// Beside a Commit that is at work it does nothing at once: the server decides, and Commit says
+// how. When Commit fails and the transaction is still open, it is rolled back then.
 //
 // An error says that the server did not confirm the end. Nothing of the transaction is in
 // effect all the same, and it is over for this client.
@@ -501,6 +523,7 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 	tx.mu.Lock()
 	tx.look()
 	if tx.state == txCommitting || tx.state == txOver {
+		tx.unwanted = tx.state == txCommitting
 		tx.mu.Unlock()
 		return nil
 	}

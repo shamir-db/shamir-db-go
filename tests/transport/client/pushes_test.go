@@ -272,7 +272,7 @@ func (f *feed) answer(a *asked) error {
 	switch number {
 	case opSubscribe:
 		f.d.note("subscribe")
-		f.stream = stream{session: a.Session}
+		f.stream = stream{session: a.Session, id: feedID}
 		push, reply = f.behind, grant(2, feedID)
 	case opUnsubscribe:
 		f.d.note(fmt.Sprintf("unsubscribe %d", member(members, 0)))
@@ -291,14 +291,14 @@ func grant(member int, about any) any {
 	return batch(m(1, []any{}, 4, m(9, m(0, true, 1, 1, member, about))))
 }
 
-// stream numbers the pushes of a subscription.
+// stream numbers the pushes of a subscription, which has the number id.
 type stream struct {
-	session *peer.Session
-	next    uint64
+	session  *peer.Session
+	id, next uint64
 }
 
 func (p *stream) send(kind frame.PushKind, more ...any) error {
-	push := m(append([]any{0, int(kind), 1, feedID, 2, p.next}, more...)...)
+	push := m(append([]any{0, int(kind), 1, p.id, 2, p.next}, more...)...)
 	p.next++
 	return p.session.Send(uint64(3), push)
 }
@@ -471,7 +471,10 @@ func TestDeliveriesOfABatch(t *testing.T) {
 	if want := []string{"delivered 1", "failed: unique_violation", "failed: internal", "delivered 1", "failed: unknown_table"}; !slices.Equal(events, want) {
 		t.Errorf("the events are %q, want %q", events, want)
 	}
-	wantError(t, "the end for the last reason", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	failure := wantError(t, "the end for the last reason", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	if !strings.Contains(failure.Message, "subscribe again without FromVersion") {
+		t.Errorf("the advice can not help: %v", failure)
+	}
 	if _, known := s.Position(); known {
 		t.Error("the results of a batch do not say of which version they are, and the position is known")
 	}
@@ -504,10 +507,11 @@ func TestTheEndOfASubscription(t *testing.T) {
 		// left: the server has the subscription still.
 		left bool
 	}{
-		"a gap":           {end: func(p *stream) error { return p.send(frame.PushGap, 4, 7) }, code: shamir.ErrJournalGap, says: "with Initial"},
-		"a slow program":  {end: func(p *stream) error { return p.send(frame.PushSlowConsumer) }, code: shamir.ErrSlowReader, says: "FromVersion(41)"},
-		"a dropped table": {end: func(p *stream) error { return p.event(failed(faultUnknownTable)) }, code: shamir.ErrUnknownTable, says: "later changes"},
-		"no reason":       {end: func(p *stream) error { return p.send(frame.PushClosed) }, code: shamir.ErrSubscriptionEnded, says: "FromVersion(41)"},
+		"a gap":              {end: func(p *stream) error { return p.send(frame.PushGap, 4, 7) }, code: shamir.ErrJournalGap, says: "with Initial"},
+		"a slow program":     {end: func(p *stream) error { return p.send(frame.PushSlowConsumer) }, code: shamir.ErrSlowReader, says: "FromVersion(41)"},
+		"a dropped table":    {end: func(p *stream) error { return p.event(failed(faultUnknownTable)) }, code: shamir.ErrUnknownTable, says: "later changes"},
+		"another repository": {end: func(p *stream) error { return p.event(failed(faultDictionary)) }, code: shamir.ErrDictionaryMismatch, says: "with Initial"},
+		"no reason":          {end: func(p *stream) error { return p.send(frame.PushClosed) }, code: shamir.ErrSubscriptionEnded, says: "FromVersion(41)"},
 		"a hole": {end: func(p *stream) error {
 			p.next++
 			return p.event(changed(43))
@@ -536,7 +540,7 @@ func TestTheEndOfASubscription(t *testing.T) {
 			}
 			// The version leads nowhere in a gap, and in another repository.
 			_, known := s.Position()
-			if isUseless := test.code == shamir.ErrJournalGap || test.code == shamir.ErrUnknownTable; known == isUseless {
+			if isUseless := slices.Contains([]shamir.Code{shamir.ErrJournalGap, shamir.ErrUnknownTable, shamir.ErrDictionaryMismatch}, test.code); known == isUseless {
 				t.Errorf("the position is known: %v", known)
 			}
 			if err := s.Close(patient(t)); err != nil {
@@ -548,6 +552,45 @@ func TestTheEndOfASubscription(t *testing.T) {
 			}
 			wantSeen(t, d, want...)
 		})
+	}
+}
+
+// A batch does not run for the records of Initial, and the version that it has given back last
+// leads nowhere after some of the ends.
+func TestTheEndOfADeliveredBatch(t *testing.T) {
+	const goesOn = "FromVersion and the last version that the batch has given back"
+	for name, test := range map[string]struct {
+		end  func(p *stream) error
+		code shamir.Code
+		says []string
+	}{
+		"a gap": {func(p *stream) error { return p.send(frame.PushGap, 4, 7) }, shamir.ErrJournalGap,
+			[]string{"Gap.VisibleThrough of Client.ChangesSince", "FromVersion and the version after it"}},
+		"a dropped table": {func(p *stream) error {
+			return errors.Join(p.event(failed(faultUnknownTable)), p.send(frame.PushClosed))
+		}, shamir.ErrUnknownTable,
+			[]string{"again without FromVersion"}},
+		"another repository": {func(p *stream) error { return errors.Join(p.event(failed(faultDictionary)), p.send(frame.PushClosed)) }, shamir.ErrDictionaryMismatch,
+			[]string{"again without FromVersion"}},
+		"a slow program": {func(p *stream) error { return p.send(frame.PushSlowConsumer) }, shamir.ErrSlowReader,
+			[]string{goesOn, "FromVersion(0) is the whole journal"}},
+		"a lost connection": {func(*stream) error { return errCut }, shamir.ErrConnection,
+			[]string{goesOn, "FromVersion(0) is the whole journal"}},
+	} {
+		d := newDatabase("name")
+		playFeed(d, test.end, nil)
+		client, _ := start(t, d)
+		s := mustWatch(t, client, watchUsers().DeliverBatch(query.SubBatch(query.NewBatch().Add("all", users("name")))))
+		_, err := readEvents(patient(t), s, 100)
+		failure := wantError(t, name, err, test.code, shamir.NotApplied)
+		for _, part := range test.says {
+			if !strings.Contains(failure.Message, part) {
+				t.Errorf("%s: the error does not say %q: %v", name, part, failure)
+			}
+		}
+		if strings.Contains(failure.Message, goesOn) != (test.says[0] == goesOn) || strings.Contains(failure.Message, "again with Initial") {
+			t.Errorf("%s: the advice can not help: %v", name, failure)
+		}
 	}
 }
 
@@ -775,69 +818,133 @@ func TestInitialThatIsTooLarge(t *testing.T) {
 	}
 }
 
-// The versions of a repository begin anew when it is made again, so those of the former one
-// lead to silence. The client says so where it can know.
-func TestVersionsOfAnotherRepository(t *testing.T) {
+// Nobody reads a subscription any more that has ended for an event of rubbish. What the server
+// still sends for it takes no room from the others.
+func TestASubscriptionThatHasFailedTakesNoRoom(t *testing.T) {
+	// Both together are more than there is room for.
+	const size, count = 1 << 20, 40
 	d := newDatabase("name")
-	watch := watchUsers()
-	playFeed(d, func(p *stream) error {
-		return errors.Join(p.event(changed(41, uint64(1), "Ada")), p.send(frame.PushClosed))
-	}, nil)
+	var streams []*stream
+	d.answer = func(a *asked) error {
+		switch number, members := a.operation(); number {
+		case opSubscribe:
+			p := &stream{session: a.Session, id: feedID + uint64(len(streams))}
+			streams = append(streams, p)
+			err := a.reply(grant(2, p.id))
+			if p.id == feedID {
+				err = errors.Join(err, p.send(frame.PushEvent, 3, []byte{0xc1}))
+			}
+			return err
+		case opUnsubscribe:
+			d.note(fmt.Sprintf("unsubscribe %d", member(members, 0)))
+			return a.reply(batch(m(1, []any{}, 4, m(10, m(0, true, 1, member(members, 0))))))
+		}
+		large := make([]byte, size)
+		for _, p := range []*stream{streams[1], streams[0]} {
+			for version := range uint64(count) {
+				if err := p.event(changed(version+1, uint64(1), large)); err != nil {
+					return err
+				}
+			}
+		}
+		return a.reply(batch(m(1, []any{})))
+	}
 	client, _ := start(t, d)
-	former := mustWatch(t, client, watch)
-	if _, err := readEvents(patient(t), former, 100); err == nil {
-		t.Fatal("the subscription goes on")
+	broken := mustWatch(t, client, watchUsers())
+	_, err := readEvents(patient(t), broken, 1)
+	wantError(t, "an event of rubbish", err, shamir.ErrProtocol, shamir.NotApplied)
+	other := mustWatch(t, client, watchUsers())
+	// Its reply comes behind them all.
+	mustRead(t, client)
+	read := 0
+	for _, err := range other.Events(patient(t)) {
+		if err != nil {
+			t.Fatalf("after %d events: %v", read, err)
+		}
+		if read++; read == count {
+			break
+		}
 	}
-	position, known := former.Position()
-	if position != 41 || !known {
-		t.Fatalf("the position is %d, %v", position, known)
-	}
-	next, err := client.Subscribe(patient(t), "app", watch.FromVersion(position), shamir.Continuing(former))
-	if err != nil {
-		t.Fatalf("in the same repository: %v", err)
-	}
-	if err := next.Close(patient(t)); err != nil {
+	// The server has it still.
+	if err := broken.Close(patient(t)); err != nil {
 		t.Error(err)
 	}
-	d.replace("main", "name")
-	before := len(d.seen())
-	_, err = client.Subscribe(patient(t), "app", watch.FromVersion(position), shamir.Continuing(former))
-	wantError(t, "in another repository", err, shamir.ErrRepositoryReplaced, shamir.NotApplied)
-	if got := d.seen()[before:]; slices.Contains(got, "subscribe") {
-		t.Errorf("the server saw %q", got)
-	}
+	wantLast(t, d, "unsubscribe 9")
+}
 
-	for name, test := range map[string]struct {
-		// after changes the repository once the journal was read up to the version 5.
-		after func(d *database)
-		pages map[uint64]any
-	}{
-		"dropped and made again": {after: func(d *database) { d.replace("main", "name") }},
-		// The version that new readers see is 2.
-		"without its last commits": {pages: map[uint64]any{5: m(0, 5, 1, []any{}, 3, 2)}},
-	} {
-		d := newDatabase("name")
-		pages := map[uint64]any{0: m(0, 0, 1, []any{commitOf(5)}, 3, 5)}
-		maps.Copy(pages, test.pages)
-		playJournal(d, pages)
-		client, _ := start(t, d)
-		journal := client.ChangesSince("app", 0)
-		for _, err := range journal.Commits(patient(t)) {
-			if err == nil {
-				if test.after != nil {
-					test.after(d)
-				}
-				continue
-			}
-			wantError(t, name, err, shamir.ErrRepositoryReplaced, shamir.NotApplied)
+// The last event has a new field, and before its name is known the server is started again: its
+// dictionary is another one then. Only the connection is lost, and the position stays.
+func TestAnEventBeforeARestart(t *testing.T) {
+	d := newDatabase("name")
+	f := playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+	d.swap(func(a *asked) error {
+		if number, _ := a.operation(); number != opFrom {
+			return f.answer(a)
 		}
+		err := f.stream.event(changed(42, d.id("city"), "Paris"))
+		d.replace("main", "name", "city")
+		return errors.Join(err, errCut)
+	})
+	client, _ := start(t, d)
+	s := mustWatch(t, client, watchUsers())
+	_, err := client.Run(patient(t), "app", users("name"))
+	wantError(t, "a read that the end of the server cuts off", err, shamir.ErrConnection, shamir.NotApplied)
+	d.swap(f.answer)
+	events, err := readEvents(patient(t), s, 100)
+	if want := []string{"put users 41 name=Ada"}; !slices.Equal(events, want) {
+		t.Errorf("the events are %q, want %q", events, want)
+	}
+	failure := wantError(t, "the end of the subscription", err, shamir.ErrConnection, shamir.NotApplied)
+	if position, known := s.Position(); position != 41 || !known || !strings.Contains(failure.Message, "FromVersion(41)") {
+		t.Errorf("the position is %d, %v: %v", position, known, failure)
+	}
+	// The next one goes on in the same repository.
+	wantEvents(t, mustWatch(t, client, watchUsers().FromVersion(41)), "put users 41 name=Ada")
+}
+
+// A server that was started again has the same repository and another dictionary of it, so a
+// journal goes on.
+func TestAJournalAfterARestart(t *testing.T) {
+	d := newDatabase("name")
+	playJournal(d, map[uint64]any{0: m(0, 0, 1, []any{commitOf(5)}, 3, 5), 5: m(0, 5, 1, []any{commitOf(7)}, 3, 7)})
+	client, _ := start(t, d)
+	journal := client.ChangesSince("app", 0)
+	var versions []uint64
+	for commit, err := range journal.Commits(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if versions = append(versions, commit.Version); commit.Version == 5 {
+			d.replace("main", "name")
+		}
+	}
+	if want := []uint64{5, 7}; !slices.Equal(versions, want) {
+		t.Errorf("the versions are %d, want %d", versions, want)
+	}
+}
+
+// The versions of a repository begin anew when it is made again. The journal says so where it can
+// know: they have not come as far as the last commit that it has read.
+func TestAJournalOfAnotherRepository(t *testing.T) {
+	d := newDatabase("name")
+	playJournal(d, map[uint64]any{0: m(0, 0, 1, []any{commitOf(5)}, 3, 5), 5: m(0, 5, 1, []any{}, 3, 2)})
+	client, _ := start(t, d)
+	journal := client.ChangesSince("app", 0)
+	for range 2 {
 		var last error
 		for _, last = range journal.Commits(patient(t)) {
 		}
-		wantError(t, name+", asked again", last, shamir.ErrRepositoryReplaced, shamir.NotApplied)
-		if position := journal.Position(); position != 5 {
-			t.Errorf("%s: the position is %d", name, position)
+		failure := wantError(t, "a repository that ends before the position", last, shamir.ErrRepositoryReplaced, shamir.NotApplied)
+		if !strings.Contains(failure.Message, "version 5") || !strings.Contains(failure.Message, "ends at 2") {
+			t.Errorf("the error does not say why: %v", failure)
 		}
+		if position := journal.Position(); position != 5 {
+			t.Errorf("the position is %d", position)
+		}
+	}
+	// A version that the program has brought along may be one that new readers do not see yet.
+	for _, err := range client.ChangesSince("app", 5).Commits(patient(t)) {
+		t.Errorf("a version that nobody has read: %v", err)
 	}
 }
 

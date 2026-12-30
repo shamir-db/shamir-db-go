@@ -63,7 +63,9 @@ for commit, err := range client.ChangesSince("app", position).Commits(ctx) { ...
 A subscription and a cursor end with an error when something of them may be missing, for
 example after a lost connection. The client does not begin them anew by itself; the error and
 `Position` say how a program goes on. The examples of `Client.Subscribe` show it, also for a
-table that is too large for `Initial` and for a batch that runs for each change.
+table that is too large for `Initial` and for a batch that runs for each change. A version that
+a program stores means nothing in a repository that was dropped and made again: the example of
+`Client.ChangesSince` shows how it notices that. A restart of the server changes nothing of it.
 
 | Package | Has |
 |---|---|

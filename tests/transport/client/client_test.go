@@ -452,47 +452,165 @@ func TestACutWhileATransactionIsRolledBack(t *testing.T) {
 	wantSeen(t, d, "begin 1", "rollback 1", "rollback 1", "begin 2", "rollback 2")
 }
 
-// A rollback does not wait for the batch that it is to stop.
-func TestARollbackBesideABatch(t *testing.T) {
+// The answer to an opening comes when nobody waits for it, and the rollback after it is cut off.
+// The session has the transaction still, so the next one begins with its end.
+func TestACutWhileALateTransactionIsRolledBack(t *testing.T) {
 	d := newDatabase("name")
 	l := playTransactions(d)
+	cuts := 0
+	l.rollback = func(a *asked) (any, error) {
+		if cuts++; cuts == 1 {
+			return cutNow(a)
+		}
+		return nil, nil
+	}
 	reached := make(chan struct{}, 1)
-	var waiting *asked
+	var late *asked
 	d.answer = func(a *asked) error {
-		if a.kind == requestInTx {
-			waiting = a
+		switch {
+		case a.kind == requestBegin && late == nil:
+			late = a
 			reached <- struct{}{}
 			return nil
+		case a.kind == requestExecute:
+			// The word that the late reply can go.
+			return errors.Join(a.reply(batch(m(1, []any{}))), l.answer(late))
 		}
-		err := l.answer(a)
-		if a.kind == requestRollback && waiting != nil {
-			// The server ends the batch with the transaction.
-			err = errors.Join(err, l.answer(waiting))
-			waiting = nil
-		}
-		return err
+		return l.answer(a)
 	}
 	client, _ := start(t, d)
-	tx := mustBegin(t, client)
+	ctx, cancel := context.WithCancel(patient(t))
 	failed := make(chan error, 1)
 	go func() {
-		_, err := tx.Execute(patient(t), inBatch["write"])
+		_, err := client.Begin(ctx, "app")
 		failed <- err
 	}()
-	peer.Soon(t, "the batch at the server", reached)
-	if err := tx.Rollback(patient(t)); err != nil {
-		t.Error(err)
+	peer.Soon(t, "the request for a transaction", reached)
+	cancel()
+	wantError(t, "a transaction that nobody waits for", peer.Soon(t, "the end of the call", failed), shamir.ErrCanceled, shamir.NotApplied)
+	if _, err := client.Execute(patient(t), "app", inBatch["read"]); err != nil {
+		t.Fatal(err)
 	}
-	failure := wantError(t, "the batch", peer.Soon(t, "the end of the batch", failed), shamir.ErrTransactionNotFound, shamir.NotApplied)
-	if !strings.Contains(failure.Message, "was rolled back") {
-		t.Errorf("the error does not say why: %v", failure)
-	}
-	_, err := tx.Commit(patient(t))
-	wantError(t, "a commit after that", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
 	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
 		t.Error(err)
 	}
-	wantSeen(t, d, "begin 1", "read main", "rollback 1", "batch in 1", "begin 2", "rollback 2")
+	// The server refuses the next one as long as the client does not know of the cut.
+	got := slices.DeleteFunc(d.seen(), func(event string) bool { return event == "begin refused" })
+	if want := []string{"read main", "begin 1", "rollback 1", "rollback 1", "begin 2", "rollback 2"}; !slices.Equal(got, want) {
+		t.Errorf("the server saw %q, want %q", got, want)
+	}
+}
+
+// A rollback does not wait for the batch that it is to stop. The server ends the batch
+// with the transaction, or comes to its end when it has begun already.
+func TestARollbackBesideABatch(t *testing.T) {
+	for name, succeeds := range map[string]bool{"refused": false, "carried out": true} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			reached := make(chan struct{}, 1)
+			var waiting *asked
+			d.answer = func(a *asked) error {
+				switch {
+				case a.kind == requestInTx:
+					waiting = a
+					reached <- struct{}{}
+					return nil
+				case a.kind != requestRollback || waiting == nil:
+					return l.answer(a)
+				}
+				both := []*asked{a, waiting}
+				if waiting = nil; succeeds {
+					slices.Reverse(both)
+				}
+				return errors.Join(l.answer(both[0]), l.answer(both[1]))
+			}
+			client, _ := start(t, d)
+			tx := mustBegin(t, client)
+			failed := make(chan error, 1)
+			go func() {
+				results, err := tx.Execute(patient(t), inBatch["write"])
+				if succeeds != (results != nil) {
+					err = errors.Join(err, fmt.Errorf("the results are %v", results))
+				}
+				failed <- err
+			}()
+			peer.Soon(t, "the batch at the server", reached)
+			if err := tx.Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			err := peer.Soon(t, "the end of the batch", failed)
+			if !succeeds {
+				if failure := wantError(t, "the batch", err, shamir.ErrTransactionNotFound, shamir.NotApplied); !strings.Contains(failure.Message, "was rolled back") {
+					t.Errorf("the error does not say why: %v", failure)
+				}
+			} else if err != nil {
+				t.Error(err)
+			}
+			// Whatever the batch has said, nothing is in effect.
+			_, err = tx.Commit(patient(t))
+			if failure := wantError(t, "a commit after that", err, shamir.ErrTransactionNotFound, shamir.NotApplied); !strings.Contains(failure.Message, "nothing of it is in effect") {
+				t.Errorf("the error does not say what is left: %v", failure)
+			}
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			want := []string{"begin 1", "read main", "rollback 1", "batch in 1", "begin 2", "rollback 2"}
+			if succeeds {
+				want[2], want[3] = want[3], want[2]
+			}
+			wantSeen(t, d, want...)
+		})
+	}
+}
+
+// The commit was at work, so the rollback has left the end to it. But it was never sent, so the
+// transaction is rolled back after all: here by the next one, because there is no place before.
+func TestARollbackBesideACommitThatIsNotSent(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	d.answer = func(a *asked) error {
+		if a.kind == requestExecute {
+			reached <- struct{}{}
+			peer.Held(release)
+		}
+		return l.answer(a)
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Requests: 2}))
+	tx := mustBegin(t, client)
+	read, failed := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := client.Execute(patient(t), "app", inBatch["read"])
+		read <- err
+	}()
+	peer.Soon(t, "the request that takes the place", reached)
+	ctx, cancel := context.WithCancel(patient(t))
+	defer cancel()
+	go func() {
+		_, err := tx.Commit(ctx)
+		failed <- err
+	}()
+	wantWaiting(t, "exchange.(*Exchange).DoLate", 1)
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "read main")
+	cancel()
+	failure := wantError(t, "the commit", peer.Soon(t, "the end of the commit", failed), shamir.ErrCanceled, shamir.NotApplied)
+	if failure.Retryable {
+		t.Error("the error says that another commit may succeed")
+	}
+	close(release)
+	if err := peer.Soon(t, "the other request", read); err != nil {
+		t.Error(err)
+	}
+	_, err := tx.Commit(patient(t))
+	wantError(t, "another commit", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "rollback 1", "begin 2", "rollback 2")
 }
 
 // When a rollback can not be sent, because every place of the connection is taken, the next

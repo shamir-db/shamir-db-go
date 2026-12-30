@@ -28,10 +28,14 @@ const (
 	adminPassword = "correct horse battery staple"
 )
 
-// server is the one server of all tests.
+// server is a server in a directory of its own. Mostly it is the one of all tests.
 type server struct {
+	program, dir string
+	// local is the address that stays when the server is started again.
+	local string
+
+	// The rest belongs to the last start.
 	command   *exec.Cmd
-	dir       string
 	log       *logBook
 	exited    chan struct{}
 	endpoints map[string]address.Endpoint
@@ -139,6 +143,8 @@ observability: {
 }
 `
 
+const configName = "server.ktav"
+
 // patience bounds the start of the server and every wait of a test.
 const patience = time.Minute
 
@@ -151,34 +157,43 @@ func start(program string) (*server, error) {
 	if runtime.GOOS == "windows" {
 		local = `\\.\pipe\` + filepath.Base(dir)
 	}
-	config := filepath.Join(dir, "server.ktav")
+	config := filepath.Join(dir, configName)
 	if err := os.WriteFile(config, fmt.Appendf(nil, configuration, filepath.ToSlash(dir), local), 0o600); err != nil {
 		return nil, err
 	}
-	s := &server{
-		dir: dir, log: &logBook{changed: make(chan struct{}, 1)}, exited: make(chan struct{}),
-		command: exec.Command(program, "--config", config, "--bootstrap-password-stdin"),
-	}
-	s.command.Stdin = strings.NewReader(adminPassword + "\n")
-	s.command.Stdout, s.command.Stderr = s.log, s.log
-	s.command.WaitDelay = 5 * time.Second
-	if err := s.command.Start(); err != nil {
+	s := &server{program: program, dir: dir, local: local}
+	if err := s.run(); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
+	return s, nil
+}
+
+// run starts the program in the directory of the server, also once more when it has ended. The
+// password is that of the first start; later ones find the account.
+func (s *server) run() (err error) {
+	command := exec.Command(s.program, "--config", filepath.Join(s.dir, configName), "--bootstrap-password-stdin")
+	log, exited := &logBook{changed: make(chan struct{}, 1)}, make(chan struct{})
+	command.Stdin = strings.NewReader(adminPassword + "\n")
+	command.Stdout, command.Stderr = log, log
+	command.WaitDelay = 5 * time.Second
+	if err := command.Start(); err != nil {
+		return err
+	}
 	go func() {
-		defer close(s.exited)
-		_ = s.command.Wait()
+		defer close(exited)
+		_ = command.Wait()
 	}()
+	s.command, s.log, s.exited = command, log, exited
 	limit := time.After(patience)
 	for {
-		if s.endpoints, err = s.log.endpoints(local); err != nil || len(s.endpoints) == 4 {
+		if s.endpoints, err = log.endpoints(s.local); err != nil || len(s.endpoints) == 4 {
 			break
 		}
 		select {
-		case <-s.log.changed:
+		case <-log.changed:
 			continue
-		case <-s.exited:
+		case <-exited:
 			err = errors.New("the server has ended")
 		case <-limit:
 			err = fmt.Errorf("the server did not open its listeners in %v", patience)
@@ -186,16 +201,21 @@ func start(program string) (*server, error) {
 		break
 	}
 	if err != nil {
-		s.stop()
-		return nil, fmt.Errorf("%w; its log:\n%s", err, s.log.tail())
+		s.kill()
+		return fmt.Errorf("%w; its log:\n%s", err, log.tail())
 	}
-	return s, nil
+	return nil
 }
 
-// stop ends the server, which is a child of this process.
-func (s *server) stop() {
+// kill ends the program, which is a child of this process.
+func (s *server) kill() {
 	_ = s.command.Process.Kill()
 	<-s.exited
+}
+
+// stop ends the server and leaves nothing of it.
+func (s *server) stop() {
+	s.kill()
 	_ = os.RemoveAll(s.dir)
 }
 

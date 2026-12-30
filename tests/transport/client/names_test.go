@@ -864,6 +864,7 @@ func TestTheJournal(t *testing.T) {
 	removed := m(0, "users", 1, key, 2, 1, 3, nil)
 	playJournal(d, map[uint64]any{
 		0: m(0, 0, 1, []any{commitOf(3, put, removed), commitOf(5, put)}, 3, 40),
+		3: m(0, 3, 1, []any{commitOf(5, put)}, 3, 40),
 		5: m(0, 5, 1, []any{commitOf(8, removed)}, 3, 40),
 	})
 	client, _ := start(t, d)
@@ -907,7 +908,8 @@ func TestTheJournal(t *testing.T) {
 	}
 	wantSeen(t, d, "read main", "changes since 0", "changes since 5", "changes since 8", "changes since 8")
 
-	for commit, err := range client.ChangesSince("app", 0).Commits(patient(t)) {
+	left := client.ChangesSince("app", 0)
+	for commit, err := range left.Commits(patient(t)) {
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -919,6 +921,21 @@ func TestTheJournal(t *testing.T) {
 			_, err = shamir.Decode[named](commit.Changes[1])
 			wantError(t, "a record that was removed", err, shamir.ErrDecode, shamir.Applied)
 			break
+		}
+	}
+	// It was left before the end of a page.
+	for what, journal := range map[string]*shamir.Journal{"the same journal": left, "another one": client.ChangesSince("app", left.Position())} {
+		var next uint64
+		for commit, err := range journal.Commits(patient(t)) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next = commit.Version; next > 0 {
+				break
+			}
+		}
+		if next != 5 {
+			t.Errorf("%s goes on with the version %d", what, next)
 		}
 	}
 }

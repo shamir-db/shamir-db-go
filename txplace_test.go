@@ -52,6 +52,25 @@ func TestATransactionThatIsForgotten(t *testing.T) {
 			defer tx.mu.Unlock()
 			tx.working, tx.state = 1, txCommitting
 		}, want: longestLife, left: true},
+		"a batch that ends": {meanwhile: func(tx *Tx) {
+			tx.mu.Lock()
+			tx.working = 1
+			tx.mu.Unlock()
+			time.Sleep(3 * time.Second)
+			tx.mu.Lock()
+			defer tx.mu.Unlock()
+			tx.done()
+		}, want: 33 * time.Second},
+		"an opening that is answered": {meanwhile: func(tx *Tx) {
+			open := func(at time.Time) {
+				tx.mu.Lock()
+				defer tx.mu.Unlock()
+				tx.begun, tx.used = at, at
+			}
+			open(time.Time{})
+			time.Sleep(3 * time.Second)
+			open(time.Now())
+		}, want: 33 * time.Second},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -125,4 +144,55 @@ func TestWaitingForAPlace(t *testing.T) {
 			t.Errorf("the last one has waited only %v: %v", time.Since(began), err)
 		}
 	})
+}
+
+// The server ends an unheard transaction at a moment that nobody knows, so the pauses before it
+// is asked again stay short.
+func TestPausesForATransactionThatIsLeft(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for try := range 100 {
+			began := time.Now()
+			if err := pauseForLeft(context.Background(), try); err != nil {
+				t.Fatal(err)
+			}
+			if paused := time.Since(began); paused <= 0 || paused > time.Second {
+				t.Errorf("the pause %d is %v", try, paused)
+			}
+		}
+	})
+}
+
+// What the client knows of transactions that nobody works with.
+func TestTransactionsThatAreLeft(t *testing.T) {
+	on := func(session uint64) *Tx { return &Tx{session: session} }
+	late, next := on(7), on(7)
+	var known transactions
+	wantLeft := func(what string, want bool) {
+		t.Helper()
+		if got := known.isLeft(7); got != want {
+			t.Errorf("%s: one is left: %v", what, got)
+		}
+		if known.isLeft(8) || known.isLeft(0) {
+			t.Errorf("%s: one is left in another session", what)
+		}
+	}
+	wantLeft("at first", false)
+	known.unheardIn(7)
+	wantLeft("an opening without an answer", true)
+	// Its answer has come, and its end was not confirmed.
+	known.abandon(late)
+	known.heard(7)
+	wantLeft("a transaction whose end is not known", true)
+	if lost := known.lost(sent{session: 7}); lost != late {
+		t.Errorf("the next one begins with the end of %p, want %p", lost, late)
+	}
+	known.begun(next)
+	wantLeft("another one has begun", false)
+	// The word of the former one was slower.
+	known.abandon(late)
+	if known.last != next || known.abandoned {
+		t.Error("the open transaction is forgotten for one that is over")
+	}
+	known.ended(next)
+	wantLeft("at last", false)
 }

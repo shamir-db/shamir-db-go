@@ -7,7 +7,9 @@ import (
 	"log"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -63,11 +65,32 @@ func ExampleRows() {
 	}
 }
 
+// A program that is started again goes on from the version that it has stored. With it stands
+// the history to which it belongs: when the repository was dropped and made again meanwhile, the
+// versions have begun anew. A restart of the server changes nothing of it.
 func ExampleClient_ChangesSince() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
-	var position uint64       // what the program has remembered, 0 for the beginning
-	for commit, err := range client.ChangesSince("app", position).Commits(ctx) {
+	type History struct {
+		Lineage string
+		Epoch   uint64
+	}
+	var stored struct { // empty before the first start
+		History  History
+		Position uint64
+	}
+	repo, err := shamir.Fetch[receipt.Repo](ctx, client, "app", ddl.DescribeRepo("main"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	if repo.HistoryEpoch == nil {
+		log.Fatal("the repository is not open")
+	}
+	if now := (History{repo.LineageID, *repo.HistoryEpoch}); stored.History != now {
+		// What the program has made of the former one has to go too.
+		stored.History, stored.Position = now, 0
+	}
+	for commit, err := range client.ChangesSince("app", stored.Position).Commits(ctx) {
 		if errors.Is(err, shamir.ErrJournalGap) {
 			log.Fatal("the journal does not go back so far: read the tables anew")
 		}
@@ -77,13 +100,15 @@ func ExampleClient_ChangesSince() {
 		for _, change := range commit.Changes {
 			fmt.Println(change.Kind, change.Table, change.ID, change.Fields)
 		}
-		position = commit.Version
+		stored.Position = commit.Version
 	}
 }
 
 // The names of all users, kept up to date. When the connection breaks, another subscription goes
-// on from the last change; when that is not known or means nothing any more, it begins with all
-// records again. That is for a table which fits into the memory for events, see Client.Subscribe.
+// on from the last change; when that is not known, or the journal has a gap behind it, it begins
+// with all records again. That is for a table which fits into the memory for events, see
+// Client.Subscribe. Where others may drop the repository and make it again, the program also
+// compares its history before it goes on, as the example of Client.ChangesSince does.
 func ExampleClient_Subscribe() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
@@ -111,14 +136,12 @@ func ExampleClient_Subscribe() {
 			}
 		}
 		_ = users.Close(ctx)
-		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrRepositoryReplaced) {
+		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrJournalGap) {
 			break
 		}
-		position, known := users.Position()
-		if known {
-			users, err = client.Subscribe(ctx, "app", watch.FromVersion(position), shamir.Continuing(users))
-		}
-		if !known || errors.Is(err, shamir.ErrRepositoryReplaced) {
+		if position, known := users.Position(); known {
+			users, err = client.Subscribe(ctx, "app", watch.FromVersion(position))
+		} else {
 			clear(names)
 			users, err = client.Subscribe(ctx, "app", watch.Initial())
 		}
@@ -174,9 +197,14 @@ func ExampleClient_Subscribe_batch() {
 	defer orders.Close(ctx)
 	var last uint64
 	for event, failure := range orders.Events(ctx) {
-		if failure != nil {
+		switch {
+		case errors.Is(failure, shamir.ErrConnection) && last > 0:
 			// The next one begins with watch.FromVersion(last), and that change comes again.
-			log.Fatal("after the version ", last, ": ", failure)
+			log.Fatal("go on from the version ", last, ": ", failure)
+		case failure != nil:
+			// There is no version to go on from, and FromVersion(0) would run the batch for the whole
+			// journal. The error says what helps, see also Subscription.Position.
+			log.Fatal(failure)
 		}
 		if event.Err != nil {
 			log.Print(event.Err)
