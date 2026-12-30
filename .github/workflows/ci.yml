@@ -66,6 +66,8 @@ jobs:
           set -euo pipefail
           go test ./tests/wire -run='^$' -fuzz='^FuzzReply$' -fuzztime=5s
           go test ./internal/msgpack -run='^$' -fuzz='^FuzzReader$' -fuzztime=5s
+          go test ./internal/session/frame -run='^$' -fuzz='^FuzzFrames$' -fuzztime=5s
+          go test ./internal/session/login -run='^$' -fuzz='^FuzzHandshake$' -fuzztime=5s
       - name: Tidy check
         shell: bash
         run: |
