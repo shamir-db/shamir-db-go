@@ -23,6 +23,26 @@ type Part struct {
 	Err  error
 }
 
+// Hidden holds what no log may show. A struct of the program that has a builder in a field
+// without a capital letter is printed by package fmt without the Format of the builder. Then
+// fmt goes into all that it finds, with some verbs through a pointer too, and only of a
+// function it shows no more than the address.
+type Hidden[T any] struct{ get func() T }
+
+// Hide makes a Hidden. Nobody changes the value any more.
+func Hide[T any](held T) Hidden[T] { return Hidden[T]{func() T { return held }} }
+
+// Get gives the value, or the zero value when nobody has set one.
+func (h Hidden[T]) Get() (held T) {
+	if h.get != nil {
+		held = h.get()
+	}
+	return held
+}
+
+// IsEmpty reports whether nobody has set a value.
+func (h Hidden[T]) IsEmpty() bool { return h.get == nil }
+
 // Mistake is what a caller has given wrong, and in which of the calls.
 type Mistake struct {
 	// Steps lead to it from the outermost call. A word with a capital letter is the call
@@ -76,6 +96,19 @@ func Name(name, what string) error {
 		return Refuse("%s has no name", what)
 	case !utf8.ValidString(name):
 		return Refuse("the name %s is not valid UTF-8", tree.Quote(name))
+	}
+	return nil
+}
+
+// Function checks the name of a function that the server works out. All of them have their
+// folder in front, and a client cannot add one. The server takes any other name, and then a
+// filter holds for no record or for every one.
+func Function(name string) error {
+	if err := Name(name, "a function"); err != nil {
+		return err
+	}
+	if folder, own, _ := strings.Cut(name, "/"); folder == "" || own == "" {
+		return Refuse("the server knows a function by its folder and its name, such as datetime/now")
 	}
 	return nil
 }

@@ -65,16 +65,16 @@ func ExampleQuery_After() {
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"next":{"from":"orders","order_by":{"items":[{"field":["total"],"direction":"asc"}]},"pagination":{"mode":"After","key":[250],"limit":50,"after_id":"8DfbjXLth7APvt3qQPgtf"}}}}}
 }
 
-// A new record with the time of the server. Its id comes back.
+// A new record with the time of the server in milliseconds. Its id comes back.
 func ExampleInsert() {
 	ada := map[string]any{
 		"name":   "Ada",
 		"age":    37,
-		"joined": query.Fn("NOW"),
+		"joined": query.Fn("datetime/now"),
 	}
 	show(query.NewBatch().Add("ada", query.Insert("users", ada).Returning(query.Identity())))
 	// Output:
-	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ada":{"insert_into":"users","values":[{"age":37,"joined":{"$fn":"NOW"},"name":"Ada"}],"select":{"fields":[{"identity":true}]}}}}}
+	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ada":{"insert_into":"users","values":[{"age":37,"joined":{"$fn":"datetime/now"},"name":"Ada"}],"select":{"fields":[{"identity":true}]}}}}}
 }
 
 // A change of a record that nobody else has changed since version 41 was read.
@@ -96,11 +96,11 @@ func ExampleUpsert() {
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"bob":{"set":"users","key":{"email":"bob@example.com"},"value":{"email":"bob@example.com","name":"Robert"}}}}}
 }
 
-// All sessions that are over.
+// All sessions that are over: ends_at has milliseconds, as the function gives them.
 func ExampleDelete() {
-	show(query.NewBatch().Add("clean", query.Delete("sessions", query.Field("ends_at").Lt(query.Fn("NOW")))))
+	show(query.NewBatch().Add("clean", query.Delete("sessions", query.Field("ends_at").Lt(query.Fn("datetime/now")))))
 	// Output:
-	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"clean":{"delete_from":"sessions","where":{"op":"lt","field":["ends_at"],"value":{"$fn":"NOW"}}}}}}
+	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"clean":{"delete_from":"sessions","where":{"op":"lt","field":["ends_at"],"value":{"$fn":"datetime/now"}}}}}}
 }
 
 // The orders of a user in one round trip: the second operation reads the first result.

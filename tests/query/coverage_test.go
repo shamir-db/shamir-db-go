@@ -15,7 +15,7 @@ import (
 // scope are the variants of the two large enums that this package builds; the others are
 // those of the administration and of the client.
 var scope = map[string][]string{
-	"DbRequest": {"execute", "create_cursor", "fetch_next", "cancel_cursor"},
+	"DbRequest": {"execute", "get_record", "create_cursor", "fetch_next", "cancel_cursor"},
 	"BatchOp": {
 		"from", "insert_into", "update", "set", "delete_from", "call", "batch", "for_each", "subscribe", "unsubscribe",
 	},

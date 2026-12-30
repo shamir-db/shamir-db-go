@@ -70,6 +70,7 @@ const (
 	noID        = "the record id is given by the server and cannot be written or used as a key"
 	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
 	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
+	noFolder    = "the server knows a function by its folder and its name, such as datetime/now"
 	cursorTime  = "a cursor reads the moment in which it was opened, and the server refuses this"
 )
 
@@ -113,7 +114,7 @@ func TestRefusedValues(t *testing.T) {
 		{"map that contains itself", inserted(own), body + strings.Repeat(`: "own"`, 256), "values are nested deeper than 256 levels"},
 		{"field of the record beside a function", inserted(age), body, noCopy},
 		{"field of the record in an operator that is stored", inserted(query.Apply(query.OpAdd, age, 1)), body, noCopy},
-		{"field of the record in a list of a function", inserted(query.Fn("f", []any{age})), body, noCopy},
+		{"field of the record in a list of a function", inserted(query.Fn("a/f", []any{age})), body, noCopy},
 		{"field of the record in a choice that is stored", inserted([]any{query.Cond(query.Literal(1).Eq(1), age, 1)}), body + ": item 0", noCopy},
 		{"record id as a value", filtered(age.Eq(query.Identity())), compared,
 			"the record id is no value: the server gives it only to Select, OrderBy and the Returning of an Insert, and a Result has it"},
@@ -122,7 +123,7 @@ func TestRefusedValues(t *testing.T) {
 		{"stored integer beyond 64 bits", inserted(power(64)), body, "an integer beyond 64 bits has no form on the wire"},
 		{"argument beyond i64", in(query.Call("f", uint64(math.MaxUint64))), `operation "a": Call "f": argument 0`,
 			"an integer beyond i64 has no literal here: write it as a value of a record, or its decimal text to compare it"},
-		{"constant that is an expression", filtered(age.Eq(query.Literal(query.Fn("NOW")))), compared + ": Literal", "only data may stand here, not an expression"},
+		{"constant that is an expression", filtered(age.Eq(query.Literal(query.Fn("datetime/now")))), compared + ": Literal", "only data may stand here, not an expression"},
 	})
 }
 
@@ -154,12 +155,12 @@ func TestRefusedComparisons(t *testing.T) {
 		{"Eq of a list", filtered(age.Eq([]string{"a"})), at("Eq"), noList},
 		{"Ne of a list", in(query.Delete("sessions", age.Ne([]any{1}))), `operation "a": where: field "age": Ne`, noList},
 		{"Contains of a list", filtered(age.Contains([]any{1})), at("Contains"), noList},
-		{"computed list", filtered(age.Computed("f").Ne([]any{1})), at("Computed"), noList},
+		{"computed list", filtered(age.Computed("lower").Ne([]any{1})), at("Computed"), noList},
 		{"condition on a list", filtered(query.Result("a").Column(age).Eq([]any{})), `operation "a": Where: Eq: right`, noList},
 		{"condition of a list", filtered(query.Literal([]any{}).Ne(1)), `operation "a": Where: Ne: left`, noList},
 		{"Between of decimals", filtered(age.Between(1, decimal)), at("Between: to"), noDecimal},
 		{"Between of integers", filtered(age.Between(negative, 1)), at("Between: from"), noWide},
-		{"computed decimal", filtered(age.Computed("f").Gte(decimal)), at("Computed"), noDecimal},
+		{"computed decimal", filtered(age.Computed("lower").Gte(decimal)), at("Computed"), noDecimal},
 		{"condition on a decimal", filtered(query.Param("x").Lt(decimal)), `operation "a": Where: Lt: right`, noDecimal},
 		{"filter on the record id", filtered(query.Identity().Ne("x")), `operation "a": Where: record id: Ne`, noIdentity},
 		{"computed record id", filtered(query.Identity().Computed("lower").Eq("x")), `operation "a": Where: record id: Computed`, noIdentity},
@@ -174,7 +175,7 @@ func TestRefusedComparisons(t *testing.T) {
 			in(users.Select(name.As("who"), query.Sum(age).As("name")).GroupBy(age).Having(age.Gt(name))), `operation "a": Having`, notInGroup(`field "name"`)},
 		{"group compared with a field inside of another", in(users.GroupBy(city).Having(score.Gt(city))), `operation "a": Having`, notInGroup(`field "address"."city"`)},
 		{"group compared with a function of a field",
-			in(users.GroupBy(age).Having(query.Or(score.Eq(1), query.Not(score.In(1, query.Fn("f", name)))))), `operation "a": Having`, notInGroup(`field "name"`)},
+			in(users.GroupBy(age).Having(query.Or(score.Eq(1), query.Not(score.In(1, query.Fn("a/f", name)))))), `operation "a": Having`, notInGroup(`field "name"`)},
 		{"group compared with a choice by a field", in(users.GroupBy(age).Having(score.Eq(query.Cond(name.Exists(), 1, 2)))), `operation "a": Having`, notInGroup(`field "name"`)},
 		{"three numbers to add", filtered(age.Gt(query.Apply(query.OpAdd, 1, 2, 3))), at(`Gt: Apply "add"`), "the operator takes two arguments, not 3"},
 		{"two texts to trim", filtered(age.Ne(query.Apply(query.OpTrim, "a", "b"))), at(`Ne: Apply "trim"`), "the operator takes one argument, not 2"},
@@ -202,8 +203,8 @@ func TestRefusedComparisons(t *testing.T) {
 		{"rows in a stored choice",
 			of(query.NewBatch().Add("keep", users).Add("a", query.Insert("users", map[string]any{"$fn": 1, "x": []any{query.Cond(query.Literal(1).Eq(keep), 1, 2)}}))),
 			`operation "a": record 0: "x": item 0: Cond: condition: Eq: right: Result "keep"`, noRows},
-		{"rows in a column", of(query.NewBatch().Add("keep", users).Add("a", users.Select(query.Fn("f", query.Apply(query.OpEq, keep, 1))))),
-			`operation "a": Select: column 0: Fn "f": argument 0: Apply "eq": argument 0: Result "keep"`, noRows},
+		{"rows in a column", of(query.NewBatch().Add("keep", users).Add("a", users.Select(query.Fn("a/f", query.Apply(query.OpEq, keep, 1))))),
+			`operation "a": Select: column 0: Fn "a/f": argument 0: Apply "eq": argument 0: Result "keep"`, noRows},
 		{"insert with a record id", in(query.Insert("users", ada, ordered("_id", "x"))), `operation "a": record 1: "_id"`, noID},
 		{"insert with a record id beside a word of the server", in(query.Insert("users", map[string]any{"_id": "x", "$fn": 1})), `operation "a": record 0: "_id"`, noID},
 		{"update of the record id", in(query.UpdateAll("users", ordered("_id", 1))), `operation "a": changes: "_id"`, noID},
@@ -262,10 +263,16 @@ func TestRefusedReads(t *testing.T) {
 		{"vector with NaN", filtered(tags.VectorSimilarity([]float32{1, float32(math.NaN())}, 1)), vectors + ": number 1", notFinite},
 		{"width that the server cuts", filtered(tags.VectorSimilarity([]float32{1}, 1, query.EfSearch(10_001))), vectors + ": EfSearch", "the server takes at most 10000, not 10001"},
 		{"factor that is no number", filtered(tags.VectorSimilarity([]float32{1}, 1, query.Oversample(float32(math.NaN())))), vectors + ": Oversample", notFinite},
-		{"computed without a function", filtered(age.Computed("").Eq(1)), where + `field "age": Computed`, "a function has no name"},
-		{"computed with a wrong argument", filtered(age.Computed("mod", struct{}{}).Eq(1)), where + `field "age": Computed: argument 0`, noForm},
+		{"computed without a function", filtered(age.Computed("").Eq(1)), where + `field "age": Computed`,
+			`"" is not one of lower, upper, trim, length: another function is compared by Fn`},
+		{"computed by another function", in(query.Delete("sessions", age.Computed("strings/reverse").Ne(1))), `operation "a": where: field "age": Computed`,
+			`"strings/reverse" is not one of lower, upper, trim, length: another function is compared by Fn`},
+		{"computed with a wrong argument", filtered(age.Computed("lower", struct{}{}).Eq(1)), where + `field "age": Computed: argument 0`, noForm},
 		{"function without a name", filtered(age.Eq(query.Fn(""))), where + `field "age": Eq: Fn ""`, "a function has no name"},
-		{"wrong argument of a function", filtered(age.Eq(query.Fn("f", 1, struct{}{}))), where + `field "age": Eq: Fn "f": argument 1`, noForm},
+		{"function without a folder", in(query.Delete("sessions", age.Ne(query.Fn("NOW")))), `operation "a": where: field "age": Ne: Fn "NOW"`, noFolder},
+		{"folder without a function", filtered(age.Eq(query.Fn("datetime/"))), where + `field "age": Eq: Fn "datetime/"`, noFolder},
+		{"function without the name of its folder", in(users.Select(query.Fn("/now", 1).As("x"))), `operation "a": Select: column 0: Fn "/now"`, noFolder},
+		{"wrong argument of a function", filtered(age.Eq(query.Fn("a/f", 1, struct{}{}))), where + `field "age": Eq: Fn "a/f": argument 1`, noForm},
 		{"operator that is none", filtered(age.Eq(query.Apply("pow", 1, 2))), where + `field "age": Eq: Apply "pow"`,
 			`"pow" is not one of add, sub, mul, div, mod, neg, concat, lower, upper, trim, length, and, or, not, eq, ne, gt, gte, lt, lte`},
 		{"wrong condition of a value", filtered(age.Eq(query.Cond(query.Filter{}, 1, 2))), where + `field "age": Eq: Cond: condition`, noFilter},
@@ -282,7 +289,7 @@ func TestRefusedReads(t *testing.T) {
 			"only fields, functions, arithmetic and plain constants make a column; give anything else to a function"},
 		{"column of another operator", in(users.Select(query.Apply(query.OpMod, age, 2))), selected + ": column 0", `the operator "mod" makes no column: only add, sub, mul and div do`},
 		{"column of deep arithmetic", in(users.Select(sum)), selected + ": column 0", "arithmetic is nested deeper than 64 levels"},
-		{"result that is not there in a column", in(users.Select(query.Fn("f", 1, query.Result("b")))), selected + `: column 0: Fn "f": argument 1: Result "b"`, `there is no operation "b" here`},
+		{"result that is not there in a column", in(users.Select(query.Fn("a/f", 1, query.Result("b")))), selected + `: column 0: Fn "a/f": argument 1: Result "b"`, `there is no operation "b" here`},
 		{"aggregate of nothing", in(users.Select(query.Sum(nil))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
 		{"aggregate of a nil field", in(users.Select(query.Sum(nilField))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
 		{"aggregate of null", in(users.Select(query.Max(query.Literal(nil)))), selected + ": column 0: Max", "null has no aggregate"},
@@ -334,8 +341,8 @@ func TestRefusedWrites(t *testing.T) {
 			"the expression is empty: a variable of the Go type query.Expr was never set"},
 		{"update that copies a field", in(query.UpdateAll("users", map[string]any{"old": name})), `operation "a": changes: "old"`, noCopy},
 		{"update with a counter", in(query.UpdateAll("users", map[string]any{"n": query.Apply(query.OpAdd, query.Field("n"), 1)})), `operation "a": changes: "n"`, noCopy},
-		{"update with a parameter that is not there", in(query.UpdateAll("users", map[string]any{"two words": []any{query.Fn("f", query.Param("p"))}})),
-			`operation "a": changes: "two words": item 0: Fn "f": argument 0: Param "p"`, `there is no binding "p" here`},
+		{"update with a parameter that is not there", in(query.UpdateAll("users", map[string]any{"two words": []any{query.Fn("a/f", query.Param("p"))}})),
+			`operation "a": changes: "two words": item 0: Fn "a/f": argument 0: Param "p"`, `there is no binding "p" here`},
 		{"update returning in no mode", in(all.Returning("")), `operation "a": Returning`, "the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"},
 		{"update returning in another mode", in(all.Returning("some")), `operation "a": Returning`, `"some" is not one of all, changed, unchanged`},
 		{"upsert into nothing", in(query.Upsert("", record, record)), `operation "a": Upsert`, "a table has no name"},
@@ -405,7 +412,7 @@ func TestRefusedBatches(t *testing.T) {
 		{"operation that waits for itself", of(query.NewBatch().Add("a", waitsFor("@a"))), `operation "a"`, "it waits for itself"},
 		{"operations that wait for each other", of(query.NewBatch().
 			Add("a", users, query.DependsOn("@c")).
-			Add("b", query.Insert("users", map[string]any{"x": []any{query.Fn("f", a)}})).
+			Add("b", query.Insert("users", map[string]any{"x": []any{query.Fn("a/f", a)}})).
 			Add("c", users, query.When(query.Result("b").Count().Gt(0)))), `operation "a"`, `it waits for "c", which waits for "b", which waits for it`},
 		{"loop over its own result", of(query.NewBatch().Add("a", query.ForEach(a, "x", two))), `operation "a"`, "it waits for itself"},
 		{"binding of its own result", of(query.NewBatch().Add("a", query.SubBatch(two).Bind("x", a))), `operation "a"`, "it waits for itself"},
@@ -451,6 +458,9 @@ func TestRefusedBatches(t *testing.T) {
 func TestRefusedRequests(t *testing.T) {
 	check(t, []refused{
 		{"batch in no database", query.ExecuteRequest("", query.NewBatch()), "db", "the database has no name"},
+		{"record in no database", query.GetRecordRequest("", "main", "users", recordID), "db", "the database has no name"},
+		{"record in no repository", query.GetRecordRequest("app", "", "users", recordID), "repo", "a repository has no name"},
+		{"record of no table", query.GetRecordRequest("app", "main", "", recordID), "table", "a table has no name"},
 		{"cursor in no database", query.CreateCursorRequest("", users, 1), "db", "the database has no name"},
 		{"cursor of empty pages", query.CreateCursorRequest("app", users, 0), "pageSize", "a page has at least one record"},
 		{"cursor with a mistake", query.CreateCursorRequest("app", query.From(""), 1), "query: From", "a table has no name"},
