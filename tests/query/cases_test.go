@@ -37,6 +37,7 @@ func refusedByServer(why string, c testCase) testCase {
 // notBuilt are the rows of named_vectors.json in the scope of this package that its
 // builders refuse or have no call for.
 var notBuilt = map[string]string{
+	"insert maps that look like tags":    "one of them has a field `$ref`, and the server takes no new record with a word of its expressions, so the builder refuses it",
 	"read the record id":                 "the server refuses every filter on the record id, so the builder does",
 	"read field":                         "the operator `field` is another name of `eq`, which Eq writes",
 	"read literal list":                  "a list is equal to nothing on the server, so the builder refuses it",

@@ -31,7 +31,8 @@ const (
 	DefaultLinger = 7 * time.Second
 	// DefaultInFlight is how many requests the server takes from one connection
 	// at once. It reads no further then, and a write that waits runs out of time.
-	// The server does not announce it: change it here with the server's setting.
+	// The server does not announce it: change it here with the server's setting. One of
+	// these places is kept for a ping or a logout.
 	DefaultInFlight = 32
 	// DefaultFarewell is how long Close may take to tell the server.
 	DefaultFarewell = time.Second
@@ -76,10 +77,12 @@ type Config struct {
 // Trust says which server is accepted and where its pin is kept.
 type Trust struct {
 	// Pins has the pin of a known server and gets the one of a new server. The
-	// first pin comes from outside: save it here under Server, or set AcceptNew.
+	// first pin comes from outside: it is First, or set AcceptNew.
 	Pins identity.Store
 	// Server is the name in Pins; the authority of the endpoint when empty.
 	Server string
+	// First is the expected pin while Pins has none. The login that proves it saves it there.
+	First *identity.Pin
 	// AcceptNew takes whatever server answers while Pins has none, and saves its pin.
 	AcceptNew bool
 	// AcceptRotation follows a change of the key that the old key signed, and
@@ -100,8 +103,8 @@ func (c Config) withDefaults() (Config, error) {
 	c.WriteTimeout = cmp.Or(c.WriteTimeout, DefaultWriteTimeout)
 	c.Farewell = cmp.Or(c.Farewell, DefaultFarewell)
 	c.InFlight = cmp.Or(c.InFlight, DefaultInFlight)
-	if min(c.LoginTimeout, c.AnswerTimeout, c.WriteTimeout, c.Linger, c.Farewell) < 0 || c.InFlight < 0 {
-		return c, fault.New(fault.Local, fault.CodeInput, "open", "a limit is negative")
+	if min(c.LoginTimeout, c.AnswerTimeout, c.WriteTimeout, c.Linger, c.Farewell) < 0 || c.InFlight < 2 {
+		return c, fault.New(fault.Local, fault.CodeInput, "open", "a limit is negative, or there is no place beside that of the ping")
 	}
 	if c.Now == nil {
 		c.Now = time.Now
@@ -221,7 +224,7 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 			return nil, &OpenError{Stage: StageOpen, Err: canceled(ctx.Err())}
 		}
 	}
-	trust := identity.Trust{Pin: known, AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
+	trust := identity.Trust{Pin: cmp.Or(known, c.Trust.First), AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
 	way := exchange{derived: derived}
 	if with.derives() {
 		way.answer = c.AnswerTimeout

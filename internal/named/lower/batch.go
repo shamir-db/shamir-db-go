@@ -499,8 +499,26 @@ type Operation struct {
 	// Columns are the labels of its output columns, by their slots. A query of whole
 	// records and every other operation has none.
 	Columns []string
+	// History: it reads the versions of whole records, see HistoryNames.
+	History bool
 	// Operations are those of the body inside, by their slots.
 	Operations []Operation
+	// Transactional: the body inside runs as one transaction.
+	Transactional bool
+	// Detail tells operations of one name apart: what a `list` lists, which step of a
+	// migration an `application_schema` is.
+	Detail string
+	// Subject is the table or the repository that the operation is about, where its reply
+	// may leave that to the request.
+	Subject string
+	// Registers are the names of an `interner_touch`: its reply has only their ids.
+	Registers []string
+}
+
+// aboutTheirName are the operations whose Subject is the text of the member that names them.
+var aboutTheirName = []string{
+	"describe_table", "get_table_schema", "set_table_schema", "add_schema_rule", "remove_schema_rule",
+	"get_buffer_config", "set_buffer_config", "alter_buffer_config", "interner_dump", "interner_touch",
 }
 
 // Operations describes a request that Request has accepted.
@@ -510,8 +528,13 @@ func Operations(root any) ([]Operation, error) {
 		return nil, internal(err)
 	}
 	w := &walk{plan: plan}
-	if get(root, "op") == "create_cursor" {
+	switch get(root, "op") {
+	case "create_cursor":
 		return []Operation{w.describe("", get(root, "query"))}, nil
+	case "get_record":
+		// It reads one whole record.
+		repo, _ := get(root, "repo").(string)
+		return []Operation{{Name: "from", Repo: repo}}, nil
 	}
 	return w.describeBody(get(root, "batch")), nil
 }
@@ -541,6 +564,8 @@ func (w *walk) describe(alias string, entry any) Operation {
 	if m.Has("from") {
 		if read, err := columnsOf(m, nil); err == nil && !read.all {
 			o.Columns = read.names
+		} else if err == nil {
+			o.History = isHistory(m)
 		}
 	}
 	body, nested := bodyOf(m)
@@ -549,5 +574,27 @@ func (w *walk) describe(alias string, entry any) Operation {
 		body = get(entry, "deliver", "batch", "batch")
 	}
 	o.Operations = w.describeBody(body)
+	o.Transactional = get(body, "transactional") == true
+	o.explain(entry)
 	return o
+}
+
+// explain keeps what the reply to an administrative operation leaves to the request.
+func (o *Operation) explain(entry any) {
+	switch o.Name {
+	case "list":
+		o.Detail, _ = get(entry, "list").(string)
+		o.Subject, _ = get(entry, "table").(string)
+	case "application_schema":
+		o.Detail, _ = get(entry, "operation").(string)
+	case "interner_touch":
+		names, _ := tree.ItemsOf(get(entry, "names"))
+		for _, name := range names {
+			text, _ := tree.TextOf(name)
+			o.Registers = append(o.Registers, text)
+		}
+	}
+	if slices.Contains(aboutTheirName, o.Name) {
+		o.Subject, _ = get(entry, o.Name).(string)
+	}
 }

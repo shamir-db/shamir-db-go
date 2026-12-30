@@ -443,6 +443,7 @@ func (w walker) replyFault(value any, depth int, leaf bool) (any, error) {
 		member := fault.members.At(number)
 		switch {
 		case member == nil:
+			w.passed.over("WireFault", number)
 			continue
 		case member.Retired:
 			return nil, inMember(refuse("member %d is retired", number), member.Name)

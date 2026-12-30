@@ -185,6 +185,15 @@ func (c *columns) outputOf(node any) (slot uint64, ok bool) {
 	return slot, true
 }
 
+// HistoryNames are the number and the time of a version in a history of whole records. The
+// server adds them only when both have ids.
+var HistoryNames = []string{"_version", "_ts"}
+
+func isHistory(m tree.Members) bool {
+	temporal, _ := m.Get("temporal")
+	return get(temporal, "kind") == "history"
+}
+
 // readQuery lowers a query. Its columns are known before its clauses are read.
 func (w *walk) readQuery(members []*schema.Member, m tree.Members, at *tree.Place, in scope) (msgpack.Map, error) {
 	read, err := columnsOf(m, at)
@@ -194,11 +203,9 @@ func (w *walk) readQuery(members []*schema.Member, m tree.Members, at *tree.Plac
 	if table, given := m.Get("from"); given {
 		in.repo = repoOfTable(table)
 	}
-	temporal, _ := m.Get("temporal")
-	if read.all && get(temporal, "kind") == "history" {
-		// The server adds these members only when they have ids.
-		for _, name := range []string{"_version", "_ts"} {
-			w.names.Note(in.repo, name, in.use)
+	if read.all && isHistory(m) {
+		for _, name := range HistoryNames {
+			w.names.Note(in.repo, name, Wish)
 		}
 	}
 	if err := unknown(members, m, at); err != nil {

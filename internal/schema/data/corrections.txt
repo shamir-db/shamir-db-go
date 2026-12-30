@@ -399,6 +399,28 @@ type enum DictionaryReceipt inline
 type newtype DictionaryEntries check | 0 0 Vec<(FieldId,String)>
 skip DictionaryDumpReceipt DictionaryTouchReceipt
 
+: written as the numbers of the canonical tags, which begin with 1, and named like the operations (admin/types/schema_migration/protocol/plan.rs)
+type enum SchemaMigrationOperationKind bare
+- 1 create_table unit
+- 2 drop_table unit
+- 3 rename_table unit
+- 4 create_index unit
+- 5 drop_index unit
+- 6 rename_index unit
+- 7 set_table_schema unit
+- 8 add_schema_rule unit
+- 9 remove_schema_rule unit
+- 10 create_function unit
+- 11 drop_function unit
+- 12 rename_function unit
+- 13 check_function unit
+- 14 alter_function unit
+- 15 create_validator unit
+- 16 drop_validator unit
+- 17 rename_validator unit
+- 18 bind_validator unit
+- 19 unbind_validator unit
+
 : a row of the catalogue keyed by the order of its names; every member may be missing and none is unknown (admin/types/repl/seed_subscription/catalogue_row.rs)
 type struct SeedCatalogueLiveStatus strict | 0 name CatalogueLeaf optional | 1 upstream CatalogueLeaf optional | 2 publication CatalogueLeaf optional | 3 profile CatalogueLeaf optional | 4 binding_version CatalogueLeaf optional | 5 binding_generation CatalogueLeaf optional | 6 binding_destinations Vec<CatalogueDestination> optional | 7 state CatalogueLeaf optional | 8 seed_receipt CatalogueReceipt optional | 9 resync_from_receipt CatalogueReceipt optional | 10 quarantined CatalogueLeaf optional | 11 last_terminal_reason CatalogueLeaf optional | 12 status_message CatalogueLeaf optional | 13 seed_resume_validated CatalogueLeaf optional
 type struct CatalogueDestination strict | 0 db CatalogueLeaf optional | 1 repo CatalogueLeaf optional

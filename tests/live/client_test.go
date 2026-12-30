@@ -1,0 +1,471 @@
+package live_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/admin"
+	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
+	"github.com/shamir-db/shamir-db-go/value"
+)
+
+// knownServers has the pins of the listeners: the first client of each trusts it, and all
+// others expect the same key again.
+var knownServers pinMemory
+
+type pinMemory struct{ pins sync.Map }
+
+func (m *pinMemory) Pin(_ context.Context, server string) (*shamir.Pin, error) {
+	stored, known := m.pins.Load(server)
+	if !known {
+		return nil, nil
+	}
+	pin := stored.(shamir.Pin)
+	return &pin, nil
+}
+
+func (m *pinMemory) Save(_ context.Context, server string, previous *shamir.Pin, pin shamir.Pin) error {
+	if previous == nil {
+		if _, isKnown := m.pins.LoadOrStore(server, pin); isKnown {
+			return shamir.ErrPinChanged
+		}
+		return nil
+	}
+	if !m.pins.CompareAndSwap(server, *previous, pin) {
+		return shamir.ErrPinChanged
+	}
+	return nil
+}
+
+// openClient opens the public client over one of the listeners. The test closes it.
+func openClient(t *testing.T, transport, account, password string) *shamir.Client {
+	t.Helper()
+	endpoint := theServer(t).endpoints[transport]
+	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
+		shamir.WithPins(&knownServers), shamir.TrustNewServer())
+	if err != nil {
+		t.Fatalf("%s opens over %v: %v", account, endpoint, err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil {
+			t.Errorf("%s closes: %v", account, err)
+		}
+	})
+	return client
+}
+
+func openAdmin(t *testing.T) *shamir.Client {
+	t.Helper()
+	return openClient(t, "tls", superuser, adminPassword)
+}
+
+var databases atomic.Int32
+
+// newDatabase makes a database with a repository `main` and these tables.
+func newDatabase(t *testing.T, client *shamir.Client, tables ...string) string {
+	t.Helper()
+	db := fmt.Sprintf("go_client_%d", databases.Add(1))
+	mustRun(t, client, "default", ddl.CreateDatabase(db))
+	newRepo(t, client, db, "main", tables...)
+	return db
+}
+
+func newRepo(t *testing.T, client *shamir.Client, db, repo string, tables ...string) {
+	t.Helper()
+	mustRun(t, client, db, ddl.CreateRepo(repo))
+	for _, table := range tables {
+		mustRun(t, client, db, ddl.CreateTable(table).Repo(repo))
+	}
+}
+
+func mustRun(t *testing.T, client *shamir.Client, db string, op query.Operation) *shamir.Result {
+	t.Helper()
+	result, err := client.Run(patient(t), db, op)
+	if err != nil {
+		t.Fatalf("%v: %v", op, err)
+	}
+	return result
+}
+
+func fetch[T any](t *testing.T, client *shamir.Client, db string, op query.Operation) T {
+	t.Helper()
+	got, err := shamir.Fetch[T](patient(t), client, db, op)
+	if err != nil {
+		t.Fatalf("%v: %v", op, err)
+	}
+	return got
+}
+
+// wantRefusal wants an error with this code and outcome.
+func wantRefusal(t *testing.T, what string, err error, code shamir.Code, outcome shamir.Outcome) {
+	t.Helper()
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || !errors.Is(err, code) || failure.Outcome != outcome {
+		t.Errorf("%s: got %v, want %s, %v", what, err, code, outcome)
+	}
+}
+
+type user struct {
+	ID   value.RecordID `shamir:"_id"`
+	Name string         `shamir:"name"`
+	Age  *int           `shamir:"age"`
+}
+
+func byName(table string) query.Query { return query.From(table).OrderBy(query.Field("name").Asc()) }
+
+// Tables, records and their types over every transport.
+func TestClientOnEveryTransport(t *testing.T) {
+	for transport := range theServer(t).endpoints {
+		t.Run(transport, func(t *testing.T) {
+			client := openClient(t, transport, superuser, adminPassword)
+			db := newDatabase(t, client, "users")
+			if table := fetch[receipt.Table](t, client, db, ddl.DescribeTable("users")); table.Name != "users" || table.Repo != "main" {
+				t.Errorf("the table is %+v", table)
+			}
+
+			ada := map[string]any{
+				"name": "Ada", "age": 37, "big": uint64(math.MaxUint64), "small": int64(math.MinInt64), "score": 2.5, "whole": 5.0,
+				"key": []byte{0, 1, 255}, "active": true, "tags": []any{"a", 7, false}, "home": map[string]any{"city": "Zürich"},
+				"$price": 5, "odd": map[string]any{"$i64": "no number"},
+			}
+			written := mustRun(t, client, db, query.Insert("users", ada, map[string]any{"name": "Kim", "age": 12}))
+			if len(written.Rows) != 2 || written.Rows[0].ID == (value.RecordID{}) || written.Rows[0].ID == written.Rows[1].ID {
+				t.Fatalf("the written records are %+v", written.Rows)
+			}
+			read := mustRun(t, client, db, byName("users"))
+			if len(read.Rows) != 2 {
+				t.Fatalf("read %+v", read.Rows)
+			}
+			// Nothing changes on the way, but that an int is an int64.
+			ada["age"], ada["tags"], ada["$price"] = int64(37), []any{"a", int64(7), false}, int64(5)
+			if !reflect.DeepEqual(read.Rows[0], shamir.Row{ID: written.Rows[0].ID, Fields: ada}) {
+				t.Errorf("got  %+v\nwant %+v", read.Rows[0], ada)
+			}
+			users := fetch[[]user](t, client, db, query.From("users").Where(query.Field("age").Gte(18)))
+			if len(users) != 1 || users[0].Name != "Ada" || *users[0].Age != 37 || users[0].ID != written.Rows[0].ID {
+				t.Errorf("the adults are %+v", users)
+			}
+			// A name that nobody has written matches nothing.
+			if none := fetch[[]user](t, client, db, query.From("users").Where(query.Field("nobody_wrote_this").Eq(1))); len(none) != 0 {
+				t.Errorf("an unknown field matches %+v", none)
+			}
+		})
+	}
+}
+
+// Operations that read the results of others, in one round trip.
+func TestBatchWithReferences(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users", "orders", "notes")
+	mustRun(t, client, db, query.Insert("users",
+		map[string]any{"name": "Ada", "age": 37}, map[string]any{"name": "Bo", "age": 40}, map[string]any{"name": "Kim", "age": 12}))
+	mustRun(t, client, db, query.Insert("orders",
+		map[string]any{"user": "Ada", "sum": 10}, map[string]any{"user": "Kim", "sum": 20}, map[string]any{"user": "Bo", "sum": 30}))
+
+	results, err := client.Execute(patient(t), db, query.NewBatch().Transactional().
+		Add("adults", byName("users").Where(query.Field("age").Gte(18))).
+		Add("orders", query.From("orders").
+			Where(query.Field("user").In(query.Result("adults").Column(query.Field("name")))).
+			OrderBy(query.Field("sum").Asc())).
+		Add("note", query.Insert("notes", map[string]any{
+			"about": query.Result("adults").First().Field(query.Field("name")),
+			"first": query.Result("adults").First().Field(query.Identity()),
+		})).
+		Add("each", query.ForEach(query.Result("orders").Column(query.Field("sum")), "sum",
+			query.NewBatch().Add("copy", query.Insert("notes", map[string]any{"sum": query.Param("sum")})))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if results.Transaction == nil || results.Transaction.Status != "committed" {
+		t.Errorf("the transaction is %+v", results.Transaction)
+	}
+	orders, err := shamir.Decode[[]struct {
+		User string `shamir:"user"`
+		Sum  int    `shamir:"sum"`
+	}](results.Get("orders"))
+	if err != nil || len(orders) != 2 || orders[0].User != "Ada" || orders[1].Sum != 30 {
+		t.Errorf("the orders are %+v, %v", orders, err)
+	}
+	if turns := results.Get("each").Turns; len(turns) != 2 || len(turns[1].Get("copy").Rows) != 1 {
+		t.Errorf("the turns are %+v", turns)
+	}
+	notes := mustRun(t, client, db, query.From("notes").Where(query.Field("about").Eq("Ada"))).Rows
+	if len(notes) != 1 || notes[0].Fields["first"] != results.Get("adults").Rows[0].ID.String() {
+		t.Errorf("the note is %+v", notes)
+	}
+	if copies := mustRun(t, client, db, query.From("notes").Where(query.Field("sum").Gte(10))).Rows; len(copies) != 2 {
+		t.Errorf("the copies are %+v", copies)
+	}
+}
+
+func TestUpdateAndDeleteWithConditions(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, query.Insert("users",
+		map[string]any{"name": "Ada", "age": 37}, map[string]any{"name": "Bo", "age": 40}, map[string]any{"name": "Kim", "age": 12}))
+	bo := fetch[user](t, client, db, query.From("users").Where(query.Field("name").Eq("Bo")))
+
+	// The server has no condition on the record id: it takes the id by a request of its own,
+	// and a change needs a field that is the only one of its value.
+	mustRun(t, client, db, query.Update("users", map[string]any{"checked": true}, query.Field("age").Gte(18)))
+	mustRun(t, client, db, query.Update("users", map[string]any{"age": 41}, query.Field("name").Eq(bo.Name)))
+	mustRun(t, client, db, query.Delete("users", query.And(query.Field("age").Lt(18), query.Field("name").Eq("Kim"))))
+	mustRun(t, client, db, query.Delete("users", query.Field("name").Eq("nobody")))
+
+	var got []string
+	for _, row := range mustRun(t, client, db, byName("users")).Rows {
+		got = append(got, fmt.Sprintf("%v %v %v", row.Fields["name"], row.Fields["age"], row.Fields["checked"]))
+	}
+	if want := []string{"Ada 37 true", "Bo 41 true"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("got %q, want %q", got, want)
+	}
+	reply, err := client.Do(patient(t), query.GetRecordRequest(db, "main", "users", bo.ID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if same, err := shamir.Decode[user](reply); err != nil || same.Name != "Bo" || *same.Age != 41 {
+		t.Errorf("the record %v is %+v, %v", bo.ID, same, err)
+	}
+
+	// The second one does not hold, so nothing of both is left.
+	_, err = client.Execute(patient(t), db, query.NewBatch().Transactional().
+		Add("debit", query.Update("users", map[string]any{"age": 0}, query.Field("name").Eq("Ada"))).
+		Add("credit", query.Update("users", map[string]any{"age": 1}, query.Field("name").Eq("Ada")),
+			query.When(query.Result("debit").Count().Gt(1)), query.AbortOnSkip()))
+	wantRefusal(t, "a transaction whose condition does not hold", err, "skip_aborted", shamir.NotApplied)
+	if ada := fetch[user](t, client, db, query.From("users").Where(query.Field("name").Eq("Ada"))); *ada.Age != 37 {
+		t.Errorf("the transaction has left the age %d", *ada.Age)
+	}
+}
+
+// Another client drops a repository and makes it again, where the same numbers are other
+// fields. This one learns that from the refusal of the server and sends its write once more.
+func TestReplacedRepository(t *testing.T) {
+	client, other := openAdmin(t), openAdmin(t)
+	db := newDatabase(t, client)
+	newRepo(t, client, db, "temp", "items")
+	insert := func(client *shamir.Client, a, b string) {
+		mustRun(t, client, db, query.Insert("items", value.Object{{Name: a, Value: "for " + a}, {Name: b, Value: "for " + b}}).Repo("temp"))
+	}
+	insert(client, "a", "b")
+
+	mustRun(t, other, db, ddl.DropRepo("temp").Cascade().Confirm())
+	newRepo(t, other, db, "temp", "items")
+	insert(other, "b", "a")
+
+	insert(client, "a", "b")
+	for _, reader := range []*shamir.Client{client, other} {
+		rows := mustRun(t, reader, db, query.From("items").Repo("temp")).Rows
+		if len(rows) != 2 {
+			t.Errorf("read %+v", rows)
+		}
+		for _, row := range rows {
+			if want := map[string]any{"a": "for a", "b": "for b"}; !reflect.DeepEqual(row.Fields, want) {
+				t.Errorf("got %v, want %v", row.Fields, want)
+			}
+		}
+	}
+}
+
+func TestTwoUsersWithDifferentRights(t *testing.T) {
+	const password = "another correct horse battery"
+	owner := openAdmin(t)
+	db := newDatabase(t, owner, "secrets")
+	mustRun(t, owner, db, query.Insert("secrets", map[string]any{"text": "classified"}))
+	created, err := owner.Do(patient(t), admin.CreateScramUserRequest("go_bob", password).Confirm())
+	if err != nil || created.Kind != "user_created" || created.Members["name"] != "go_bob" {
+		t.Fatalf("the user is %+v, %v", created, err)
+	}
+
+	bob := openClient(t, "tls", "go_bob", password)
+	_, err = bob.Run(patient(t), db, query.From("secrets"))
+	wantRefusal(t, "a read without the right", err, shamir.ErrAccessDenied, shamir.NotApplied)
+	_, err = bob.Run(patient(t), db, query.Insert("secrets", map[string]any{"text": "mine"}))
+	wantRefusal(t, "a write without the right", err, shamir.ErrAccessDenied, shamir.NotApplied)
+	_, err = bob.Run(patient(t), "default", ddl.CreateDatabase("go_bobs"))
+	wantRefusal(t, "a database of somebody who is no administrator", err, shamir.ErrPermissionDenied, shamir.NotApplied)
+
+	for _, resource := range []admin.Resource{admin.Database(db), admin.Repo(db, "main"), admin.Table(db, "main", "secrets")} {
+		mustRun(t, owner, db, admin.Chmod(resource, 0o777).Confirm())
+	}
+	if rows := mustRun(t, bob, db, query.From("secrets")).Rows; len(rows) != 1 || rows[0].Fields["text"] != "classified" {
+		t.Errorf("bob reads %+v", rows)
+	}
+	mustRun(t, bob, db, query.Insert("secrets", map[string]any{"text": "mine"}))
+	if rows := mustRun(t, owner, db, query.From("secrets")).Rows; len(rows) != 2 {
+		t.Errorf("the owner reads %+v", rows)
+	}
+}
+
+// An operation that destroys something is refused without a confirmation. With one the
+// client makes the tag that the server wants.
+func TestDestructiveOperation(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "old")
+	mustRun(t, client, db, query.Insert("old", map[string]any{"n": 1}))
+	_, err := client.Run(patient(t), db, ddl.DropTable("old"))
+	wantRefusal(t, "a drop without a confirmation", err, shamir.ErrConfirmationRequired, shamir.NotApplied)
+	_, err = client.Do(patient(t), asText(db, `{"drop_table": "old", "repo": "main", "hmac": "`+strings.Repeat("0", 64)+`"}`))
+	wantRefusal(t, "a drop with a wrong tag", err, "hmac_mismatch", shamir.NotApplied)
+	if rows := mustRun(t, client, db, query.From("old")).Rows; len(rows) != 1 {
+		t.Errorf("the refused drops have left %+v", rows)
+	}
+
+	dropped := fetch[receipt.Change](t, client, db, ddl.DropTable("old").Confirm())
+	if dropped.Existed == nil || !*dropped.Existed || dropped.Rest["dropped_table"] != "old" {
+		t.Errorf("the receipt is %+v", dropped)
+	}
+	_, err = client.Run(patient(t), db, query.From("old"))
+	wantRefusal(t, "a read of the dropped table", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	// A second try of the same finds nothing, and may say so without an error.
+	if again := fetch[receipt.Change](t, client, db, ddl.DropTable("old").IfExists().Confirm()); again.Existed == nil || *again.Existed {
+		t.Errorf("the second receipt is %+v", again)
+	}
+}
+
+// asText is a request with one operation as somebody writes it who has no builder.
+func asText(db, operation string) shamir.NamedJSON {
+	return shamir.NamedJSON(`{"op": "execute", "query_version": 5, "db": "` + db + `", "batch": {"id": 1, "queries": {"a": ` + operation + `}}}`)
+}
+
+// The server says of some refusals only that they are one, and has the reason in its log. The
+// error of the client says so, and what the reason may be.
+func TestARefusalWithoutAReason(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	_, err := client.Run(patient(t), db, query.Insert("users", map[string]any{"$fn": 1}))
+	wantRefusal(t, "a field name that the builder knows", err, shamir.ErrInvalid, shamir.NotApplied)
+	_, err = client.Do(patient(t), asText(db, `{"insert_into": "users", "values": [{"$map": {"$fn": 1}}]}`))
+	wantRefusal(t, "the same as text", err, shamir.ErrValidation, shamir.NotApplied)
+	if err == nil || !strings.Contains(err.Error(), "a field name that the server keeps for itself") || !strings.Contains(err.Error(), "its log") {
+		t.Errorf("the error does not help: %v", err)
+	}
+}
+
+func TestLargeReply(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "files")
+	const count, size = 60, 100_000
+	content := func(i int) []byte { return bytes.Repeat([]byte{byte(i), 0xff}, size/2) }
+	records := make([]map[string]any, count)
+	for i := range records {
+		records[i] = map[string]any{"n": i, "content": content(i)}
+	}
+	mustRun(t, client, db, query.Insert("files", records...).Returning(query.Field("n")))
+	rows := mustRun(t, client, db, query.From("files").OrderBy(query.Field("n").Asc())).Rows
+	if len(rows) != count {
+		t.Fatalf("read %d records", len(rows))
+	}
+	for i, row := range rows {
+		if got, _ := row.Fields["content"].([]byte); row.Fields["n"] != int64(i) || !bytes.Equal(got, content(i)) {
+			t.Fatalf("the record %d has the number %v and %d bytes", i, row.Fields["n"], len(got))
+		}
+	}
+}
+
+// The end of a context ends the waiting. The work goes on in the server until somebody
+// cancels it there, by the number that the list of activities shows.
+func TestLongQueryThatIsCancelled(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "numbers")
+	const count = 10_000
+	records := make([]map[string]any, count)
+	for i := range records {
+		records[i] = map[string]any{"n": i, "text": "a text that no pattern matches"}
+	}
+	number := query.Field("n")
+	mustRun(t, client, db, query.Insert("numbers", records...).Returning(number))
+	// For each of the records all of them are read, and none is found. That takes far longer
+	// than the test looks at it, and the server ends it after 30 seconds. The list is a
+	// result, because one that is written here counts against query.MaxQueries.
+	turns := query.MaxIterations(count)
+	long := query.NewBatch().Limits(turns).
+		Add("numbers", query.From("numbers")).
+		Add("none", query.ForEach(query.Result("numbers").Column(number), "turn", query.NewBatch().Limits(turns).
+			Add("found", query.From("numbers").Where(
+				query.And(query.Field("text").Like("%nowhere%"), number.Eq(query.Param("turn")))))))
+	begin := func(ctx context.Context) <-chan error {
+		done := make(chan error, 1)
+		go func() {
+			_, err := client.Execute(ctx, db, long)
+			done <- err
+		}()
+		return done
+	}
+
+	// Far below the 500 requests a second that the server takes from a session.
+	const between = 20 * time.Millisecond
+	running := func() []receipt.Activity {
+		t.Helper()
+		return fetch[receipt.Activities](t, client, db, admin.ListActivity(admin.Own, admin.Requests)).Page.Rows
+	}
+	// nothing waits until the server works on nothing of this client.
+	nothing := func() {
+		t.Helper()
+		for end := time.Now().Add(patience); len(running()) > 0; time.Sleep(between) {
+			if time.Now().After(end) {
+				t.Fatal("the server still works on a request")
+			}
+		}
+	}
+	// begun gives the number of the query once the server works on it. A query that ends
+	// before that ends the test too.
+	begun := func(done <-chan error) uint64 {
+		t.Helper()
+		for {
+			if rows := running(); len(rows) > 0 {
+				return rows[0].Request
+			}
+			select {
+			case err := <-done:
+				t.Fatalf("the long query has ended before anybody saw it: %v", err)
+			case <-time.After(between):
+			}
+		}
+	}
+	cancel := func(request uint64) {
+		t.Helper()
+		if got := fetch[receipt.Cancelled](t, client, db, admin.CancelRequest(request)); got.Outcome != "cancelled" {
+			t.Errorf("the request %d is %q", request, got.Outcome)
+		}
+		nothing()
+	}
+
+	nothing()
+	ctx, leave := context.WithCancel(patient(t))
+	defer leave()
+	done := begin(ctx)
+	request := begun(done)
+	leave()
+	err := peer.Soon(t, "the end of the call", done)
+	wantRefusal(t, "a query that nobody waits for", err, shamir.ErrCanceled, shamir.NotApplied)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("the error does not say that the context has ended: %v", err)
+	}
+	if rows := running(); len(rows) != 1 || rows[0].Request != request {
+		t.Errorf("the server works on %+v, want the request %d", rows, request)
+	}
+	cancel(request)
+
+	done = begin(patient(t))
+	cancel(begun(done))
+	wantRefusal(t, "a query that an operator has cancelled", peer.Soon(t, "the answer to the cancelled query", done), "cancelled", shamir.NotApplied)
+
+	// The connection is good for the next request.
+	if rows := mustRun(t, client, db, query.From("numbers").Limit(1)).Rows; len(rows) != 1 {
+		t.Errorf("read %+v", rows)
+	}
+}

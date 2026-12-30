@@ -17,6 +17,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 // Numbers of replies in wire-dictionary.json.
@@ -48,7 +49,7 @@ func patient(t testing.TB) context.Context {
 }
 
 func withPassword(password string) link.Password {
-	return link.Password{Account: admin, Secret: crypto.NewSecret([]byte(password))}
+	return link.Password{Account: superuser, Secret: crypto.NewSecret([]byte(password))}
 }
 
 func mustOpen(t testing.TB, c link.Config, with link.Credentials) *link.Link {
@@ -166,7 +167,7 @@ func mustState(t testing.TB, l *link.Link) *login.ResumeState {
 func TestPasswordLogin(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, c link.Config) {
 		l := mustOpen(t, c, withPassword(adminPassword))
-		if s := l.Session(); s.Account() != admin || s.QueryVersion() != login.QueryVersion {
+		if s := l.Session(); s.Account() != superuser || s.QueryVersion() != login.QueryVersion {
 			t.Errorf("the session is %v, version %d", s, s.QueryVersion())
 		}
 		mustPing(t, l)
@@ -228,7 +229,7 @@ func TestKeyLogin(t *testing.T) {
 		id := member[string](t, added, 0)
 		logOut(t, l)
 
-		l = mustOpen(t, c, link.Key{Account: admin, ID: id, Signer: key})
+		l = mustOpen(t, c, link.Key{Account: superuser, ID: id, Signer: key})
 		mustPing(t, l)
 		// The session of a key is continued like any other.
 		state := mustState(t, l)
@@ -243,7 +244,7 @@ func TestKeyLogin(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = link.Open(patient(t), c, link.Key{Account: admin, ID: id, Signer: other})
+		_, err = link.Open(patient(t), c, link.Key{Account: superuser, ID: id, Signer: other})
 		wantFault(t, "another key", err, fault.ErrLoginRefused)
 	})
 }
@@ -331,7 +332,7 @@ func TestReconnectAfterACut(t *testing.T) {
 		}
 		mustPing(t, l)
 		relay.cut()
-		<-l.Over()
+		peer.Soon(t, "the end of the connection", l.Over())
 		next, err := k.Link(patient(t))
 		if err != nil {
 			t.Fatal(err)

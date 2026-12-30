@@ -60,7 +60,7 @@ const (
 	notFinite   = "NaN and the infinities have no form in a request"
 	noMap       = "a map is no value here: only a record that is written holds maps"
 	noCopy      = "a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result"
-	noIdentity  = "the server has no filter on the record id"
+	noIdentity  = "the server has no filter on the record id: GetRecordRequest reads a record by it, and to change or delete one ask for a field of its own"
 	noDecimal   = `a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64 if the field holds numbers`
 	noWide      = "an integer outside of int64 has no order here, because it is compared as text and finds no smaller number: compare with an int64 or a float64"
 	noList      = "a list is equal to nothing on the server: ask with In, ContainsAny or ContainsAll for its items"
@@ -68,6 +68,7 @@ const (
 	noPlain     = "the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`"
 	noReturn    = "only Insert gives the record id back; here the server would leave it out: read it before"
 	noID        = "the record id is given by the server and cannot be written or used as a key"
+	noWord      = "the server takes no new record with a field of this name, which is a word of its expressions"
 	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
 	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
 	noFolder    = "the functions of the server itself have a folder, such as datetime/now; a stored function is called by Call"
@@ -201,12 +202,18 @@ func TestRefusedComparisons(t *testing.T) {
 		{"rows in a condition on groups",
 			of(query.NewBatch().Add("keep", users).Add("a", users.GroupBy(age).Having(age.Ne(keep)))), `operation "a": Having: field "age": Ne: Result "keep"`, noRows},
 		{"rows in a stored choice",
-			of(query.NewBatch().Add("keep", users).Add("a", query.Insert("users", map[string]any{"$fn": 1, "x": []any{query.Cond(query.Literal(1).Eq(keep), 1, 2)}}))),
-			`operation "a": record 0: "x": item 0: Cond: condition: Eq: right: Result "keep"`, noRows},
+			of(query.NewBatch().Add("keep", users).Add("a", query.Insert("users", map[string]any{"$i64": []any{query.Cond(query.Literal(1).Eq(keep), 1, 2)}}))),
+			`operation "a": record 0: "$i64": item 0: Cond: condition: Eq: right: Result "keep"`, noRows},
 		{"rows in a column", of(query.NewBatch().Add("keep", users).Add("a", users.Select(query.Fn("a/f", query.Apply(query.OpEq, keep, 1))))),
 			`operation "a": Select: column 0: Fn "a/f": argument 0: Apply "eq": argument 0: Result "keep"`, noRows},
 		{"insert with a record id", in(query.Insert("users", ada, ordered("_id", "x"))), `operation "a": record 1: "_id"`, noID},
 		{"insert with a record id beside a word of the server", in(query.Insert("users", map[string]any{"_id": "x", "$fn": 1})), `operation "a": record 0: "_id"`, noID},
+		{"insert with a word of the server", in(query.Insert("users", ada, ordered("n", 1, "$fn", 1))), `operation "a": record 1: "$fn"`, noWord},
+		{"insert with such a word alone", inserted(map[string]any{"$event": 1}), `operation "a": record 0: "body": "$event"`, noWord},
+		{"insert with a word that reads like a field", inserted(ordered("$ref", "x", "n", 1)), `operation "a": record 0: "body": "$ref"`, noWord},
+		{"insert with a word deep inside", inserted([]any{1, map[string]any{"at": []any{map[string]any{"$cond": 1}}}}),
+			`operation "a": record 0: "body": item 1: "at": item 0: "$cond"`, noWord},
+		{"insert with a word in a constant", inserted(query.Literal(map[string]any{"$query": "x"})), `operation "a": record 0: "body": "$query"`, noWord},
 		{"update of the record id", in(query.UpdateAll("users", ordered("_id", 1))), `operation "a": changes: "_id"`, noID},
 		{"upsert by the record id", in(query.Upsert("users", map[string]any{"_id": "x"}, ada)), `operation "a": key: "_id"`, noID},
 		{"upsert with a record id", in(query.Upsert("users", ada, map[string]any{"_id": "x"})), `operation "a": record: "_id"`, noID},

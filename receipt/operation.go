@@ -1,0 +1,233 @@
+package receipt
+
+// BackupStarted is the answer of StartBackup.
+type BackupStarted struct {
+	Kind    string `shamir:"op_kind"`
+	Payload struct {
+		ID          string `shamir:"backup_id"`
+		Destination string `shamir:"destination"`
+	} `shamir:"payload"`
+}
+
+// BackupState is the answer of BackupStatus.
+type BackupState struct {
+	Kind    string `shamir:"op_kind"`
+	Payload Backup `shamir:"payload"`
+}
+
+// Backup is the last backup of the server, or the one at work. The times are nanoseconds
+// since 1970 as texts.
+type Backup struct {
+	ID                 string          `shamir:"backup_id"`
+	Destination        string          `shamir:"destination"`
+	Directory          string          `shamir:"dest_dir,nullzero"`
+	StartedAt          string          `shamir:"started_at_unix_ns"`
+	Running            bool            `shamir:"running"`
+	CancelRequested    bool            `shamir:"cancel_requested"`
+	Stage              string          `shamir:"stage"`
+	Progress           BackupProgress  `shamir:"progress"`
+	ExcludedRepos      []string        `shamir:"excluded_repos"`
+	ReposInSnapshot    uint64          `shamir:"repos_in_snapshot"`
+	ReposCreatedDuring uint64          `shamir:"repos_created_during"`
+	LastError          string          `shamir:"last_error,nullzero"`
+	Schedule           *BackupSchedule `shamir:"schedule"`
+}
+
+// BackupProgress is how far a backup is.
+type BackupProgress struct {
+	Stage       string       `shamir:"stage"`
+	FailedStage string       `shamir:"failed_stage,nullzero"`
+	StartedAt   string       `shamir:"started_at_unix_ns"`
+	Repos       []BackupRepo `shamir:"per_repo"`
+	LastError   string       `shamir:"last_error,nullzero"`
+}
+
+// BackupRepo is what a backup has done for one repository.
+type BackupRepo struct {
+	Repo        string `shamir:"repo"`
+	BytesHashed uint64 `shamir:"bytes_hashed"`
+	FilesHashed uint64 `shamir:"files_hashed"`
+}
+
+// BackupSchedule is what the server does by itself.
+type BackupSchedule struct {
+	Enabled         bool             `shamir:"enabled"`
+	IntervalSeconds uint64           `shamir:"interval_seconds"`
+	Window          string           `shamir:"window,nullzero"`
+	KeepLast        uint64           `shamir:"keep_last"`
+	RunOnStart      bool             `shamir:"run_on_start"`
+	NextRun         string           `shamir:"next_run_unix_ns,nullzero"`
+	LastRun         *ScheduledBackup `shamir:"last_run"`
+	Runs            BackupRuns       `shamir:"runs"`
+}
+
+// ScheduledBackup is the last backup of a schedule.
+type ScheduledBackup struct {
+	StartedAt string `shamir:"started_at_unix_ns"`
+	Result    string `shamir:"result"`
+	Stage     string `shamir:"stage"`
+	Reason    string `shamir:"reason,nullzero"`
+}
+
+// BackupRuns counts what a schedule has done.
+type BackupRuns struct {
+	Started          uint64 `shamir:"scheduled_started"`
+	SkippedBusy      uint64 `shamir:"scheduled_skipped_busy"`
+	SkippedWindow    uint64 `shamir:"scheduled_skipped_window"`
+	Failed           uint64 `shamir:"scheduled_failed"`
+	Completed        uint64 `shamir:"scheduled_completed"`
+	FailureStreak    uint64 `shamir:"failure_streak"`
+	RetentionDeleted uint64 `shamir:"retention_deleted"`
+	RetentionFailed  uint64 `shamir:"retention_failed"`
+}
+
+// BackupCancelled is the answer of CancelBackup.
+type BackupCancelled struct {
+	Kind    string `shamir:"op_kind"`
+	Payload struct {
+		Cancelled bool `shamir:"cancelled"`
+	} `shamir:"payload"`
+}
+
+// ExportStarted is the answer of StartExport.
+type ExportStarted struct {
+	ID string `shamir:"export_id"`
+}
+
+// Export is the answer of ExportStatus. Failure says why the phase is "failed".
+type Export struct {
+	ID       string `shamir:"export_id"`
+	Phase    string `shamir:"phase"`
+	Sections uint64 `shamir:"sections"`
+	Items    uint64 `shamir:"items"`
+	Bytes    uint64 `shamir:"bytes"`
+	Artifact string `shamir:"artifact_name,nullzero"`
+	Failure  string `shamir:"failure,nullzero"`
+}
+
+// ExportCancelled is the answer of CancelExport.
+type ExportCancelled struct {
+	Cancelled bool `shamir:"cancelled"`
+}
+
+// Cancelled is the answer of CancelRequest, CancelTx and CancelCursorAdmin: "cancelled",
+// "already_finished", "already_committing" or "not_cancellable".
+type Cancelled struct {
+	Outcome string `shamir:"outcome"`
+}
+
+// Activities is the answer of ListActivity.
+type Activities struct {
+	Page struct {
+		Rows []Activity `shamir:"rows"`
+		// Continuation is what the next page is asked with, empty after the last one.
+		Continuation string `shamir:"continuation"`
+	} `shamir:"page"`
+}
+
+// Activity is a session, a request, a transaction or a cursor, which Kind says. The members
+// of the other kinds are zero.
+type Activity struct {
+	Kind string `shamir:"kind"`
+	User string `shamir:"user"`
+	// Session is the number of the session, for KickSessionRequest.
+	Session          *uint64 `shamir:"session_handle"`
+	Transport        string  `shamir:"transport"`
+	CreatedAt        uint64  `shamir:"created_at_ns"`
+	IdleNanos        uint64  `shamir:"idle_ns"`
+	OpenTransactions uint64  `shamir:"open_transactions"`
+	OpenCursors      uint64  `shamir:"open_cursors"`
+	// Request, Transaction and Cursor are what the operations that cancel them take.
+	Request       uint64 `shamir:"request_exec_id"`
+	Database      string `shamir:"db"`
+	Operation     string `shamir:"op_kind"`
+	State         string `shamir:"state"`
+	ElapsedNanos  uint64 `shamir:"elapsed_ns"`
+	Transaction   uint64 `shamir:"tx_handle"`
+	Cursor        uint64 `shamir:"cursor_id"`
+	Table         string `shamir:"table"`
+	PinnedVersion uint64 `shamir:"pinned_version"`
+	OpenNanos     uint64 `shamir:"open_ns"`
+}
+
+// Shapes is the answer of ListShapeStats.
+type Shapes struct {
+	Page struct {
+		Rows      []Shape `shamir:"rows"`
+		Other     Cost    `shamir:"other"`
+		Tracked   uint32  `shamir:"tracked"`
+		Truncated bool    `shamir:"truncated"`
+	} `shamir:"page"`
+}
+
+// Shape is what the queries of one form have cost.
+type Shape struct {
+	Shape string `shamir:"shape_hex"`
+	Cost
+}
+
+// Cost counts executions.
+type Cost struct {
+	Executions uint64 `shamir:"executions"`
+	TotalNanos uint64 `shamir:"total_nanos"`
+	Errors     uint64 `shamir:"errors"`
+}
+
+// Status is the reply to StatusRequest.
+type Status struct {
+	Status struct {
+		ServerVersion string              `shamir:"server_version"`
+		FormatEpoch   uint64              `shamir:"format_epoch"`
+		StampOutcome  string              `shamir:"stamp_outcome"`
+		UptimeMillis  uint64              `shamir:"uptime_ms"`
+		Role          string              `shamir:"role"`
+		NodeID        string              `shamir:"node_id,nullzero"`
+		Replication   []ReplicationStatus `shamir:"replication"`
+		Repositories  []RepoStatus        `shamir:"repositories"`
+	} `shamir:"status"`
+}
+
+// ReplicationStatus is how far a repository of a replica is.
+type ReplicationStatus struct {
+	Database          string  `shamir:"db"`
+	Repo              string  `shamir:"repo"`
+	GapVersionsMerged uint64  `shamir:"gap_versions_merged"`
+	Age               *uint64 `shamir:"age"`
+	ReceiptAgeNanos   *uint64 `shamir:"receipt_age_ns"`
+}
+
+// RepoStatus is the state of a repository.
+type RepoStatus struct {
+	Database  string      `shamir:"db"`
+	Repo      string      `shamir:"repo"`
+	Effective Durability  `shamir:"effective"`
+	Stored    *Durability `shamir:"stored"`
+	WAL       WALStatus   `shamir:"wal"`
+}
+
+// WALStatus is the state of the journal that writes go to first.
+type WALStatus struct {
+	InMemory            bool    `shamir:"backend_mem"`
+	Watermark           uint64  `shamir:"watermark_w"`
+	RecoverableThrough  uint64  `shamir:"recoverable_through"`
+	PendingVersions     uint64  `shamir:"pending_versions"`
+	FirstPendingVersion *uint64 `shamir:"first_pending_version"`
+	FirstPendingAge     *uint64 `shamir:"first_pending_age_ns"`
+	SyncCalls           uint64  `shamir:"sync_now_calls"`
+	SyncRounds          uint64  `shamir:"sync_rounds"`
+	SyncCoalesced       uint64  `shamir:"sync_coalesced"`
+	SyncErrors          uint64  `shamir:"sync_errors"`
+	SyncNanos           uint64  `shamir:"sync_duration_ns"`
+}
+
+// IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the
+// server does not know, for example because it is long done.
+type IndexWork struct {
+	Status *struct {
+		ID string `shamir:"op_id"`
+		// Kind and State are a word, or an object of one word with what belongs to it:
+		// "in_progress", {"succeeded": {"completed_at": ...}}, {"failed": {"fault": ...}}.
+		Kind  any `shamir:"kind"`
+		State any `shamir:"state"`
+	} `shamir:"status"`
+}

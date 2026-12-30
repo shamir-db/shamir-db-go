@@ -119,6 +119,12 @@ func Register[Public any](refuse Refusal, body func(Public) Request) {
 	}
 }
 
+// IsRegistered reports whether Lower knows the type of a request.
+func IsRegistered(request any) bool {
+	_, known := lowerings[reflect.TypeOf(request)]
+	return known
+}
+
 // Lower gives the client what it sends for a request of any public package.
 func Lower(request any) (*named.Request, error) {
 	lower, known := lowerings[reflect.TypeOf(request)]

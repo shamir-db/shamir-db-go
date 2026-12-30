@@ -40,11 +40,29 @@ func Write(root any) ([]byte, error) {
 	return w.text, nil
 }
 
-type writer struct{ text []byte }
+// WriteWithin gives the JSON text of a tree that this module has made of a reply. It bounds
+// the text only, while it is written, and judges nothing.
+func WriteWithin(root any, limit int) ([]byte, error) {
+	w := writer{limit: limit}
+	w.value(root)
+	if len(w.text) > limit {
+		return nil, steps(nil).fail(KindLimit, fmt.Sprintf("the named reply is larger than %d bytes", limit))
+	}
+	return w.text, nil
+}
+
+type writer struct {
+	text []byte
+	// limit, if it is not zero, stops the writing: the text is refused then.
+	limit int
+}
 
 func (w *writer) raw(text string) { w.text = append(w.text, text...) }
 
 func (w *writer) value(node any) {
+	if w.limit > 0 && len(w.text) > w.limit {
+		return
+	}
 	switch node := node.(type) {
 	case nil:
 		w.raw("null")

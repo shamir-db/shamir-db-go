@@ -28,8 +28,10 @@ type Link struct {
 	resumed bool
 	config  Config
 
-	// slots has one element for every request the server may be working on.
-	slots chan struct{}
+	// slots has one element for every request the server may be working on. kept is one
+	// more place, for a ping or a logout: a link full of long requests is alive and can be
+	// left all the same.
+	slots, kept chan struct{}
 	// queue is not buffered: what it took, the writer has.
 	queue chan *request
 	// over is closed when the link takes no more requests, gone when its goroutines
@@ -38,6 +40,8 @@ type Link struct {
 	gone chan struct{}
 	// wrote is closed when the writer has left.
 	wrote chan struct{}
+	// late counts those who hear a reply that nobody waits for.
+	late sync.WaitGroup
 
 	// sessionOver says that the session has ended with the link.
 	sessionOver atomic.Bool
@@ -58,6 +62,8 @@ type request struct {
 	id    uint32
 	body  []byte
 	reply chan reply
+	// place is where it stands, slots or kept.
+	place chan struct{}
 }
 
 type reply struct {
@@ -104,7 +110,7 @@ var ErrClosed error = fault.New(fault.Local, CodeClosed, "", "the connection was
 func start(c Config, ch channel.Channel, session *login.Session, resumed bool) *Link {
 	l := &Link{
 		channel: ch, session: session, resumed: resumed, config: c,
-		slots: make(chan struct{}, c.InFlight), queue: make(chan *request),
+		slots: make(chan struct{}, c.InFlight-1), kept: make(chan struct{}, 1), queue: make(chan *request),
 		over: make(chan struct{}), gone: make(chan struct{}), wrote: make(chan struct{}),
 		waiting: map[uint32]*request{},
 	}
@@ -165,6 +171,23 @@ func (l *Link) Err() error {
 // reply comes or the link ends: when the server answers none of them, a link full
 // of such requests takes no other, and only Close helps.
 func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
+	return l.do(ctx, l.slots, body, nil)
+}
+
+// DoLate is Do for a request whose reply matters also when nobody waits for it any more:
+// late gets it then, on a goroutine of its own, unless the link has ended before. late must
+// not call Close, LogOut or EndSession of l.
+func (l *Link) DoLate(ctx context.Context, body []byte, late func(reply []byte)) ([]byte, error) {
+	return l.do(ctx, l.slots, body, late)
+}
+
+// Ping is Do for a request that the server answers at once. It has a place of its own, so
+// only a ping without an answer keeps it waiting.
+func (l *Link) Ping(ctx context.Context, body []byte) ([]byte, error) {
+	return l.do(ctx, l.kept, body, nil)
+}
+
+func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, late func(reply []byte)) ([]byte, error) {
 	given := false
 	defer func() {
 		if !given {
@@ -175,14 +198,15 @@ func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
 		return nil, notApplied(canceled(err))
 	}
 	select {
-	case l.slots <- struct{}{}:
+	case place <- struct{}{}:
 	case <-l.over:
 		return nil, notApplied(l.Err())
 	case <-ctx.Done():
 		return nil, notApplied(canceled(ctx.Err()))
 	}
-	r, err := l.register(body)
+	r, err := l.register(body, place)
 	if err != nil {
+		<-place
 		return nil, notApplied(err)
 	}
 	select {
@@ -205,12 +229,29 @@ func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
 	case got := <-r.reply:
 		return got.body, got.err
 	default:
-		return nil, &RequestError{Outcome: Unknown, Err: canceled(ctx.Err())}
 	}
+	if late != nil {
+		l.hearLate(r, late)
+	}
+	return nil, &RequestError{Outcome: Unknown, Err: canceled(ctx.Err())}
+}
+
+func (l *Link) hearLate(r *request, late func(reply []byte)) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.err != nil {
+		// What the reply grants ends with the session.
+		return
+	}
+	l.late.Go(func() {
+		if got := <-r.reply; got.err == nil {
+			late(got.body)
+		}
+	})
 }
 
 // register gives the request a number that no other one has.
-func (l *Link) register(body []byte) (*request, error) {
+func (l *Link) register(body []byte, place chan struct{}) (*request, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
@@ -222,7 +263,7 @@ func (l *Link) register(body []byte) (*request, error) {
 			break
 		}
 	}
-	r := &request{id: l.lastID, body: body, reply: make(chan reply, 1)}
+	r := &request{id: l.lastID, body: body, reply: make(chan reply, 1), place: place}
 	l.waiting[r.id] = r
 	return r, nil
 }
@@ -243,7 +284,7 @@ func (l *Link) take(id uint32) *request {
 	r := l.waiting[id]
 	if r != nil {
 		delete(l.waiting, id)
-		<-l.slots
+		<-r.place
 	}
 	return r
 }
@@ -253,6 +294,7 @@ func (l *Link) take(id uint32) *request {
 func (l *Link) Close() {
 	l.end(ErrClosed)
 	<-l.gone
+	l.late.Wait()
 }
 
 // EndSession is Close after a logout or a password change: the session is over,
@@ -270,7 +312,7 @@ func (l *Link) EndSession() {
 func (l *Link) LogOut(ctx context.Context) error {
 	body, err := frame.LogoutRequest()
 	if err == nil {
-		_, err = l.Do(ctx, body)
+		_, err = l.do(ctx, l.kept, body, nil)
 	}
 	l.EndSession()
 	return err

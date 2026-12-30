@@ -16,6 +16,7 @@ package wire
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"sync"
 
@@ -189,6 +190,42 @@ func DecodeType(typeName string, body []byte) (any, error) {
 // QueryResult, whose type depends on the operation, or the changes of a replication. It
 // is tolerant like the reply. The tree is changed in place.
 func ReadTree(typeName string, tree any) (any, error) { return walk(typeName, tree, true, true) }
+
+// maxPassed bounds what a Reader remembers.
+const maxPassed = 32
+
+// Reader is ReadTree for the trees of one reply that remembers what it passed over. The
+// zero Reader is ready.
+type Reader struct {
+	passed []string
+}
+
+// Read reads a tree that was decoded before; it is changed in place. A row that is packed
+// as bytes becomes a msgpack.Packed, whose Value is the map of its fields.
+func (r *Reader) Read(typeName string, tree any) (any, error) {
+	c, ref, err := find(typeName)
+	if err != nil {
+		return nil, err
+	}
+	tree, err = walker{codec: c, owned: true, tolerant: true, passed: r}.value(ref, tree, 1)
+	if err != nil {
+		return nil, within(err, typeName)
+	}
+	return tree, nil
+}
+
+// Passed are the members of a newer server that this module does not know, each once by its
+// type and number: `QueryResult 11`. There are 32 at most.
+func (r *Reader) Passed() []string { return r.passed }
+
+func (r *Reader) over(owner string, number uint64) {
+	if r == nil || len(r.passed) == maxPassed {
+		return
+	}
+	if name := fmt.Sprintf("%s %d", owner, number); !slices.Contains(r.passed, name) {
+		r.passed = append(r.passed, name)
+	}
+}
 
 // DecodeRecord reads a record as it is stored: a change of `changes_since` or of a
 // replication, or a whole row. The server passes on the bytes that some client has

@@ -96,7 +96,7 @@ func mustCut(t testing.TB, l *link.Link) {
 	t.Helper()
 	_, err := l.Do(patient(t), []byte("cut"))
 	wantOutcome(t, "the request that is cut", err, link.Unknown, fault.ErrTransport)
-	<-l.Over()
+	peer.Soon(t, "the end of the link", l.Over())
 }
 
 // wantEvents gives the server the time to note what the client did not wait for.
@@ -442,7 +442,7 @@ func TestKeeperTakesNewCredentials(t *testing.T) {
 		if err := k.SetCredentials(withPassword(peer.Password)); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-results; err != nil {
+		if err := peer.Soon(t, "the link", results); err != nil {
 			t.Errorf("a refusal of the old password for the new one: %v", err)
 		}
 		wantEvents(t, server, "password refused", "password")
@@ -480,7 +480,7 @@ func TestKeeperLeavesALinkAtWork(t *testing.T) {
 				return nil
 			case "another":
 				err := s.Refuse(r.ID, "session_invalidated")
-				<-release
+				peer.Held(release)
 				return errors.Join(err, s.Reply(first, []byte("changed")))
 			}
 			return peer.Echo(s, r)
@@ -497,7 +497,7 @@ func TestKeeperLeavesALinkAtWork(t *testing.T) {
 			}
 			answers <- err
 		}()
-		<-arrived
+		peer.Soon(t, "the request of the old link", arrived)
 		_, err := old.Do(patient(t), []byte("another"))
 		wantOutcome(t, "the request that is refused", err, link.NotApplied, fault.ErrRefused)
 		next := mustLink(t, k)
@@ -511,10 +511,10 @@ func TestKeeperLeavesALinkAtWork(t *testing.T) {
 		default:
 		}
 		answer()
-		if err := <-answers; err != nil {
+		if err := peer.Soon(t, "the last answer of the old link", answers); err != nil {
 			t.Errorf("the last answer of the old link: %v", err)
 		}
-		<-old.Gone()
+		peer.Soon(t, "the end of the old link", old.Gone())
 		wantEvents(t, server, "key", "key")
 	})
 }
@@ -557,7 +557,7 @@ func TestKeeperIsClosed(t *testing.T) {
 			_, err := k.Link(context.Background())
 			results <- err
 		}()
-		<-sleeping
+		peer.Soon(t, "the pause before the next try", sleeping)
 		// A caller with little time hears what happened so far, and the opening goes on.
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -566,7 +566,7 @@ func TestKeeperIsClosed(t *testing.T) {
 			t.Errorf("the cause is lost: %v", err)
 		}
 		k.Close()
-		if err := <-results; !errors.Is(err, link.ErrClosed) {
+		if err := peer.Soon(t, "the answer to the caller", results); !errors.Is(err, link.ErrClosed) {
 			t.Errorf("a caller during the close: %v", err)
 		}
 		if _, err := k.Link(patient(t)); !errors.Is(err, link.ErrClosed) {
@@ -595,11 +595,11 @@ func TestKeeperIsClosed(t *testing.T) {
 			_, err := k.Link(context.Background())
 			results <- err
 		}()
-		<-arrived
+		peer.Soon(t, "the login", arrived)
 		k.Close()
-		if err := <-results; !errors.Is(err, link.ErrClosed) {
+		if err := peer.Soon(t, "the answer to the caller", results); !errors.Is(err, link.ErrClosed) {
 			t.Errorf("a caller during the close: %v", err)
 		}
-		<-done
+		peer.Soon(t, "the end of the listener", done)
 	})
 }

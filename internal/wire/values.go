@@ -71,6 +71,10 @@ func packedRule(form document, decode func([]byte) (any, error)) rule {
 		if _, ok := row.(msgpack.Map); !ok {
 			return nil, refuse("a row is a map of fields, not %s", kindOf(row))
 		}
+		if w.passed != nil {
+			// Whoever asked for the reply goes on with the row and does not decode it again.
+			value = msgpack.Packed{Value: row}
+		}
 		return value, w.document(form, row, depth, 0)
 	}
 }
