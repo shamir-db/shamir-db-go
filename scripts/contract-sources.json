@@ -1,0 +1,11 @@
+{
+  "repository": "https://github.com/shamir-db/shamir-db",
+  "files": [
+    "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json",
+    "docs/guide-docs/client-server-protocol-spec/future-replies.txt",
+    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
+  ],
+  "globs": [
+    "crates/net/shamir-connect/test-vectors/*.json"
+  ]
+}

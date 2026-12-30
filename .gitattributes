@@ -1,1 +1,5 @@
 * text=auto eol=lf
+
+# Contract snapshots are exact byte copies of committed server git blobs.
+# Do not normalize JSON/text line endings or otherwise rewrite their bytes.
+testdata/contract/** -text
