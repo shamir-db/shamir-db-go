@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -59,7 +60,10 @@ func TestATransactionThatIsForgotten(t *testing.T) {
 					t.Error("an empty place was taken from somebody")
 				}
 				if test.meanwhile != nil {
-					go test.meanwhile(first)
+					// A bubble may not end before all in it have ended.
+					var work sync.WaitGroup
+					defer work.Wait()
+					work.Go(func() { test.meanwhile(first) })
 					synctest.Wait()
 				}
 				began := time.Now()
