@@ -5,9 +5,11 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
@@ -447,6 +449,43 @@ func TestKeeperTakesNewCredentials(t *testing.T) {
 		}
 		wantEvents(t, server, "password refused", "password")
 	})
+}
+
+// heldSigner signs when the test says so.
+type heldSigner struct {
+	credential.Signer
+	asked, release chan struct{}
+}
+
+func (s heldSigner) Sign(ctx context.Context, message []byte) ([]byte, error) {
+	s.asked <- struct{}{}
+	peer.Held(s.release)
+	return s.Signer.Sign(ctx, message)
+}
+
+// TestKeeperClearsFormerCredentials at once, or when the login that uses them is over.
+func TestKeeperClearsFormerCredentials(t *testing.T) {
+	server, c := served(t, address.TLS, nil)
+	k, _ := kept(t, server, c, 0)
+	var cleared atomic.Int32
+	former := func() { cleared.Add(1) }
+	signer := heldSigner{server.Signer(), make(chan struct{}, 1), make(chan struct{})}
+	if err := k.SetCredentials(link.Key{Account: peer.Account, ID: peer.KeyID, Signer: signer}, former); err != nil || cleared.Load() != 1 {
+		t.Errorf("without a login %d were cleared, %v", cleared.Load(), err)
+	}
+	results := make(chan error, 1)
+	go func() {
+		_, err := k.Link(patient(t))
+		results <- err
+	}()
+	peer.Soon(t, "the login", signer.asked)
+	if err := k.SetCredentials(withPassword(peer.Password), former); err != nil || cleared.Load() != 1 {
+		t.Errorf("during a login %d were cleared, %v", cleared.Load(), err)
+	}
+	close(signer.release)
+	if err := peer.Soon(t, "the link", results); err != nil || cleared.Load() != 2 {
+		t.Errorf("after the login %d were cleared, %v", cleared.Load(), err)
+	}
 }
 
 // TestKeeperAfterARotation: the password was accepted, so it is sent again as soon

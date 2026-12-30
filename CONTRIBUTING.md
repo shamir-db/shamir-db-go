@@ -105,11 +105,30 @@ that comes when nobody waits for it any more may have opened something on the se
 carrier ends it then (`exchange.DoLate`, `Exchange.Subscribe`). The events of a subscription
 are named by `naming.Pushes`, the plan of the request that has made it.
 
+The change of the password (`account.go`) has secrets in its two requests, so the session
+layer writes them for one link and `Client.tell` sends them there; neither of them becomes text
+or passes `Client.Do`. A request that ends its own session, this one or a logout, goes by
+`Exchange.DoEnding`: the server reads nothing after it, so the link takes no further request
+once the reply has come. The requests of the list `aboutAccounts` may end it, and their reply
+does not say so: they go by `Exchange.DoDoubting`, and the link holds everything else back until
+a ping has told. A new request about accounts belongs into that list when the server calls
+`fence_after_write` or `SessionCut::end` for it. `Exchange.Try` makes a login beside the session,
+only to learn whether a password is in effect.
+
+The server tells no client when a long job has ended; everything that waits for one goes through
+`shamir.Wait` (`wait.go`). A wait must not trust that a job writes its end: when nothing is at
+work any more, it says so. The runner of the migrations (`migrate/up.go`) waits in the same way;
+it decides after each question to the journal what comes next, and trusts no answer to an
+`Apply` alone. Package `migration` only builds, and a test there keeps the client out of all
+packages that do.
+
 `tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json`,
 read from the contract copy when that has the file and from `testdata` until then. Another
 answer of the server needs a row there, and a type in package `receipt` with a field for
-each of its members. The tests of `tests/transport/client` run the client against a server
-within the test; what only a real server can show is in `tests/live`.
+each of its members. The tests of `tests/transport/client`, and those of the account, of the
+waiting and of the migrations beside their code, run the client against a server within the
+test (`tests/transport/peer`): `peer.Tree` reads a request and `peer.Numeric` writes a reply by
+the names of the wire tables. What only a real server can show is in `tests/live`.
 
 ## Builders of requests
 
@@ -141,6 +160,58 @@ A case of `tests/query` and of `tests/ddl` has the name that the same request ha
 names every operation, variant and member of the package's scope that no case uses. A
 case that only shows a form which the server refuses is marked with the reason. `notBuilt`
 has the rows of `named_vectors.json` that the builders cannot make, with the reason.
+
+## Compared with the TypeScript client
+
+Every public method of `ShamirClient` in `shamir-client-ts`, and what a Go program does. A method
+of its own has only what does something itself: it holds secrets, takes several steps, waits, or
+clears up an unknown outcome. Everything else is a request for `Client.Do`, or an operation for
+`Run` and `Fetch`.
+
+| TypeScript | Go |
+|---|---|
+| `connect`, `connectLocal`, `connectWithKey` | `Open` with `Password` or `Key` |
+| `ping`, `setKeepalive` | `Ping`, `Limits.Quiet` |
+| `execute`, `executeWithTouch`, `executeWithReceipts`, `Db.run`, `Db.rows` | `Execute`, `Run`, `Fetch`; the commit is `Result.Transaction` |
+| `Db.query`, `Db.withRepo`, `Db.batch`, `Db.drop*` | packages `query` and `ddl` |
+| `txBegin`, `txExecute`, `txCommit`, `txRollback`, `Db.tx` | `Begin`, `Tx`, `Transact` |
+| `waitForVisibility` | `WaitVisible` |
+| `changesSince` | `ChangesSince` |
+| `streamCursor`, `probeCursorOp`, `Db.cursor` | `Cursor`, `Rows` |
+| `subscriptions`, `pushNamer`, `Db.runLive` | `Subscribe` |
+| `getRecord` | `Do(query.GetRecordRequest(...))` |
+| `operatorStatus`, `repl` | `Do(admin.StatusRequest())`, `Do(admin.ReplHelloRequest(...))`, `Do(admin.ReplPullRequest(...))` |
+| `listActivity`, `listShapeStats`, `resetShapeStats` | `admin.ListActivity`, `ListShapeStats`, `ResetShapeStats` |
+| `cancelRequest`, `cancelTx`, `cancelCursorAdmin` | `admin.CancelRequest`, `CancelTx`, `CancelCursor` |
+| `listJournalHolds`, `cancelJournalHold` | `admin.ListJournalHolds`, `CancelJournalHold` |
+| `startBackup`, `backupStatus`, `cancelBackup` | `admin.StartBackup`, `BackupStatus`, `CancelBackup`, and `WaitBackup` |
+| `startExport`, `exportStatus`, `cancelExport` | `admin.StartExport`, `ExportStatus`, `CancelExport`, and `WaitExport` |
+| `getDdlOpStatus` | `Do(admin.DDLOpStatusRequest(...))`, and `WaitIndexChange`, `WaitIndex` |
+| `createScramUser`, `setSuperuser`, `setReplicator` | `Do(admin.CreateScramUserRequest(...).Confirm())`, `GrantSuperuserRequest` and its like |
+| `resolvePrincipal` | `Fetch[receipt.Users](..., admin.ListUsers())` |
+| `listAuthKeys`, `revokeAuthKey` | `Do(admin.ListAuthKeysRequest())`, `Do(admin.RevokeAuthKeyRequest(id))` |
+| `beginAuthKeyEnrollment`, `authKeyEnrollmentTranscript`, `addAuthKey` | `EnrollKey` |
+| `Ed25519Keypair`, `createEd25519HolderSigner` | `GenerateSigner`, `NewSigner` |
+| `changePassword` | `ChangePassword` |
+| `logout`, `close`, `disconnect` | `Close`, `Do(admin.LogoutRequest())`, `Do(admin.LogoutEverywhereRequest())` |
+| `kickSessions` | `Do(admin.KickSessionRequest(...).Confirm())`, `KickAllSessionsRequest` |
+| `serverPubKeyPin`, `rotationInProgress`, `serverQueryVersion`, `expiresAtNs` | `Session` |
+| `ApplicationMigrationClient` with `status`, `plan`, `applyNext`, `resolveUnknownApply` | `migrate.Set` with `Status`, `Plan`, `Up` |
+
+What Go does not have, and why:
+
+| TypeScript | Reason |
+|---|---|
+| `reconnect`, `reconnectLocal`, `reconnectState`, `sessionHandle`, `holderSigner`, `generation` | the client continues its session by itself, and the secrets of a session stay inside |
+| `sessionId`, `hmacTagHex`, `signOp` | the step `Confirm` of a request says that it is meant, and the client makes the tag |
+| `dictionaries`, `onUnroutedFrame` | nobody sees the numbers of field names, and a frame that belongs to nothing ends the connection with an error |
+| `trustedPin` | the store of the program has it, and after a login it is `Session().Pin` |
+| `kdfUpgradeRequired` | it asks for a change of the password when the administrator has raised `kdf_defaults`, but such a change keeps the parameters of the account, so it would not help |
+| `openRestSession` | a Go program has the connection itself; the REST session is for what has only HTTP |
+| `readLog`, `readAudit`, `serverMetrics` | the contract copy of this repository is older than these operations: they come with the next one |
+
+The server has no request with which an administrator gives an account another password, and
+none that makes a user without sending the password (`AUTH_PROTOCOL.md` 1.2 and 12.1).
 
 ## Server contract drift
 

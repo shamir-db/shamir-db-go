@@ -164,6 +164,19 @@ func (x *Exchange) DoLate(ctx context.Context, l *link.Link, body []byte, late f
 	return reply, x.explain(l, err)
 }
 
+// DoEnding is Do for a request that may end the session, see link.Link.DoEnding.
+func (x *Exchange) DoEnding(ctx context.Context, l *link.Link, body []byte, ends func(reply []byte) bool) ([]byte, error) {
+	reply, err := l.DoEnding(ctx, body, ends)
+	return reply, x.explain(l, err)
+}
+
+// DoDoubting is Do for a request that may end the session without a word about it, see
+// link.Link.DoDoubting. The ping has the time of every other one.
+func (x *Exchange) DoDoubting(ctx context.Context, l *link.Link, body []byte, doubts func(reply []byte) bool) ([]byte, error) {
+	reply, err := l.DoDoubting(ctx, body, bytes.Clone(x.config.Ping), x.config.Answer, doubts)
+	return reply, x.explain(l, err)
+}
+
 // Subscribe is Do for a request that subscribes. The pushes of l are kept from now on, also
 // before the reply is read: with the reply comes settle, to be called when every granted
 // subscription was taken from Pushes. When ctx ends before the reply is there, late gets it
@@ -193,8 +206,16 @@ func (x *Exchange) wasSilent(l *link.Link) bool {
 	return x.silent == l
 }
 
-// SetCredentials replaces the credentials for the next login.
-func (x *Exchange) SetCredentials(with link.Credentials) error { return x.keeper.SetCredentials(with) }
+// SetCredentials replaces the credentials for the next login. former clears those from before,
+// see keeper.Keeper.SetCredentials.
+func (x *Exchange) SetCredentials(with link.Credentials, former ...func()) error {
+	return x.keeper.SetCredentials(with, former...)
+}
+
+// Try asks the server whether it takes these credentials, see keeper.Keeper.Try.
+func (x *Exchange) Try(ctx context.Context, with link.Credentials) error {
+	return x.keeper.Try(ctx, with)
+}
 
 // Close logs out and ends the link and everything that New has started. Requests at work get
 // an unknown outcome. The error says that the server may keep the session until it runs out.

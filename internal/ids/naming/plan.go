@@ -44,6 +44,10 @@ func NewPlan(request *named.Request, repos []string) *Plan {
 	}
 }
 
+// PlanOf makes the plan of a request that is no batch and names no field. The session layer
+// writes such requests itself, so there is only the name of the request, `add_auth_key`.
+func PlanOf(op string) *Plan { return &Plan{effects: outcome.OfOp(op)} }
+
 func idOf(node any) any {
 	view, err := tree.Look(node, nil)
 	switch {

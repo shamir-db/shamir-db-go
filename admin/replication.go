@@ -178,7 +178,8 @@ func PauseSubscription(name string) Op {
 	return alterSubscription("PauseSubscription", name, form.Part{Tree: "pause"})
 }
 
-// ResumeSubscription goes on where the subscription has stopped.
+// ResumeSubscription goes on where the subscription has stopped. Client.WaitReplica waits until
+// the replica has caught up.
 func ResumeSubscription(name string) Op {
 	return alterSubscription("ResumeSubscription", name, form.Part{Tree: "resume"})
 }

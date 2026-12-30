@@ -47,6 +47,34 @@
 // where something may be missing: the loop gets an error, and Journal.Position and
 // Subscription.Position say where to go on.
 //
+// # The own account
+//
+// ChangePassword changes the password and EnrollKey enrolls a login key, which GenerateSigner
+// makes; a program that logs in with a key keeps no password anywhere. The sessions of the
+// account are in the answer of admin.ListActivity with admin.Own and admin.Sessions.
+// admin.LogoutRequest ends the own one, admin.LogoutEverywhereRequest all of the account, and a
+// superuser ends those of others with admin.KickSessionRequest and KickAllSessionsRequest.
+//
+// A session may end under a client: a change of the password, of the rights or of the roles ends
+// every one of the account, the end of a login key those that it has opened. When a request of
+// this client may have done that to its own session, the client finds out before it sends
+// anything else over the connection. Requests at work are answered or fail, the
+// transactions, cursors and subscriptions of the session end, and the next request logs in
+// anew. When the server does not accept the credentials any more, every further call fails
+// with ErrLoginRefused until SetCredentials. Client.Session tells of the session and of the pin
+// of its server.
+//
+// # Long jobs
+//
+// The server builds indexes and makes backups for longer than a request should take, and it
+// tells nobody when it is done. WaitBackup, WaitExport, WaitIndex, WaitIndexChange,
+// WaitReplica and WaitVisible ask it once a second, or as WaitEvery says, until the end or
+// until the context ends; then the job goes on without them. Wait does the same with a
+// question of the program.
+//
+// The migrations of an application are such a job too: package migration builds them, package
+// migrate has a Set of them, and its method Up belongs into the start of a program.
+//
 // # Servers and pins
 //
 // A login proves that the server has the key whose SHA-256 is its pin, on this very
@@ -67,9 +95,4 @@
 // field registers it first, under the rights of the user, and the name stays although the
 // write is refused. A read registers nothing, but for the two names of the full history, see
 // Client.Do.
-//
-// # Not there yet
-//
-// The change of a password, the enrolment of login keys and the runner of the migrations of an
-// application have no methods of their own.
 package shamir

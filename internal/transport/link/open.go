@@ -198,6 +198,18 @@ func (e *OpenError) Unwrap() error { return e.Err }
 // 128 MiB by default and 256 MiB at most while Argon2id runs.
 var derivations = make(chan struct{}, 2)
 
+// Derive runs work, which runs Argon2id, when there is memory for it. It shares that with the
+// logins, so work must not wait for one.
+func Derive(ctx context.Context, work func() error) error {
+	select {
+	case derivations <- struct{}{}:
+		defer func() { <-derivations }()
+		return work()
+	case <-ctx.Done():
+		return canceled(ctx.Err())
+	}
+}
+
 // Open connects, logs in and returns a link at work. Every error is an *OpenError.
 // A login with a password that ctx gives up while Argon2id runs returns after it.
 func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {

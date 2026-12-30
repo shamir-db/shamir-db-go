@@ -45,6 +45,8 @@ type keyLogin struct {
 	holder    credential.Holder
 	challenge frame.KeyChallenge
 	hash      [32]byte
+	// change is a change of the server's key that is under way.
+	change *fault.Rotation
 }
 
 // Authority returns host:port as both sides sign it: lower case, an IPv6
@@ -127,6 +129,7 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 		return nil, identity.Pending(step, c.ServerKey, rotation)
 	}
 	k.challenge, k.hash = c, crypto.SHA256(transcript)
+	k.change = identity.UnderWay(c.ServerKey, c.Rotation, now)
 
 	proofs := frame.KeyProofs{ChallengeID: c.ChallengeID, ServerKey: c.ServerKey, TranscriptHash: k.hash}
 	if err := k.stopped(ctx); err != nil {
@@ -163,7 +166,8 @@ func (k *keyLogin) onGrant(_ context.Context, in []byte) ([]byte, error) {
 		return nil, err
 	}
 	k.open(newSession(sessionFacts{
-		account: k.hello.Account, pin: identity.PinOf(g.ServerKey), serverVersion: g.ServerVersion, binding: k.binding, queryVersion: version,
+		account: k.hello.Account, pin: identity.PinOf(g.ServerKey), change: k.change, serverVersion: g.ServerVersion,
+		binding: k.binding, queryVersion: version,
 	}, g.Session, k.holder.Clone(), &life{}))
 	return nil, nil
 }
