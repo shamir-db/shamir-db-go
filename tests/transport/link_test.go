@@ -1,0 +1,743 @@
+package transport_test
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
+	"github.com/shamir-db/shamir-db-go/internal/session/frame"
+	"github.com/shamir-db/shamir-db-go/internal/session/identity"
+	"github.com/shamir-db/shamir-db-go/internal/session/login"
+	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
+)
+
+// served starts a server on one transport and returns it with a configuration
+// that knows its pin.
+func served(t testing.TB, kind address.Kind, handle func(*peer.Session, peer.Request) error) (*peer.Server, link.Config) {
+	t.Helper()
+	server := peer.NewServer(t)
+	server.Handle = handle
+	l := peer.Listen(t, kind)
+	server.Serve(t, l)
+	return server, link.Config{Endpoint: l.Endpoint, Trust: link.Trust{Pins: pinned(t, l.Endpoint, server.Pin())}}
+}
+
+func pinned(t testing.TB, e address.Endpoint, pin identity.Pin) *identity.MemoryStore {
+	t.Helper()
+	pins := identity.NewMemoryStore()
+	if err := pins.Save(context.Background(), e.Authority(), nil, pin); err != nil {
+		t.Fatal(err)
+	}
+	return pins
+}
+
+func withKey(s *peer.Server) link.Key {
+	return link.Key{Account: peer.Account, ID: peer.KeyID, Signer: s.Signer()}
+}
+
+func withPassword(password string) link.Password {
+	return link.Password{Account: peer.Account, Secret: crypto.NewSecret([]byte(password))}
+}
+
+// opened logs in with the key and closes the link with the test.
+func opened(t testing.TB, s *peer.Server, c link.Config) *link.Link {
+	t.Helper()
+	l, err := link.Open(patient(t), c, withKey(s))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	return l
+}
+
+// mustEcho sends one request to a server that answers with its body.
+func mustEcho(t testing.TB, l *link.Link, text string) {
+	t.Helper()
+	if got, err := l.Do(patient(t), []byte(text)); err != nil || string(got) != text {
+		t.Fatalf("the reply to %q: %q, %v", text, got, err)
+	}
+}
+
+func wantOutcome(t testing.TB, what string, err error, outcome link.Outcome, target error) {
+	t.Helper()
+	var refused *link.RequestError
+	if !errors.As(err, &refused) || refused.Outcome != outcome || !errors.Is(err, target) {
+		t.Errorf("%s: got %v, want %v, %v", what, err, target, outcome)
+	}
+}
+
+// wantStage also checks Spent: only a password that was sent and not accepted is.
+func wantStage(t testing.TB, what string, err error, stage link.Stage, target error) *fault.Error {
+	t.Helper()
+	var opening *link.OpenError
+	if !errors.As(err, &opening) || opening.Stage != stage || opening.Spent && stage != link.StageProof {
+		t.Errorf("%s: got %v at %+v, want stage %d", what, err, opening, stage)
+	}
+	return wantFault(t, what, err, target)
+}
+
+func wantSpent(t testing.TB, what string, err error, spent bool) {
+	t.Helper()
+	var opening *link.OpenError
+	if !errors.As(err, &opening) || opening.Spent != spent {
+		t.Errorf("%s: spent is not %v: %+v", what, spent, opening)
+	}
+}
+
+func TestLogins(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+
+		// The first pin comes with the first login.
+		known := c.Trust.Pins
+		c.Trust.Pins, c.Trust.AcceptNew = identity.NewMemoryStore(), true
+		l, err := link.Open(patient(t), c, withPassword(peer.Password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustEcho(t, l, "after a password")
+		if pin, err := c.Trust.Pins.Pin(context.Background(), c.Endpoint.Authority()); err != nil || pin == nil || *pin != server.Pin() {
+			t.Errorf("the pin of the new server: %v, %v", pin, err)
+		}
+		l.Close()
+
+		c.Trust.Pins, c.Trust.AcceptNew = known, false
+		l = opened(t, server, c)
+		mustEcho(t, l, "after a key")
+		if l.Resumed() || l.Session().Account() != peer.Account {
+			t.Errorf("a new session: %v", l.Session())
+		}
+		state, err := l.Session().ResumeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		l.Close()
+		if l.Session().Identity().Len() != 0 {
+			t.Error("the secrets of the session outlive the link")
+		}
+
+		next, err := link.Resume(patient(t), c, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustEcho(t, next, "after a reconnect")
+		mustEcho(t, next, "and once more")
+		if !next.Resumed() {
+			t.Error("a continued session says it is new")
+		}
+		next.EndSession()
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a reconnect after the logout", err, fault.ErrPrimaryLoginRequired)
+		if got, want := server.Events(), []string{"password", "key", "reconnect"}; !slices.Equal(got, want) {
+			t.Errorf("the server saw %q, want %q", got, want)
+		}
+	})
+}
+
+func TestLoginRefused(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		wantStage(t, "a wrong password", err, link.StageProof, fault.ErrLoginRefused)
+		wantSpent(t, "a wrong password", err, true)
+		_, err = link.Open(patient(t), c, link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()})
+		wantStage(t, "an unknown key", err, link.StageProof, fault.ErrLoginRefused)
+		wantSpent(t, "an unknown key", err, false)
+
+		server.Silence(1)
+		_, err = link.Open(patient(t), c, withKey(server))
+		wantStage(t, "a server that throttles", err, link.StageSilent, fault.ErrLoginRefused)
+
+		wrong := c
+		wrong.Trust.Pins = pinned(t, c.Endpoint, identity.Pin{1})
+		_, err = link.Open(patient(t), wrong, withPassword(peer.Password))
+		f := wantStage(t, "another server", err, link.StageAnswered, fault.ErrPinMismatch)
+		if f.Server == nil || f.Server.PresentedPin != [32]byte(server.Pin()) {
+			t.Errorf("the pin of the other server: %+v", f.Server)
+		}
+		unknown := c
+		unknown.Trust.Pins = identity.NewMemoryStore()
+		_, err = link.Open(patient(t), unknown, withPassword(peer.Password))
+		wantStage(t, "an unknown server", err, link.StageAnswered, fault.ErrUnknownServer)
+		if pin, err := unknown.Trust.Pins.Pin(context.Background(), c.Endpoint.Authority()); err != nil || pin != nil {
+			t.Errorf("the pin of a refused server was saved: %v, %v", pin, err)
+		}
+		unknown.Trust.AcceptNew = true
+		_, err = link.Open(patient(t), unknown, withKey(server))
+		wantStage(t, "a key for an unknown server", err, link.StageOpen, fault.ErrLocal)
+		if events := server.Events(); slices.Contains(events, "password") || slices.Contains(events, "key") {
+			t.Errorf("a refused login went through: %q", events)
+		}
+	})
+}
+
+// store is a store of pins that fails.
+type store struct {
+	identity.Store
+	pin, save error
+}
+
+func (s store) Pin(ctx context.Context, server string) (*identity.Pin, error) {
+	if s.pin != nil {
+		return nil, s.pin
+	}
+	return s.Store.Pin(ctx, server)
+}
+
+func (s store) Save(context.Context, string, *identity.Pin, identity.Pin) error { return s.save }
+
+func TestPinStoreFails(t *testing.T) {
+	noGoroutinesLeft(t, "stores", func(t *testing.T) {
+		server, c := served(t, address.Plain, nil)
+		c.Trust.AcceptNew = true
+		c.Trust.Pins = store{Store: identity.NewMemoryStore(), pin: errors.New("a broken disk")}
+		_, err := link.Open(patient(t), c, withPassword(peer.Password))
+		wantStage(t, "a store that can not be read", err, link.StageOpen, fault.ErrLocal)
+		if events := server.Events(); len(events) != 0 {
+			t.Errorf("a login without knowing the pin: %q", events)
+		}
+		c.Trust.Pins = store{Store: identity.NewMemoryStore(), save: identity.ErrStoreChanged}
+		_, err = link.Open(patient(t), c, withPassword(peer.Password))
+		wantStage(t, "another program was faster", err, link.StageAccepted, identity.ErrStoreChanged)
+		// The session does not keep its place on the server.
+		if got, want := server.Events(), []string{"password", "logout"}; !slices.Equal(got, want) {
+			t.Errorf("the server saw %q, want %q", got, want)
+		}
+		c.Trust.Pins = nil
+		_, err = link.Open(patient(t), c, withPassword(peer.Password))
+		wantStage(t, "no store", err, link.StageOpen, fault.ErrLocal)
+	})
+}
+
+// TestLoginIsGivenUp has a server that takes the connection and says nothing.
+func TestLoginIsGivenUp(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		l := peer.Listen(t, kind)
+		heard := make(chan struct{}, 2)
+		done, over := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for range 2 {
+				c, err := l.Accept()
+				if err != nil {
+					return
+				}
+				// Not before the client has given up: a server that closes refuses.
+				defer c.Cut()
+				if _, err := c.Read(); err == nil {
+					heard <- struct{}{}
+				}
+			}
+			<-over
+		}()
+		c := link.Config{Endpoint: l.Endpoint, Trust: link.Trust{Pins: identity.NewMemoryStore(), AcceptNew: true}}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		go func() {
+			<-heard
+			cancel()
+		}()
+		_, err := link.Open(ctx, c, withPassword(peer.Password))
+		if wantStage(t, "a login given up", err, link.StageSilent, fault.ErrLocal); !errors.Is(err, context.Canceled) {
+			t.Errorf("the cause is lost: %v", err)
+		}
+		c.LoginTimeout = 100 * time.Millisecond
+		_, err = link.Open(patient(t), c, withPassword(peer.Password))
+		if wantFault(t, "a login that takes too long", err, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the cause is lost: %v", err)
+		}
+		close(over)
+		l.Close()
+		<-done
+	})
+}
+
+// TestLateRefusal: after many wrong passwords the server holds its refusal back for
+// longer than a login may take. It is one all the same.
+func TestLateRefusal(t *testing.T) {
+	noGoroutinesLeft(t, "late", func(t *testing.T) {
+		server, c := served(t, address.Plain, nil)
+		// Connection, challenge and Argon2id have to fit in, on a busy machine too.
+		c.LoginTimeout = 3 * time.Second
+		server.Delay(c.LoginTimeout)
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		wantStage(t, "a refusal after the time of the login", err, link.StageProof, fault.ErrLoginRefused)
+	})
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		c.AnswerTimeout = 20 * time.Millisecond
+		server.Delay(200 * time.Millisecond)
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		if wantStage(t, "a password without an answer", err, link.StageProof, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the cause is lost: %v", err)
+		}
+		wantSpent(t, "a password without an answer", err, true)
+	})
+}
+
+// TestRotation: the server accepts the password, and only then the client says no.
+func TestRotation(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		old := server.Pin()
+		server.Rotate(t)
+		_, err := link.Open(patient(t), c, withPassword(peer.Password))
+		f := wantStage(t, "a new key", err, link.StageAccepted, fault.ErrPinMismatch)
+		if f.Server == nil || f.Server.Rotation == nil || f.Server.Rotation.NewPin != [32]byte(server.Pin()) {
+			t.Errorf("the change of the key: %+v", f.Server)
+		}
+		wantSpent(t, "a new key", err, false)
+
+		c.Trust.AcceptRotation = true
+		l, err := link.Open(patient(t), c, withPassword(peer.Password))
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(l.Close)
+		if pin, err := c.Trust.Pins.Pin(context.Background(), c.Endpoint.Authority()); err != nil || pin == nil || *pin != server.Pin() || *pin == old {
+			t.Errorf("the pin after the change: %v, %v", pin, err)
+		}
+	})
+}
+
+// TestPasswordLoginsAtOnce: each takes much memory, so two run and the rest waits
+// before it connects.
+func TestPasswordLoginsAtOnce(t *testing.T) {
+	noGoroutinesLeft(t, "logins", func(t *testing.T) {
+		const logins, together = 6, 2
+		l := peer.Listen(t, address.Plain)
+		arrived, release := make(chan struct{}, logins), make(chan struct{})
+		var mu sync.Mutex
+		active, most := 0, 0
+		count := func(change int) {
+			mu.Lock()
+			defer mu.Unlock()
+			active += change
+			most = max(most, active)
+		}
+		var all sync.WaitGroup
+		for range logins {
+			all.Go(func() {
+				c, err := l.Accept()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				count(1)
+				_, _ = c.Read()
+				arrived <- struct{}{}
+				<-release
+				count(-1)
+				c.Close()
+			})
+			all.Go(func() {
+				c := link.Config{Endpoint: l.Endpoint, Trust: link.Trust{Pins: identity.NewMemoryStore(), AcceptNew: true}}
+				_, err := link.Open(patient(t), c, withPassword(peer.Password))
+				wantStage(t, "a login that is refused", err, link.StageSilent, fault.ErrLoginRefused)
+			})
+		}
+		for range logins / together {
+			for range together {
+				<-arrived
+			}
+			for range together {
+				release <- struct{}{}
+			}
+		}
+		all.Wait()
+		if most != together {
+			t.Errorf("%d logins with a password at once", most)
+		}
+	})
+}
+
+// TestManyRequests answers in another order than it was asked.
+func TestManyRequests(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		var held []peer.Request
+		server, c := served(t, kind, func(s *peer.Session, r peer.Request) error {
+			if held = append(held, r); len(held) < 4 {
+				return nil
+			}
+			slices.Reverse(held)
+			for _, r := range held {
+				if err := s.Reply(r.ID, r.Body); err != nil {
+					return err
+				}
+			}
+			held = nil
+			return nil
+		})
+		c.InFlight = 8
+		l := opened(t, server, c)
+		var all sync.WaitGroup
+		for i := range 40 {
+			all.Go(func() {
+				want := fmt.Sprintf("request %d", i)
+				if got, err := l.Do(patient(t), []byte(want)); err != nil || string(got) != want {
+					t.Errorf("%s: %q, %v", want, got, err)
+				}
+			})
+		}
+		all.Wait()
+	})
+}
+
+func TestRequestIsGivenUp(t *testing.T) {
+	noGoroutinesLeft(t, "requests", func(t *testing.T) {
+		arrived := make(chan struct{}, 1)
+		var first peer.Request
+		server, c := served(t, address.TLS, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "slow" {
+				first = r
+				arrived <- struct{}{}
+				return nil
+			}
+			// The late reply comes before the one that is waited for.
+			return errors.Join(s.Reply(first.ID, []byte("late")), s.Reply(r.ID, r.Body))
+		})
+		c.InFlight = 2
+		l := opened(t, server, c)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			<-arrived
+			cancel()
+		}()
+		slow, unsent := []byte("slow"), []byte("never sent")
+		_, err := l.Do(ctx, slow)
+		wantOutcome(t, "a request given up", err, link.Unknown, context.Canceled)
+		_, err = l.Do(ctx, unsent)
+		wantOutcome(t, "a request nobody waits for", err, link.NotApplied, context.Canceled)
+		mustEcho(t, l, "the link goes on")
+		// The writer has taken another request since: it is done with the first.
+		if !bytes.Equal(slow, make([]byte, len(slow))) || !bytes.Equal(unsent, make([]byte, len(unsent))) {
+			t.Errorf("the bodies are not cleared: %q, %q", slow, unsent)
+		}
+
+		// A request that is larger than a frame is refused here, and only that.
+		_, err = l.Do(patient(t), make([]byte, frame.MaxAfterLogin))
+		wantOutcome(t, "a request larger than a frame", err, link.NotApplied, fault.ErrTooLarge)
+		if l.Err() != nil {
+			t.Errorf("a large request ended the link: %v", l.Err())
+		}
+	})
+}
+
+// TestInFlight has a server that never answers.
+func TestInFlight(t *testing.T) {
+	noGoroutinesLeft(t, "limit", func(t *testing.T) {
+		arrived := make(chan struct{}, 2)
+		server, c := served(t, address.Plain, func(*peer.Session, peer.Request) error {
+			arrived <- struct{}{}
+			return nil
+		})
+		c.InFlight = 2
+		l := opened(t, server, c)
+		results := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := l.Do(context.Background(), []byte("a"))
+				results <- err
+			}()
+		}
+		<-arrived
+		<-arrived
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+		defer cancel()
+		_, err := l.Do(ctx, []byte("one too many"))
+		wantOutcome(t, "a request over the limit", err, link.NotApplied, context.DeadlineExceeded)
+
+		l.Close()
+		for range 2 {
+			wantOutcome(t, "a request during the close", <-results, link.Unknown, link.ErrClosed)
+		}
+		_, err = l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a request after the close", err, link.NotApplied, link.ErrClosed)
+		l.Close()
+	})
+}
+
+func TestLinkIsCut(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, func(s *peer.Session, _ peer.Request) error {
+			s.Cut()
+			return errors.New("cut")
+		})
+		l := opened(t, server, c)
+		_, err := l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a request whose reply was lost", err, link.Unknown, fault.ErrTransport)
+		<-l.Over()
+		if !errors.Is(l.Err(), fault.ErrTransport) {
+			t.Errorf("the end of the link: %v", l.Err())
+		}
+		_, err = l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a request after the end", err, link.NotApplied, fault.ErrTransport)
+	})
+}
+
+func TestRefusals(t *testing.T) {
+	noGoroutinesLeft(t, "codes", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error { return s.Refuse(r.ID, string(r.Body)) })
+		l := opened(t, server, c)
+		state, err := l.Session().ResumeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for code, outcome := range map[string]link.Outcome{"rate_limited": link.NotApplied, "internal_error": link.Unknown} {
+			_, err := l.Do(patient(t), []byte(code))
+			wantOutcome(t, code, err, outcome, &fault.Error{Kind: fault.Refused, Code: code})
+		}
+		if l.Err() != nil {
+			t.Fatalf("a refusal ended the link: %v", l.Err())
+		}
+		_, err = l.Do(patient(t), []byte("session_invalidated"))
+		wantOutcome(t, "a session that is over", err, link.NotApplied, fault.ErrRefused)
+		_, err = l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a request after that", err, link.NotApplied, fault.ErrRefused)
+		// Nothing waits, so the link does not wait either.
+		<-l.Gone()
+		if !errors.Is(l.Err(), fault.ErrRefused) || !l.SessionOver() {
+			t.Errorf("the end of the link: %v", l.Err())
+		}
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a state of a session that is over", err, fault.ErrPrimaryLoginRequired)
+	})
+}
+
+// TestSessionEndsUnderOtherRequests: the request that has ended the session, for
+// example a password change, is answered after another one was refused.
+func TestSessionEndsUnderOtherRequests(t *testing.T) {
+	type answer struct {
+		body []byte
+		err  error
+	}
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		for _, comes := range []bool{true, false} {
+			arrived := make(chan uint32, 1)
+			var first uint32
+			server, c := served(t, kind, func(s *peer.Session, r peer.Request) error {
+				if string(r.Body) == "change" {
+					first = r.ID
+					arrived <- r.ID
+					return nil
+				}
+				err := s.Refuse(r.ID, "session_invalidated")
+				if comes {
+					err = errors.Join(err, s.Reply(first, []byte("changed")))
+				}
+				return err
+			})
+			c.Linger = patience
+			if !comes {
+				c.Linger = 20 * time.Millisecond
+			}
+			l := opened(t, server, c)
+			answers := make(chan answer, 1)
+			go func() {
+				body, err := l.Do(context.Background(), []byte("change"))
+				answers <- answer{body, err}
+			}()
+			<-arrived
+			_, err := l.Do(patient(t), []byte("another"))
+			wantOutcome(t, "the request that is refused", err, link.NotApplied, fault.ErrRefused)
+			got := <-answers
+			if !comes {
+				wantOutcome(t, "a request that is not answered in time", got.err, link.Unknown, fault.ErrRefused)
+			} else if got.err != nil || string(got.body) != "changed" {
+				t.Errorf("the request at work: %q, %v", got.body, got.err)
+			}
+			<-l.Gone()
+		}
+	})
+}
+
+func TestLogOut(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		l := opened(t, server, c)
+		state, err := l.Session().ResumeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.LogOut(patient(t)); err != nil {
+			t.Error(err)
+		}
+		if !l.SessionOver() || !errors.Is(l.Err(), link.ErrClosed) {
+			t.Errorf("the link after the logout: %v", l.Err())
+		}
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a reconnect after the logout", err, fault.ErrPrimaryLoginRequired)
+		wantOutcome(t, "a second logout", l.LogOut(patient(t)), link.NotApplied, link.ErrClosed)
+		if got, want := server.Events(), []string{"key", "logout"}; !slices.Equal(got, want) {
+			t.Errorf("the server saw %q, want %q", got, want)
+		}
+	})
+}
+
+// TestTimesOfALink lets the clock of the link run ahead after the login.
+func TestTimesOfALink(t *testing.T) {
+	noGoroutinesLeft(t, "times", func(t *testing.T) {
+		var ahead atomic.Int64
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "refused" {
+				return s.Refuse(r.ID, "rate_limited")
+			}
+			return peer.Echo(s, r)
+		})
+		c.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+		begin := time.Now().Round(0)
+		l := opened(t, server, c)
+		if l.LastRead().Before(begin) || l.LastAccepted().Before(begin) {
+			t.Errorf("a new link: %v, %v", l.LastRead(), l.LastAccepted())
+		}
+		ahead.Store(int64(time.Hour))
+		_, err := l.Do(patient(t), []byte("refused"))
+		wantOutcome(t, "a refused request", err, link.NotApplied, fault.ErrRefused)
+		if l.LastRead().Before(begin.Add(time.Hour)) || !l.LastAccepted().Before(begin.Add(time.Hour)) {
+			t.Errorf("a refused request: %v, %v", l.LastRead(), l.LastAccepted())
+		}
+		mustEcho(t, l, "a")
+		if l.LastAccepted().Before(begin.Add(time.Hour)) {
+			t.Errorf("an answered request: %v", l.LastAccepted())
+		}
+	})
+}
+
+func TestWhatEndsALink(t *testing.T) {
+	for name, items := range map[string][]any{
+		"a reply nobody asked for":  {uint64(1), uint64(77), []byte("a")},
+		"a reply without a number":  {uint64(1), nil, []byte("a")},
+		"another role":              {uint64(4), uint64(1), []byte("a")},
+		"a reply without a body":    {uint64(1), uint64(1)},
+		"a push without its number": {uint64(3), []any{}},
+	} {
+		noGoroutinesLeft(t, name, func(t *testing.T) {
+			server, c := served(t, address.Plain, func(s *peer.Session, _ peer.Request) error { return s.Send(items...) })
+			l := opened(t, server, c)
+			_, err := l.Do(patient(t), []byte("a"))
+			wantOutcome(t, name, err, link.Unknown, fault.ErrProtocol)
+		})
+	}
+	noGoroutinesLeft(t, "a refusal without a number", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, _ peer.Request) error {
+			return s.Send(uint64(2), nil, "internal_error")
+		})
+		l := opened(t, server, c)
+		_, err := l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a refusal without a number", err, link.Unknown, fault.ErrRefused)
+	})
+}
+
+func TestPushes(t *testing.T) {
+	noGoroutinesLeft(t, "pushes", func(t *testing.T) {
+		server, c := served(t, address.WebSocket, func(s *peer.Session, r peer.Request) error {
+			for i := range uint64(3) {
+				if err := s.Push(9, i, []byte{byte(i)}); err != nil {
+					return err
+				}
+			}
+			return s.Reply(r.ID, r.Body)
+		})
+		var got []frame.Push
+		var from []*link.Link
+		c.Push = func(l *link.Link, p frame.Push) { got, from = append(got, p), append(from, l) }
+		l := opened(t, server, c)
+		mustEcho(t, l, "subscribe")
+		// The reply came after the pushes, on the same goroutine.
+		if len(got) != 3 {
+			t.Fatalf("%d pushes", len(got))
+		}
+		for i, p := range got {
+			if from[i] != l || p.Subscription != 9 || p.Sequence != uint64(i) || p.Kind != frame.PushEvent || !bytes.Equal(p.Data, []byte{byte(i)}) {
+				t.Errorf("push %d: %+v", i, p)
+			}
+		}
+	})
+	noGoroutinesLeft(t, "a handler that waits", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, _ peer.Request) error { return s.Push(9, 0, []byte("a")) })
+		waits := make(chan struct{})
+		c.Push = func(l *link.Link, _ frame.Push) {
+			close(waits)
+			<-l.Over()
+		}
+		l := opened(t, server, c)
+		results := make(chan error, 1)
+		go func() {
+			_, err := l.Do(context.Background(), []byte("a"))
+			results <- err
+		}()
+		<-waits
+		l.Close()
+		wantOutcome(t, "a request during the close", <-results, link.Unknown, link.ErrClosed)
+	})
+	noGoroutinesLeft(t, "dropped", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
+			return errors.Join(s.Push(9, 0, []byte("a")), s.Reply(r.ID, r.Body))
+		})
+		mustEcho(t, opened(t, server, c), "nobody listens")
+	})
+}
+
+// TestServerThatStopsReading: a write has its limit, and then nothing hangs.
+func TestServerThatStopsReading(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		stop := make(chan struct{})
+		server, c := served(t, kind, func(*peer.Session, peer.Request) error {
+			<-stop
+			return nil
+		})
+		// After served: the server waits for its handler when the test ends.
+		t.Cleanup(func() { close(stop) })
+		// 60 MB are more than the systems take on both sides.
+		const requests = 512
+		c.InFlight, c.WriteTimeout = requests, 50*time.Millisecond
+		l := opened(t, server, c)
+		var all sync.WaitGroup
+		for range requests {
+			all.Go(func() {
+				// Below the size that is given more time.
+				_, err := l.Do(context.Background(), make([]byte, 120<<10))
+				var refused *link.RequestError
+				if !errors.As(err, &refused) {
+					t.Errorf("a request to a server that does not read: %v", err)
+				}
+			})
+		}
+		all.Wait()
+		if err := l.Err(); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the end of the link: %v", err)
+		}
+	})
+}
+
+// TestResumeState: only the server knows whether it still has the session, and
+// Forget ends the state here.
+func TestResumeState(t *testing.T) {
+	noGoroutinesLeft(t, "states", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		l := opened(t, server, c)
+		state, err := l.Session().ResumeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		server.ForgetSession()
+		_, err = link.Resume(patient(t), c, state)
+		wantStage(t, "a session the server does not know", err, link.StageSilent, fault.ErrReconnectRefused)
+		state.Forget()
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a state given up", err, fault.ErrPrimaryLoginRequired)
+		_, err = link.Resume(patient(t), c, (*login.ResumeState)(nil))
+		wantStage(t, "no state", err, link.StageOpen, fault.ErrLocal)
+	})
+}

@@ -18,6 +18,11 @@
 - Package `query`: builders of reads, filters, expressions, writes, calls, batches,
   cursors and subscriptions. A request is written as named JSON text or lowered to the
   numeric wire without text.
+- Connections, internal: TCP with TLS 1.3, TCP without TLS on loopback, native
+  WebSocket, Unix sockets and named pipes; requests and their replies by number,
+  reconnect with growing pauses, and a file for the pins of known servers. New
+  dependencies: `github.com/coder/websocket` and `github.com/Microsoft/go-winio`.
+- Live tests against a real server on Linux and Windows.
 - Packages `ddl`, `admin` and `migration`: builders of everything that `query` does not
   build. An operation that destroys something is refused by the server unless its step
   `Confirm` was called. The checksum of a migration is computed here and is the same as in
