@@ -235,19 +235,19 @@ func (v PasswordVerify) Encode() ([]byte, error) {
 const enrollEd25519 = 0
 
 // BeginEnrollment is the body that asks for the challenge of a new login key.
-// An empty account means the account of the session.
-func BeginEnrollment(account string, public [32]byte, label string) ([]byte, error) {
+// A nil account means the account of the session.
+func BeginEnrollment(account *string, public [32]byte, label string) ([]byte, error) {
 	return operation("enroll key", opBeginEnrollment, optional(account), uint64(enrollEd25519), public[:], label)
 }
 
 // AddKey is the body that completes an enrollment.
-func AddKey(account, challengeID string, public [32]byte, signature [64]byte) ([]byte, error) {
+func AddKey(account *string, challengeID string, public [32]byte, signature [64]byte) ([]byte, error) {
 	return operation("enroll key", opAddKey, optional(account), challengeID, public[:], signature[:])
 }
 
-func optional(text string) any {
-	if text == "" {
+func optional(text *string) any {
+	if text == nil {
 		return nil
 	}
-	return text
+	return *text
 }

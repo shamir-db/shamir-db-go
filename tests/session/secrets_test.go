@@ -20,6 +20,7 @@ func secretForms(b []byte) []string {
 	return []string{
 		string(b), hex.EncodeToString(b), strings.ToUpper(hex.EncodeToString(b)), base64.StdEncoding.EncodeToString(b),
 		base64.RawURLEncoding.EncodeToString(b), strings.Trim(fmt.Sprint(b), "[]"),
+		strings.Trim(fmt.Sprintf("%q", b), `"`), strings.Trim(fmt.Sprintf("%t", any(b)), "[]"),
 	}
 }
 
@@ -44,7 +45,7 @@ func printed(v any) []string {
 	encoded, _ := json.Marshal(v)
 	return []string{
 		fmt.Sprint(v), fmt.Sprintf("%v", v), fmt.Sprintf("%+v", v), fmt.Sprintf("%#v", v), fmt.Sprintf("%s", v), fmt.Sprintf("%x", v),
-		fmt.Sprintf("%d", v), string(encoded),
+		fmt.Sprintf("%d", v), fmt.Sprintf("%q", v), fmt.Sprintf("%t", v), string(encoded),
 	}
 }
 

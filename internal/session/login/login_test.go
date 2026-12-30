@@ -42,54 +42,85 @@ func sequenceOf(t testing.TB, request []byte) uint64 {
 	return envelope.([]any)[4].(uint64)
 }
 
+// sent signs a request and returns a copy of its payload.
+func sent(s *Session, id uint32, body []byte) ([]byte, error) {
+	var payload []byte
+	err := s.Send(id, body, func(p []byte) error {
+		payload = bytes.Clone(p)
+		return nil
+	})
+	return payload, err
+}
+
 func TestRequestNumbers(t *testing.T) {
 	s := testSession()
 	// A request that could not be made takes no number.
-	if _, err := s.Request(1, make([]byte, frame.MaxAfterLogin)); !errors.Is(err, fault.ErrTooLarge) {
+	if _, err := sent(s, 1, make([]byte, frame.MaxAfterLogin)); !errors.Is(err, fault.ErrTooLarge) {
 		t.Errorf("a request larger than a frame: %v", err)
 	}
-	largest, err := s.Request(1, make([]byte, frame.MaxAfterLogin-requestOverhead))
+	largest, err := sent(s, 1, make([]byte, frame.MaxAfterLogin-requestOverhead))
 	if err != nil || len(largest) > frame.MaxAfterLogin || sequenceOf(t, largest) != 0 {
 		t.Fatalf("the largest request: %d bytes, %v", len(largest), err)
 	}
 
+	// Requests of many goroutines reach the connection in the order of their numbers.
 	const workers, each = 8, 50
-	numbers := make(chan uint64, workers*each)
+	var written []uint64
 	var wait sync.WaitGroup
 	for range workers {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
 			for range each {
-				request, err := s.Request(2, []byte{1})
+				err := s.Send(2, []byte{1}, func(p []byte) error {
+					written = append(written, sequenceOf(t, p))
+					return nil
+				})
 				if err != nil {
 					t.Error(err)
 					return
 				}
-				numbers <- sequenceOf(t, request)
 			}
 		}()
 	}
 	wait.Wait()
-	close(numbers)
-	seen := map[uint64]bool{}
-	for n := range numbers {
-		seen[n] = true
+	if len(written) != workers*each {
+		t.Fatalf("%d requests were written", len(written))
 	}
-	for n := uint64(1); n <= workers*each; n++ {
-		if !seen[n] {
-			t.Fatalf("the number %d is missing", n)
+	for i, n := range written {
+		if n != uint64(i)+1 {
+			t.Fatalf("the request %d has the number %d", i+1, n)
 		}
 	}
 
 	s.sequence = math.MaxUint64 - 1
-	last, err := s.Request(1, nil)
+	last, err := sent(s, 1, nil)
 	if err != nil || sequenceOf(t, last) != math.MaxUint64-1 {
 		t.Errorf("the last number: %v", err)
 	}
 	var f *fault.Error
-	if _, err := s.Request(1, nil); !errors.As(err, &f) || f.Code != fault.CodeSequence {
+	if _, err := sent(s, 1, nil); !errors.As(err, &f) || f.Code != fault.CodeSequence {
 		t.Errorf("after the last number: %v", err)
+	}
+}
+
+func TestNoRequestAfterAFailedWrite(t *testing.T) {
+	s := testSession()
+	broken := errors.New("reset")
+	var kept []byte
+	err := s.Send(1, []byte{1}, func(p []byte) error { kept = p; return broken })
+	if !errors.Is(err, broken) || !errors.Is(err, fault.ErrTransport) {
+		t.Errorf("a failed write: %v", err)
+	}
+	if len(kept) == 0 || !crypto.Zero(kept) {
+		t.Error("the payload outlives the write")
+	}
+	if _, err := sent(s, 2, []byte{1}); !errors.Is(err, fault.ErrTransport) {
+		t.Errorf("a request after a failed write: %v", err)
+	}
+	// The session itself is not lost with the connection.
+	if _, err := s.ResumeState(); err != nil {
+		t.Errorf("the session after a failed write: %v", err)
 	}
 }
 
@@ -111,18 +142,16 @@ func TestAgreeOnVersion(t *testing.T) {
 	}
 }
 
-func TestResumeStateIsSpentOnce(t *testing.T) {
-	state, err := testSession().ResumeState()
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestOneProofForEveryGeneration(t *testing.T) {
+	session := testSession()
+	l := session.life
 	var wait sync.WaitGroup
 	results := make([]error, 8)
 	for i := range results {
 		wait.Add(1)
 		go func() {
 			defer wait.Done()
-			results[i] = state.spend()
+			results[i] = l.spend(1)
 		}()
 	}
 	wait.Wait()
@@ -130,12 +159,156 @@ func TestResumeStateIsSpentOnce(t *testing.T) {
 	for _, err := range results {
 		if err == nil {
 			won++
-		} else if !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		} else if !errors.Is(err, fault.ErrReconnectBusy) {
 			t.Error(err)
 		}
 	}
 	if won != 1 {
 		t.Errorf("%d exchanges may send a proof", won)
+	}
+	if _, err := l.current(1); !errors.Is(err, fault.ErrReconnectBusy) {
+		t.Errorf("a start while a proof is out: %v", err)
+	}
+
+	// The grant did not come: the generation is gone, not a second proof away.
+	l.settle()
+	if err := l.spend(1); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		t.Errorf("a second proof: %v", err)
+	}
+
+	// It came: the exchange that still has the old generation is too late.
+	next := session.grant
+	next.Generation, next.Handle = 2, testSecret(7)
+	l.advance(newGeneration(session.facts, next, session.holder))
+	if err := l.spend(1); !errors.Is(err, fault.ErrReconnectBusy) {
+		t.Errorf("a proof for an old generation: %v", err)
+	}
+	l.forget(1)
+	if g, err := l.current(1); err != nil || g.number != 2 || !bytes.Equal(g.handle.Bytes(), testSecret(7).Bytes()) {
+		t.Errorf("the newest generation: %+v, %v", g, err)
+	}
+	l.end()
+	l.advance(newGeneration(session.facts, next, session.holder))
+	if _, err := l.current(1); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		t.Errorf("a grant after the end: %v", err)
+	}
+}
+
+func TestWipeKeepsOnlyWhatSomebodyMayWant(t *testing.T) {
+	alone := testSession()
+	alone.Wipe()
+	if alone.life.newest != nil {
+		t.Error("the secrets outlive a session nobody will resume")
+	}
+	if _, err := alone.ResumeState(); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		t.Errorf("a state of a wiped session: %v", err)
+	}
+	held := testSession()
+	if _, err := held.ResumeState(); err != nil {
+		t.Fatal(err)
+	}
+	held.Wipe()
+	if held.life.newest == nil || held.life.newest.handle.Len() == 0 {
+		t.Error("Wipe took the secrets of a resume state")
+	}
+}
+
+// TestAbortDuringAStep aborts while a step is at work, which then leaves keys behind.
+func TestAbortDuringAStep(t *testing.T) {
+	entered, release := make(chan struct{}), make(chan struct{})
+	p := fuzzPassword()
+	keys := p.keys
+	p.keys = nil
+	p.await(func(context.Context, []byte) ([]byte, error) {
+		close(entered)
+		<-release
+		p.keys = keys
+		p.await(p.onAuthOK, frame.MaxBeforeLogin, nil)
+		return []byte{1}, nil
+	}, frame.MaxBeforeLogin, nil)
+
+	type result struct {
+		out []byte
+		err error
+	}
+	done := make(chan result)
+	go func() {
+		out, err := p.Next(context.Background(), nil)
+		done <- result{out, err}
+	}()
+	<-entered
+	p.Abort()
+	if _, err := p.Next(context.Background(), nil); !errors.Is(err, fault.ErrWrongState) {
+		t.Errorf("a second step beside the first: %v", err)
+	}
+	close(release)
+	r := <-done
+	var f *fault.Error
+	if r.out != nil || !errors.As(r.err, &f) || f.Code != fault.CodeCanceled {
+		t.Errorf("a step that was aborted: % x, %v", r.out, r.err)
+	}
+	if keys.Client.Len() != 0 || keys.Server.Len() != 0 || p.password.Len() != 0 {
+		t.Error("the keys outlive the abort")
+	}
+	if _, err := p.Next(context.Background(), nil); !errors.Is(err, fault.ErrWrongState) {
+		t.Errorf("a step after the abort: %v", err)
+	}
+}
+
+// TestAbortDuringTheLastStep drops the session that opened meanwhile.
+func TestAbortDuringTheLastStep(t *testing.T) {
+	p := fuzzPassword()
+	session := testSession()
+	p.await(func(context.Context, []byte) ([]byte, error) {
+		p.Abort()
+		p.open(session)
+		return nil, nil
+	}, frame.MaxAfterLogin, nil)
+	if _, err := p.Next(context.Background(), nil); err == nil || p.Done() {
+		t.Errorf("an aborted exchange is done: %v", err)
+	}
+	if session.grant.Handle.Len() != 0 {
+		t.Error("the session outlives the abort")
+	}
+}
+
+// lateContext is canceled after its first look.
+type lateContext struct {
+	context.Context
+	looks int
+}
+
+func (c *lateContext) Err() error {
+	c.looks++
+	if c.looks > 1 {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
+func TestNoProofAfterTheDeadline(t *testing.T) {
+	p := fuzzPassword()
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	c := frame.Challenge{
+		Salt: [crypto.SaltBytes]byte{1}, ServerNonce: [32]byte{2}, ServerKey: [32]byte(private[32:]),
+		KDF: crypto.KDFParams{MemoryKB: crypto.MinMemoryKB, Time: crypto.MinTime, Parallelism: 1, Version: crypto.Argon2Version},
+	}
+	in, err := msgpack.Encode([]any{
+		c.Salt[:], uint64(c.KDF.MemoryKB), uint64(c.KDF.Time), uint64(c.KDF.Parallelism), uint64(c.KDF.Version),
+		c.ServerNonce[:], c.ServerKey[:], ed25519.Sign(private, identity.ChallengeTranscript(c, p.nonce, p.binding)), []byte{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.keys = nil
+	p.await(p.onChallenge, frame.MaxBeforeLogin, nil)
+	ctx := &lateContext{Context: context.Background()}
+	out, err := p.Next(ctx, in)
+	if out != nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("a proof after the deadline: %d bytes, %v", len(out), err)
+	}
+	if ctx.looks != 2 || p.keys == nil || p.keys.Client.Len() != 0 {
+		t.Errorf("the deadline did not pass during the derivation, or its keys are left: %d looks", ctx.looks)
 	}
 }
 
@@ -218,7 +391,8 @@ func fuzzState(t testing.TB, state uint8) (h *Handshake, unsigned bool) {
 		return p.Handshake, state == 3
 	}
 	if state == 6 {
-		resumeState, err := testSession().ResumeState()
+		session := testSession()
+		resumeState, err := session.ResumeState()
 		if err != nil {
 			t.Fatal(err)
 		}

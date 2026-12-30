@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha512"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"slices"
 	"strings"
 	"testing"
 
@@ -22,15 +25,40 @@ func TestSecretDoesNotPrint(t *testing.T) {
 		Public Secret
 		hidden Secret
 	}
+	// Every way a program can hold a secret where fmt may not call its methods.
+	type nested struct {
+		value   holder
+		pointer *holder
+		list    []holder
+		array   [1]Secret
+		table   map[string]holder
+		any     any
+		secret  *Secret
+	}
 	s := NewSecret(raw)
-	values := []any{s, &s, []Secret{s}, map[string]Secret{"k": s}, holder{"h", s, s}, &holder{"h", s, s}}
+	h := holder{"h", s, s}
+	n := nested{h, &h, []holder{h}, [1]Secret{s}, map[string]holder{"k": h}, h, &s}
+	values := []any{s, &s, []Secret{s}, map[string]Secret{"k": s}, h, &h, n, &n, []*nested{&n}, struct{ any }{&n}}
 	forms := []string{string(raw), hex.EncodeToString(raw), strings.ToUpper(hex.EncodeToString(raw)), strings.Trim(fmt.Sprint(raw), "[]")}
+	for _, number := range []string{"%#x", "%#o", "%b", "%o"} {
+		text := fmt.Sprintf(number, raw)
+		forms = append(forms, strings.Trim(text, "[]"))
+	}
+	var formats []string
+	for verb := '!'; verb <= '~'; verb++ {
+		if strings.ContainsRune("%*.[+-#0123456789", verb) {
+			continue
+		}
+		for _, flags := range []string{"", "+", "#", "+#", " ", "-040", ".3"} {
+			formats = append(formats, "%"+flags+string(verb))
+		}
+	}
 	for _, value := range values {
-		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%X", "%d", "%o", "%t"} {
-			text := fmt.Sprintf(verb, value)
+		for _, format := range formats {
+			text := fmt.Sprintf(format, value)
 			for _, form := range forms {
 				if strings.Contains(text, form) {
-					t.Errorf("%s of %T shows the secret: %s", verb, value, text)
+					t.Errorf("%s of %T shows the secret: %s", format, value, text)
 				}
 			}
 		}
@@ -95,6 +123,36 @@ func TestVerifyStrictRefusesWeakKeys(t *testing.T) {
 		if strictPoint(key) {
 			t.Errorf("the second encoding %02x is accepted", low)
 		}
+	}
+}
+
+// TestVerifyStrictRefusesAWeakNonce signs with an honest key and the nonce 0:
+// R is the neutral point, S is the challenge times the private scalar. The
+// equation holds, so only the check of R refuses it.
+func TestVerifyStrictRefusesAWeakNonce(t *testing.T) {
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	message := []byte("message")
+	littleEndian := func(b []byte) *big.Int {
+		b = bytes.Clone(b)
+		slices.Reverse(b)
+		return new(big.Int).SetBytes(b)
+	}
+	order, _ := new(big.Int).SetString("7237005577332262213973186563042994240857116359379907606001950938285454250989", 10)
+
+	digest := sha512.Sum512(private.Seed())
+	digest[0] &= 0xf8
+	digest[31] = digest[31]&0x7f | 0x40
+	signature := [64]byte{0x01}
+	challenge := sha512.Sum512(slices.Concat(signature[:32], private[32:], message))
+	s := new(big.Int).Mul(littleEndian(challenge[:]), littleEndian(digest[:32]))
+	s.Mod(s, order).FillBytes(signature[32:])
+	slices.Reverse(signature[32:])
+
+	if !ed25519.Verify(ed25519.PublicKey(private[32:]), message, signature[:]) {
+		t.Fatal("the signature of this test is not one the standard library accepts")
+	}
+	if VerifyStrict([32]byte(private[32:]), message, signature) {
+		t.Error("a signature with a neutral nonce point is accepted")
 	}
 }
 

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"net/netip"
 	"slices"
 	"sync"
 	"testing"
@@ -110,15 +111,34 @@ type server struct {
 	reconnect frame.ReconnectChallenge
 }
 
-func newServer(t *testing.T) *server {
+// tlsBinding is a binding as TLS would give it, with a made up exporter.
+func tlsBinding(listener string, transport identity.Transport, exporter byte) identity.Binding {
+	return identity.Binding{Listener: listener, Transport: transport, Mode: identity.TLSExporter, Exporter: secret(exporter)}
+}
+
+func plainTCP(t *testing.T) identity.Binding {
 	t.Helper()
-	exporter := fill(0x5a)
-	binding, err := identity.TLS(exporter[:])
+	binding, err := identity.PlainTCP(netip.MustParseAddr("127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	return binding
+}
+
+// sent sends a request and returns a copy of what was written.
+func sent(session *login.Session, id uint32, body []byte) ([]byte, error) {
+	var payload []byte
+	err := session.Send(id, body, func(p []byte) error {
+		payload = bytes.Clone(p)
+		return nil
+	})
+	return payload, err
+}
+
+func newServer(t *testing.T) *server {
+	t.Helper()
 	return &server{
-		t: t, key: privateKey(0x41), binding: binding, version: 7,
+		t: t, key: privateKey(0x41), binding: tlsBinding("tcp", identity.TCP, 0x5a), version: 7,
 		kdf:       crypto.KDFParams{MemoryKB: crypto.MinMemoryKB, Time: crypto.MinTime, Parallelism: 1, Version: crypto.Argon2Version},
 		authority: "db.example:7331", expiresNS: testNow + 15*testSecond,
 		credential: publicKey(privateKey(0x42)),

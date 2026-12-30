@@ -26,14 +26,10 @@ func TestNormalize(t *testing.T) {
 		// Marks in the wrong order: the dot below comes first.
 		{"q\u0307\u0323", "q\u0323\u0307"},
 		{"d\u0307\u0323", "\u1e0d\u0307"},
-		// A singleton is replaced and never comes back.
-		{"\u212b", "\u00e5"},
-		// Hangul composes by arithmetic.
-		{"\u1112\u1161\u11ab", "\ud55c"},
-		{"\ud558\u11ab", "\ud55c"},
-		{"\u1112\u1161", "\ud558"},
+		{"\u00c5sa", "\u00e5sa"},
+		{"\ud55c", "\ud55c"},
 		// A pair that is excluded from composition stays apart.
-		{"\u0958", "\u0915\u093c"},
+		{"\u0915\u093c", "\u0915\u093c"},
 		// A mark of the same class in between keeps the second one away.
 		{"a\u0315\u0300\u05ae\u0062", "\u00e0\u05ae\u0315b"},
 	}
@@ -54,6 +50,20 @@ func TestNormalizeRefuses(t *testing.T) {
 		"not UTF-8":      "a\xff",
 		"256 bytes":      strings.Repeat("a", 256),
 		"128 characters": strings.Repeat("é", 128),
+
+		// Each would become another account.
+		"Kelvin sign":                 "\u212aim",
+		"angstrom sign":               "\u212bsa",
+		"Greek question mark":         "a\u037e",
+		"ligature":                    "o\ufb03ce",
+		"superscript":                 "a\u00b2",
+		"letter that never composes":  "\u0958",
+		"half-width Hangul":           "\uffa1",
+		"full-width sign":             "\uffe5",
+		"jamo of a syllable":          "\u1112\u1161\u11ab",
+		"jamo after a syllable":       "\ud558\u11ab",
+		"old jamo":                    "\ua960",
+		"old jamo of the second list": "\ud7b0",
 	}
 	for name, raw := range cases {
 		_, err := Normalize(raw)

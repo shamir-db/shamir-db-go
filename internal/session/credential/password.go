@@ -132,6 +132,9 @@ func (p *PasswordChange) Answer(ctx context.Context, c PasswordChallenge) ([]byt
 		return nil, err
 	}
 	defer fresh.Wipe()
+	if err := ctx.Err(); err != nil {
+		return nil, fault.Wrap(fault.Local, fault.CodeCanceled, changeStep, "nobody waits for the answer", err)
+	}
 	verify.NewStored, verify.NewServer = fresh.Stored, fresh.Server
 	return verify.Encode()
 }

@@ -4,6 +4,8 @@
 package identity
 
 import (
+	"net/netip"
+
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
@@ -31,11 +33,7 @@ const (
 	TLSExporter Mode = 1
 )
 
-// The TLS exporter that binds a login: this label, no context, this length.
-const (
-	ExporterLabel = "EXPORTER-ShamirDB-AUTH-v1"
-	ExporterBytes = 32
-)
+const exporterBytes = 32
 
 // Binding is what the transport guarantees about the channel.
 type Binding struct {
@@ -46,25 +44,21 @@ type Binding struct {
 	Exporter crypto.Secret
 }
 
-// TLS returns the binding of a TCP connection with TLS.
-func TLS(exporter []byte) (Binding, error) { return withExporter("tcp", TCP, exporter) }
-
-// WebSocketTLS returns the binding of a WebSocket connection with TLS.
-func WebSocketTLS(exporter []byte) (Binding, error) { return withExporter("ws", WebSocket, exporter) }
-
-// PlainTCP returns the binding of a loopback TCP connection without TLS.
-func PlainTCP() Binding { return withoutTLS("tcp", TCP) }
+// PlainTCP returns the binding of a TCP connection without TLS to remote, the
+// address the connection has, not the name that was dialled. Only loopback is
+// accepted: on a network anyone could read and change the session.
+func PlainTCP(remote netip.Addr) (Binding, error) {
+	if !remote.Unmap().IsLoopback() {
+		return Binding{}, fault.New(fault.Local, fault.CodeInput, "", "TCP without TLS is for loopback addresses only")
+	}
+	return withoutTLS("tcp", TCP), nil
+}
 
 // LocalSocket returns the binding of a Unix socket or a named pipe.
 func LocalSocket() Binding { return withoutTLS("unix", Local) }
 
-func withExporter(listener string, transport Transport, exporter []byte) (Binding, error) {
-	b := Binding{Listener: listener, Transport: transport, Mode: TLSExporter, Exporter: crypto.NewSecret(exporter)}
-	return b, b.Check()
-}
-
 func withoutTLS(listener string, transport Transport) Binding {
-	zeros := make([]byte, ExporterBytes)
+	zeros := make([]byte, exporterBytes)
 	return Binding{Listener: listener, Transport: transport, Mode: NoTLS, Exporter: crypto.NewSecret(zeros)}
 }
 
@@ -72,7 +66,7 @@ func withoutTLS(listener string, transport Transport) Binding {
 // zeros would be a TLS channel that is not bound.
 func (b Binding) Check() error {
 	exporter := b.Exporter.Bytes()
-	good := b.Listener != "" && len(exporter) == ExporterBytes
+	good := b.Listener != "" && len(exporter) == exporterBytes
 	switch b.Transport {
 	case TCP:
 		good = good && (b.Mode == NoTLS || b.Mode == TLSExporter)

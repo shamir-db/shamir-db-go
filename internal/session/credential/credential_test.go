@@ -18,9 +18,8 @@ import (
 func repeat(b byte, n int) []byte { return bytes.Repeat([]byte{b}, n) }
 
 func changeConfig() PasswordChangeConfig {
-	binding, err := identity.TLS(repeat(5, 32))
-	if err != nil {
-		panic(err)
+	binding := identity.Binding{
+		Listener: "tcp", Transport: identity.TCP, Mode: identity.TLSExporter, Exporter: crypto.NewSecret(repeat(5, 32)),
 	}
 	return PasswordChangeConfig{
 		Account: "Alice", Session: crypto.NewSecret(repeat(1, 32)), Binding: binding,
@@ -165,7 +164,14 @@ func TestEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	public := key.PublicKey()
-	e := Enrollment{Account: "alice", Server: identity.Pin{1}}
+	enrollment := func(e Enrollment, err error) Enrollment {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return e
+	}
+	e := enrollment(OwnEnrollment("Alice", identity.Pin{1}))
 	c := EnrollmentChallenge{ID: "ch-1", Nonce: repeat(0x21, 32), ExpiresAtNS: 9}
 
 	own, err := e.Transcript(public, c)
@@ -173,8 +179,8 @@ func TestEnrollment(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, change := range map[string]func(*Enrollment, *EnrollmentChallenge){
-		"server":    func(e *Enrollment, _ *EnrollmentChallenge) { e.Server = identity.Pin{2} },
-		"account":   func(e *Enrollment, _ *EnrollmentChallenge) { e.ForUser = "bob" },
+		"server":    func(e *Enrollment, _ *EnrollmentChallenge) { *e = enrollment(OwnEnrollment("alice", identity.Pin{2})) },
+		"account":   func(e *Enrollment, _ *EnrollmentChallenge) { *e = enrollment(EnrollmentFor("bob", identity.Pin{1})) },
 		"challenge": func(_ *Enrollment, c *EnrollmentChallenge) { c.ID = "ch-2" },
 		"nonce":     func(_ *Enrollment, c *EnrollmentChallenge) { c.Nonce = repeat(0x22, 32) },
 		"end":       func(_ *Enrollment, c *EnrollmentChallenge) { c.ExpiresAtNS = 10 },
@@ -195,7 +201,19 @@ func TestEnrollment(t *testing.T) {
 	if _, err := e.Add(ctx, nil, c); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("no key: %v", err)
 	}
-	if _, err := (Enrollment{Server: identity.Pin{1}}).Add(ctx, key, c); !errors.Is(err, fault.ErrLocal) {
+	// An empty name never falls back to the account of the session.
+	for _, name := range []string{"", " ", "\u3000"} {
+		if _, err := EnrollmentFor(name, identity.Pin{1}); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("another user %q: %v", name, err)
+		}
+		if _, err := OwnEnrollment(name, identity.Pin{1}); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("own account %q: %v", name, err)
+		}
+	}
+	if _, err := (Enrollment{}).Add(ctx, key, c); !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("no account: %v", err)
+	}
+	if _, err := (Enrollment{}).Begin(public, "label"); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("no account: %v", err)
 	}
 
@@ -203,7 +221,7 @@ func TestEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want, err := frame.AddKey("", "ch-1", public, [64]byte(ed25519.Sign(ed25519.NewKeyFromSeed(repeat(7, 32)), own)))
+	want, err := frame.AddKey(nil, "ch-1", public, [64]byte(ed25519.Sign(ed25519.NewKeyFromSeed(repeat(7, 32)), own)))
 	if err != nil || !bytes.Equal(body, want) {
 		t.Errorf("got %x, want %x, %v", body, want, err)
 	}
@@ -220,15 +238,24 @@ func TestEnrollmentBodies(t *testing.T) {
 		}
 	}
 	keyHex, signatureHex := hex.EncodeToString(public[:]), hex.EncodeToString(signature[:])
+	begin := func(e Enrollment, err error) func() ([]byte, error) {
+		return func() ([]byte, error) {
+			if err != nil {
+				return nil, err
+			}
+			return e.Begin(public, "lab")
+		}
+	}
+	carol := "carol"
 	rows := []struct {
 		name string
 		body func() ([]byte, error)
 		want string
 	}{
-		{"begin-self", func() ([]byte, error) { return Enrollment{Account: "alice"}.Begin(public, "lab") }, "811d8400c0010002c420" + keyHex + "03a36c6162"},
-		{"begin-user", func() ([]byte, error) { return Enrollment{ForUser: "Bob"}.Begin(public, "lab") }, "811d8400a3626f62010002c420" + keyHex + "03a36c6162"},
-		{"add-self", func() ([]byte, error) { return frame.AddKey("", "ch-1", public, signature) }, "811e8400c001a463682d3102c420" + keyHex + "03c440" + signatureHex},
-		{"add-user", func() ([]byte, error) { return frame.AddKey("carol", "ch-1", public, signature) }, "811e8400a56361726f6c01a463682d3102c420" + keyHex + "03c440" + signatureHex},
+		{"begin-self", begin(OwnEnrollment("alice", identity.Pin{})), "811d8400c0010002c420" + keyHex + "03a36c6162"},
+		{"begin-user", begin(EnrollmentFor("Bob", identity.Pin{})), "811d8400a3626f62010002c420" + keyHex + "03a36c6162"},
+		{"add-self", func() ([]byte, error) { return frame.AddKey(nil, "ch-1", public, signature) }, "811e8400c001a463682d3102c420" + keyHex + "03c440" + signatureHex},
+		{"add-user", func() ([]byte, error) { return frame.AddKey(&carol, "ch-1", public, signature) }, "811e8400a56361726f6c01a463682d3102c420" + keyHex + "03c440" + signatureHex},
 	}
 	for _, row := range rows {
 		if got, err := row.body(); err != nil || hex.EncodeToString(got) != row.want {

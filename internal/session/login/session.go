@@ -5,7 +5,6 @@ import (
 	"io"
 	"math"
 	"sync"
-	"sync/atomic"
 
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
@@ -13,9 +12,6 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 )
-
-// life is shared by a session, its reconnects and its resume states.
-type life struct{ over atomic.Bool }
 
 // sessionFacts are what a login learned besides the grant.
 type sessionFacts struct {
@@ -55,29 +51,54 @@ type Session struct {
 	grant    frame.Grant
 	holder   credential.Holder
 	sequence uint64
+	broken   bool
 }
 
+// newSession takes the secrets of grant and holder; life gets copies of its own.
 func newSession(facts sessionFacts, grant frame.Grant, holder credential.Holder, life *life) *Session {
+	life.advance(newGeneration(facts, grant, holder))
 	return &Session{facts: facts, life: life, digest: HandleDigest(grant.Handle), grant: grant, holder: holder}
 }
 
 // requestOverhead covers everything of a request but its body.
 const requestOverhead = 256
 
-// Request signs body as the next request of the connection and returns the
-// frame. The server takes requests only in the order of their numbers: keep
-// one lock around Request and the write. After a failed write close the
-// connection.
-func (s *Session) Request(id uint32, body []byte) ([]byte, error) {
+// Send signs body as the next request of the connection and gives the payload
+// to write, which puts it on the connection as one frame. The server takes
+// requests only in the order of their numbers, so Send holds a lock until
+// write returns; write needs a deadline of its own and must not keep the
+// payload, which is cleared. After a failed write the session refuses every
+// further request on this connection.
+func (s *Session) Send(id uint32, body []byte, write func(payload []byte) error) error {
 	const step = "request"
 	if len(body) > frame.MaxAfterLogin-requestOverhead {
-		return nil, fault.New(fault.Local, fault.CodeTooLarge, step, "the request is larger than a frame")
+		return fault.New(fault.Local, fault.CodeTooLarge, step, "the request is larger than a frame")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.life.over.Load() || s.grant.Handle.Len() == 0 {
-		return nil, sessionOver(step)
+	if s.life.ended() || s.grant.Handle.Len() == 0 {
+		return sessionOver(step)
 	}
+	if s.broken {
+		return fault.New(fault.Transport, fault.CodeIO, step, "an earlier write failed: the connection can not be used")
+	}
+	payload, err := s.sign(step, id, body)
+	if err != nil {
+		return err
+	}
+	defer clear(payload)
+	// Unset only by a write that returns without an error.
+	s.broken = true
+	if err := write(payload); err != nil {
+		return fault.Wrap(fault.Transport, fault.CodeIO, step, "the request may have been sent in part", err)
+	}
+	s.broken = false
+	s.sequence++
+	return nil
+}
+
+// sign needs the mutex.
+func (s *Session) sign(step string, id uint32, body []byte) ([]byte, error) {
 	if s.sequence == math.MaxUint64 {
 		return nil, fault.New(fault.Local, fault.CodeSequence, step, "the connection has no request numbers left")
 	}
@@ -89,18 +110,13 @@ func (s *Session) Request(id uint32, body []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The body may hold a password; the caller owns the only other copies.
+	// The body may hold a password.
 	defer clear(envelope)
 	proof, err := s.holder.Prove(RequestTranscript(header, envelope))
 	if err != nil {
 		return nil, at(step, err)
 	}
-	out, err := frame.Request(envelope, proof)
-	if err != nil {
-		return nil, err
-	}
-	s.sequence++
-	return out, nil
+	return frame.Request(envelope, proof)
 }
 
 // String names the session by its account only.
@@ -148,14 +164,21 @@ func (s *Session) ChangePassword(old, fresh crypto.Secret, keys credential.Activ
 	})
 }
 
-// Enrollment prepares adding a login key: to the session's account, or to
-// forUser if it is not empty.
-func (s *Session) Enrollment(forUser string) credential.Enrollment {
-	return credential.Enrollment{Account: s.facts.account, ForUser: forUser, Server: s.facts.pin}
+// EnrollOwnKey prepares adding a login key to the session's own account.
+func (s *Session) EnrollOwnKey() (credential.Enrollment, error) {
+	return credential.OwnEnrollment(s.facts.account, s.facts.pin)
 }
 
-// Wipe forgets the secrets of this connection. Resume states made before stay usable.
+// EnrollKeyFor prepares adding a login key to the account of another user,
+// which only an administrator may do. An empty name is refused.
+func (s *Session) EnrollKeyFor(user string) (credential.Enrollment, error) {
+	return credential.EnrollmentFor(user, s.facts.pin)
+}
+
+// Wipe forgets the secrets of this connection. A resume state somebody asked
+// for stays usable. It waits for a Send at work: close the connection first.
 func (s *Session) Wipe() {
+	s.life.release()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.grant.Handle.Wipe()
@@ -168,6 +191,6 @@ func (s *Session) Wipe() {
 // End is Wipe for a session that no longer exists on the server, after a
 // logout or a password change: its resume states are refused too.
 func (s *Session) End() {
-	s.life.over.Store(true)
+	s.life.end()
 	s.Wipe()
 }

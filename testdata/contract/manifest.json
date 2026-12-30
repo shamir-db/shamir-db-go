@@ -6,6 +6,8 @@
     "crates/net/shamir-connect/test-vectors/auth_key_enrollment_v1.json": "004537a1624879e1c2a1916a66e03f83af8964b36516eb9a9e63f8393b4ab4e7",
     "crates/net/shamir-connect/test-vectors/auth_key_session_v1.json": "71a32f06703361e938d82f812386f79e4586312415897498f65bac391cb57fe7",
     "crates/net/shamir-connect/test-vectors/auth_message_default.json": "7f201e14a72b83a2c8553ceb9403d9f3ae602766a7ea153f2ed552396e8fe23a",
+    "crates/net/shamir-connect/test-vectors/auth_ok_base.msgpack": "a9b16837594be210696a37c16cef47025ef524f55e30654fb4a4272a1574f664",
+    "crates/net/shamir-connect/test-vectors/auth_ok_hinted.msgpack": "f1c9bb0f04b0502c6f0a71c07f0edcc3f7f9408f85712f53bac0678201606f2d",
     "crates/net/shamir-connect/test-vectors/challenge_identity_v2.json": "331281a839c4d6346336447071548baf5f3801ee2f39ffd44b0a8edb101d9737",
     "crates/net/shamir-connect/test-vectors/challenge_layout_v2.json": "214accf2e521bb863f6a454cf3839f9a7cff415b57ef7adbcc6918c50fef0ca0",
     "crates/net/shamir-connect/test-vectors/challenge_outer_layout_v2.json": "3225051c98531454123730c0e80c048f953d2bafd420af334df8e7f9908b80f3",

@@ -76,7 +76,7 @@ func TestPasswordLogin(t *testing.T) {
 		t.Fatal("the identity of the session is not the one of the grant")
 	}
 	for want, body := range [][]byte{{0x01}, nil, bytes.Repeat([]byte{0x07}, 70_000)} {
-		request, err := session.Request(uint32(want)+9, body)
+		request, err := sent(session, uint32(want)+9, body)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -88,12 +88,8 @@ func TestPasswordLogin(t *testing.T) {
 }
 
 func TestPasswordLoginOnEveryChannel(t *testing.T) {
-	exporter := fill(0x5a)
-	socket, err := identity.WebSocketTLS(exporter[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, binding := range []identity.Binding{identity.PlainTCP(), identity.LocalSocket(), socket} {
+	socket := tlsBinding("ws", identity.WebSocket, 0x5b)
+	for _, binding := range []identity.Binding{plainTCP(t), identity.LocalSocket(), socket} {
 		s := newServer(t)
 		s.binding = binding
 		if _, err := s.passwordLogin(s.passwordConfig()); err != nil {
@@ -324,15 +320,6 @@ func TestPasswordLoginStates(t *testing.T) {
 	mustBeOver(t, h)
 
 	h = fresh()
-	if _, err := h.Start(); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Closed(); !errors.Is(err, fault.ErrLoginRefused) || !errors.Is(err, fault.ErrRefused) {
-		t.Errorf("a server that closes: %v", err)
-	}
-	mustBeOver(t, h)
-
-	h = fresh()
 	h.Abort()
 	mustBeOver(t, h)
 
@@ -345,8 +332,53 @@ func TestPasswordLoginStates(t *testing.T) {
 	if _, err := done.Next(context.Background(), []byte{0x90}); !errors.Is(err, fault.ErrWrongState) {
 		t.Errorf("a frame after the grant: %v", err)
 	}
-	if _, err := session.Request(1, []byte{1}); err != nil {
+	if _, err := sent(session, 1, []byte{1}); err != nil {
 		t.Errorf("the session after a stray frame: %v", err)
+	}
+}
+
+// TestLostConnection tells a refusal of the server from a connection that
+// anyone on the path could have cut.
+func TestLostConnection(t *testing.T) {
+	closed := fault.New(fault.Transport, fault.CodeClosed, "", "")
+	ended := fault.New(fault.Transport, fault.CodeEnded, "", "")
+	timeout := errors.New("i/o timeout")
+	cases := []struct {
+		name string
+		err  error
+		cut  bool
+		want error
+	}{
+		{"close frame", closed, false, fault.ErrLoginRefused},
+		{"close frame before a cut", closed, true, fault.ErrLoginRefused},
+		{"close_notify, or an end without TLS", ended, false, fault.ErrLoginRefused},
+		{"cut", ended, true, fault.ErrEnded},
+		{"timeout", timeout, false, timeout},
+		{"no error given", nil, true, fault.ErrEnded},
+	}
+	for _, c := range cases {
+		s := newServer(t)
+		h, err := login.NewPassword(s.passwordConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := h.Start()
+		if err != nil {
+			t.Fatal(err)
+		}
+		// After the proof the difference matters most: "wrong password" or not.
+		if _, err := h.Next(context.Background(), s.onAuthInit(out)); err != nil {
+			t.Fatal(err)
+		}
+		got := h.Lost(c.err, c.cut)
+		if !errors.Is(got, c.want) || errors.Is(got, fault.ErrRefused) != (c.want == fault.ErrLoginRefused) {
+			t.Errorf("%s: %v", c.name, got)
+		}
+		mustBeOver(t, h)
+		// Later losses change nothing.
+		if again := h.Lost(timeout, false); again != timeout {
+			t.Errorf("%s: a loss after the end: %v", c.name, again)
+		}
 	}
 }
 

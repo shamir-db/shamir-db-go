@@ -5,7 +5,9 @@
     "crates/client/shamir-client-node/src/tests/golden/requests.txt",
     "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json",
     "docs/guide-docs/client-server-protocol-spec/future-replies.txt",
-    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
+    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json",
+    "crates/net/shamir-connect/test-vectors/auth_ok_base.msgpack",
+    "crates/net/shamir-connect/test-vectors/auth_ok_hinted.msgpack"
   ],
   "globs": [
     "crates/net/shamir-connect/test-vectors/*.json"

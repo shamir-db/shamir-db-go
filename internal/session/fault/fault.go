@@ -51,6 +51,7 @@ const (
 	CodeCanceled       = "canceled"
 	CodeWrongState     = "wrong_state"
 	CodeClosed         = "connection_closed"
+	CodeEnded          = "connection_ended"
 	CodeIO             = "io_failed"
 	CodeTruncated      = "truncated_frame"
 	CodeTooLarge       = "frame_too_large"
@@ -62,6 +63,8 @@ const (
 	CodeSequence       = "sequence_exhausted"
 	CodeLoginRefused   = "login_refused"
 	CodePrimaryLogin   = "primary_login_required"
+	CodeReconnect      = "reconnect_refused"
+	CodeReconnectBusy  = "reconnect_in_progress"
 	CodePinMismatch    = "pin_mismatch"
 	CodeSignature      = "identity_sig_invalid"
 	CodeServerProof    = "server_authentication_failed"
@@ -78,15 +81,23 @@ var (
 	ErrRefused   error = &Error{Kind: Refused}
 	ErrIdentity  error = &Error{Kind: Identity}
 
-	ErrWrongState           error = &Error{Code: CodeWrongState}
-	ErrClosed               error = &Error{Kind: Transport, Code: CodeClosed}
-	ErrTooLarge             error = &Error{Code: CodeTooLarge}
-	ErrLayout               error = &Error{Kind: Protocol, Code: CodeLayout}
-	ErrKDFRejected          error = &Error{Kind: Protocol, Code: CodeKDF}
-	ErrExpired              error = &Error{Kind: Protocol, Code: CodeExpired}
-	ErrQueryVersion         error = &Error{Kind: Protocol, Code: CodeQueryVersion}
-	ErrLoginRefused         error = &Error{Kind: Refused, Code: CodeLoginRefused}
+	ErrWrongState error = &Error{Code: CodeWrongState}
+	// ErrClosed is a close the peer announced, ErrEnded a stream that ended
+	// between two frames without a word.
+	ErrClosed       error = &Error{Kind: Transport, Code: CodeClosed}
+	ErrEnded        error = &Error{Kind: Transport, Code: CodeEnded}
+	ErrTooLarge     error = &Error{Code: CodeTooLarge}
+	ErrLayout       error = &Error{Kind: Protocol, Code: CodeLayout}
+	ErrKDFRejected  error = &Error{Kind: Protocol, Code: CodeKDF}
+	ErrExpired      error = &Error{Kind: Protocol, Code: CodeExpired}
+	ErrQueryVersion error = &Error{Kind: Protocol, Code: CodeQueryVersion}
+	ErrLoginRefused error = &Error{Kind: Refused, Code: CodeLoginRefused}
+	// ErrPrimaryLoginRequired says that only a login helps, ErrReconnectRefused
+	// that another try after a pause can still continue the session, and
+	// ErrReconnectBusy that another reconnect of the session is under way.
 	ErrPrimaryLoginRequired error = &Error{Kind: Refused, Code: CodePrimaryLogin}
+	ErrReconnectRefused     error = &Error{Kind: Refused, Code: CodeReconnect}
+	ErrReconnectBusy        error = &Error{Kind: Local, Code: CodeReconnectBusy}
 	ErrPinMismatch          error = &Error{Kind: Identity, Code: CodePinMismatch}
 	ErrIdentitySignature    error = &Error{Kind: Identity, Code: CodeSignature}
 	ErrServerProof          error = &Error{Kind: Identity, Code: CodeServerProof}

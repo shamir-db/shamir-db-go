@@ -54,7 +54,7 @@ func NewPassword(c PasswordConfig) (*Handshake, error) {
 	if err := c.Binding.Check(); err != nil {
 		return nil, err
 	}
-	p := &passwordLogin{account: name, binding: c.Binding, trust: c.Trust, now: c.Now, random: c.Random}
+	p := &passwordLogin{account: name, binding: c.Binding, trust: ownTrust(c.Trust), now: c.Now, random: c.Random}
 	if err := p.now.check(); err != nil {
 		return nil, err
 	}
@@ -105,6 +105,10 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 		return nil, at(step, err)
 	}
 	p.password.Wipe()
+	// Argon2id does not look at ctx: no proof leaves after the deadline.
+	if err := p.stopped(ctx); err != nil {
+		return nil, at(step, err)
+	}
 	p.serverKey = c.ServerKey
 	p.message = identity.AuthMessage(p.account, c, p.nonce, p.binding, frame.LoginVersion)
 	p.await(p.onAuthOK, frame.MaxBeforeLogin, loginRefused("auth_ok",

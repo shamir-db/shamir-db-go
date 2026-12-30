@@ -38,6 +38,8 @@ var vectorFiles = map[string]string{
 	"auth_key_session_v1.json":             "TestVectorKeySession",
 	"session_frames_v1.json":               "TestVectorSessionFrames",
 	"numeric_session_envelopes.json":       "TestVectorEnvelopes",
+	"auth_ok_base.msgpack":                 "TestVectorAuthOK",
+	"auth_ok_hinted.msgpack":               "TestVectorAuthOK",
 	"rest_request_proof_v1.json":           "TestVectorHandleDigest; the proof itself is for the REST listener",
 
 	"fake_blob_default.json":           "not for a client: what the server answers about unknown accounts",
@@ -64,7 +66,7 @@ func TestEveryVectorFileIsNamed(t *testing.T) {
 	}
 }
 
-func loadVector(t *testing.T, name string, into any) {
+func readVector(t *testing.T, name string) []byte {
 	t.Helper()
 	if vectorFiles[name] == "" {
 		t.Fatalf("%s is not in the list of vector files", name)
@@ -73,7 +75,12 @@ func loadVector(t *testing.T, name string, into any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := json.Unmarshal(body, into); err != nil {
+	return body
+}
+
+func loadVector(t *testing.T, name string, into any) {
+	t.Helper()
+	if err := json.Unmarshal(readVector(t, name), into); err != nil {
 		t.Fatalf("%s: %v", name, err)
 	}
 }
@@ -190,8 +197,9 @@ func TestVectorAuthMessage(t *testing.T) {
 			Exporter    hexBytes  `json:"tls_exporter_hex"`
 			Version     uint8     `json:"supported_version"`
 		}
+		// auth_message_total_bytes of this file says 148 and is not read: the
+		// bytes themselves, the TOML twin and the server's own test have 149.
 		Expected struct {
-			Length  int      `json:"auth_message_total_bytes"`
 			Message hexBytes `json:"auth_message_hex"`
 		}
 	}
@@ -201,8 +209,8 @@ func TestVectorAuthMessage(t *testing.T) {
 	binding := identity.Binding{Listener: "tcp", Transport: identity.Transport(in.Transport), Mode: identity.Mode(in.Mode), Exporter: in.Exporter.secret()}
 	got := identity.AuthMessage(in.Username, challenge, in.ClientNonce.b32(), binding, in.Version)
 	same(t, "auth_message", got, v.Expected.Message)
-	if len(got) != v.Expected.Length {
-		t.Errorf("%d bytes, want %d", len(got), v.Expected.Length)
+	if len(got) != 149 {
+		t.Errorf("%d bytes, want 149", len(got))
 	}
 }
 
@@ -277,11 +285,7 @@ func TestVectorChallengeIdentity(t *testing.T) {
 	if !errors.Is(check(challenge, nonce, binding), fault.ErrIdentitySignature) {
 		t.Error("a challenge for another client nonce is accepted")
 	}
-	exporter := fill(0x01)
-	other, err := identity.TLS(exporter[:])
-	if err != nil {
-		t.Fatal(err)
-	}
+	other := tlsBinding("tcp", identity.TCP, 0x01)
 	if !errors.Is(check(challenge, in.ClientNonce.b32(), other), fault.ErrIdentitySignature) {
 		t.Error("a challenge from another TLS session is accepted")
 	}
@@ -317,6 +321,25 @@ func TestVectorChallengeLayouts(t *testing.T) {
 				}
 			default:
 				t.Errorf("%s/%s: unknown verdict %q", name, row.Name, row.Expected)
+			}
+		}
+	}
+}
+
+// TestVectorAuthOK reads frames the server itself wrote.
+func TestVectorAuthOK(t *testing.T) {
+	want := frame.AuthOK{
+		ServerProof: fill(1), ServerKey: fill(2), Signature: [64]byte(bytes.Repeat([]byte{3}, 64)), SessionID: fill(4), ExpiresAtNS: 7,
+	}
+	for name, upgrade := range map[string]bool{"auth_ok_base.msgpack": false, "auth_ok_hinted.msgpack": true} {
+		in := readVector(t, name)
+		want.KDFUpgrade = upgrade
+		if got, err := frame.ReadAuthOK(in); err != nil || got != want {
+			t.Errorf("%s: %+v, %v", name, got, err)
+		}
+		for cut := range len(in) {
+			if _, err := frame.ReadAuthOK(in[:cut]); !errors.Is(err, fault.ErrLayout) {
+				t.Fatalf("%s cut at %d: %v", name, cut, err)
 			}
 		}
 	}
@@ -442,7 +465,10 @@ func TestVectorEnrollment(t *testing.T) {
 	same(t, "public key", public[:], in.Public)
 	same(t, "fingerprint", fingerprint[:], want.Fingerprint)
 
-	enrollment := credential.Enrollment{Account: "Alice", Server: pin}
+	enrollment, err := credential.OwnEnrollment("Alice", pin)
+	if err != nil {
+		t.Fatal(err)
+	}
 	challenge := credential.EnrollmentChallenge{ID: in.ChallengeID, Nonce: in.Nonce, ExpiresAtNS: in.ExpiresAtNS}
 	transcript, err := enrollment.Transcript(public, challenge)
 	if err != nil {
@@ -456,7 +482,7 @@ func TestVectorEnrollment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantBody, err := frame.AddKey("", in.ChallengeID, public, want.Signature.b64())
+	wantBody, err := frame.AddKey(nil, in.ChallengeID, public, want.Signature.b64())
 	if err != nil {
 		t.Fatal(err)
 	}

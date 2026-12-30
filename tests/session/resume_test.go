@@ -81,7 +81,7 @@ func TestResume(t *testing.T) {
 		if next.Account() != testAccount || next.Pin() != session.Pin() || next.ExpiresAtNS() != session.ExpiresAtNS() || !next.KDFUpgrade() {
 			t.Fatalf("the session changed: %v", next)
 		}
-		request, err := next.Request(4, []byte{0x05})
+		request, err := sent(next, 4, []byte{0x05})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -94,151 +94,200 @@ func TestResume(t *testing.T) {
 
 func TestResumeOnAnotherTransport(t *testing.T) {
 	s, session := loggedIn(t)
-	exporter := fill(0x5b)
-	socket, err := identity.WebSocketTLS(exporter[:])
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.binding = socket
-	if _, err := s.resume(s.resumeConfig(stateOf(t, session)), nil); err != nil {
+	state := stateOf(t, session)
+	s.binding = tlsBinding("ws", identity.WebSocket, 0x5b)
+	if _, err := s.resume(s.resumeConfig(state), nil); err != nil {
 		t.Errorf("TCP to WebSocket: %v", err)
 	}
-
-	state := stateOf(t, session)
 	c := s.resumeConfig(state)
-	c.Binding = identity.PlainTCP()
+	c.Binding = plainTCP(t)
 	if _, err := login.NewResume(c); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("the handle would cross a channel without TLS: %v", err)
 	}
 }
 
-func TestResumeStateWorksOnce(t *testing.T) {
+// TestResumeStatesOfOneSession checks that every state follows the session:
+// one that is behind would send the caller to a login while the session lives.
+func TestResumeStatesOfOneSession(t *testing.T) {
 	s, session := loggedIn(t)
-	state := stateOf(t, session)
-	if _, err := s.resume(s.resumeConfig(state), nil); err != nil {
-		t.Fatal(err)
+	first, second := stateOf(t, session), stateOf(t, session)
+	for i, state := range []*login.ResumeState{first, second, first, first} {
+		h, err := s.resume(s.resumeConfig(state), nil)
+		if err != nil {
+			t.Fatalf("reconnect %d: %v", i, err)
+		}
+		if s.grant.Generation != uint64(i)+2 {
+			t.Fatalf("reconnect %d: generation %d", i, s.grant.Generation)
+		}
+		// Wiping the connection that was left does not touch the session.
+		session.Wipe()
+		session = h.Session()
 	}
-	h, err := s.resume(s.resumeConfig(state), nil)
-	wantFault(t, err, fault.ErrPrimaryLoginRequired)
-	mustBeOver(t, h)
 
-	// Two exchanges with one state: only the first sends a proof.
-	s, session = loggedIn(t)
-	state = stateOf(t, session)
-	start := func() (*login.Handshake, []byte) {
-		h, err := login.NewResume(s.resumeConfig(state))
-		if err != nil {
-			t.Fatal(err)
-		}
-		out, err := h.Start()
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h, s.onReconnect(out)
-	}
-	first, challenge1 := start()
-	second, challenge2 := start()
-	if _, err := first.Next(context.Background(), challenge1); err != nil {
+	// Two exchanges at once: only one proof leaves.
+	slow, slowChallenge := s.startResume(second)
+	fast, fastChallenge := s.startResume(first)
+	proof, err := fast.Next(context.Background(), fastChallenge)
+	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := second.Next(context.Background(), challenge2)
-	if !errors.Is(err, fault.ErrPrimaryLoginRequired) || out != nil {
-		t.Errorf("a second proof: %v", err)
+	if out, err := slow.Next(context.Background(), slowChallenge); !errors.Is(err, fault.ErrReconnectBusy) || out != nil {
+		t.Errorf("a second proof for one generation: %v", err)
+	}
+	if h, err := s.resume(s.resumeConfig(second), nil); !errors.Is(err, fault.ErrReconnectBusy) || h.Done() {
+		t.Errorf("a start while a proof is out: %v", err)
+	}
+	if _, err := fast.Next(context.Background(), s.onReconnectProof(proof)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.resume(s.resumeConfig(second), nil); err != nil {
+		t.Errorf("the slower state afterwards: %v", err)
 	}
 }
 
-func TestResumeForgetsAfterARefusal(t *testing.T) {
-	forgotten := func(t *testing.T, s *server, state *login.ResumeState) {
-		t.Helper()
-		h, err := login.NewResume(s.resumeConfig(state))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if out, err := h.Start(); !errors.Is(err, fault.ErrPrimaryLoginRequired) || out != nil {
-			t.Errorf("the state was kept: %v", err)
-		}
-	}
-
-	s, session := loggedIn(t)
-	state := stateOf(t, session)
+// mustNeedALogin checks that a state is given up: nothing is sent any more.
+func mustNeedALogin(t *testing.T, s *server, state *login.ResumeState) {
+	t.Helper()
 	h, err := login.NewResume(s.resumeConfig(state))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Start(); err != nil {
-		t.Fatal(err)
-	}
-	wantFault(t, h.Closed(), fault.ErrPrimaryLoginRequired)
-	forgotten(t, s, state)
-
-	// A challenge that does not know the session is a refusal too.
-	refusals := map[string]func(*frame.ReconnectChallenge){
-		"expired":            func(c *frame.ReconnectChallenge) { c.ExpiresAtNS = testNow - 1 },
-		"another nonce":      func(c *frame.ReconnectChallenge) { c.ClientNonce[0] ^= 1 },
-		"another handle":     func(c *frame.ReconnectChallenge) { c.HandleDigest[0] ^= 1 },
-		"another generation": func(c *frame.ReconnectChallenge) { c.Generation++ },
-		"another secret":     func(c *frame.ReconnectChallenge) { c.GenerationNonce = secret(0x01) },
-		"zero connection":    func(c *frame.ReconnectChallenge) { c.NewConnectionNonce = secret(0) },
-	}
-	for name, change := range refusals {
-		t.Run(name, func(t *testing.T) {
-			s, session := loggedIn(t)
-			state := stateOf(t, session)
-			h, err := s.resume(s.resumeConfig(state), func() []byte { return s.signReconnect(change) })
-			wantFault(t, err, fault.ErrPrimaryLoginRequired)
-			mustBeOver(t, h)
-			forgotten(t, s, state)
-		})
+	if out, err := h.Start(); !errors.Is(err, fault.ErrPrimaryLoginRequired) || out != nil {
+		t.Errorf("the state was kept: %v", err)
 	}
 }
 
-func TestResumeKeepsTheStateOtherwise(t *testing.T) {
-	cases := map[string]struct {
-		change func(*server) func() []byte
-		want   error
+// TestResumeForgets has the cases where the server has proved that it does not
+// continue this generation, and the ones after a proof was sent.
+func TestResumeForgets(t *testing.T) {
+	proven := map[string]func(*frame.ReconnectChallenge){
+		"another handle":     func(c *frame.ReconnectChallenge) { c.HandleDigest[0] ^= 1 },
+		"another generation": func(c *frame.ReconnectChallenge) { c.Generation++ },
+		"another secret":     func(c *frame.ReconnectChallenge) { c.GenerationNonce = secret(0x01) },
+	}
+	for name, change := range proven {
+		s, session := loggedIn(t)
+		state := stateOf(t, session)
+		h, err := s.resume(s.resumeConfig(state), func() []byte { return s.signReconnect(change) })
+		if !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+			t.Errorf("%s: %v", name, err)
+		}
+		mustBeOver(t, h)
+		mustNeedALogin(t, s, state)
+	}
+
+	closed := fault.New(fault.Transport, fault.CodeClosed, "", "")
+	ended := fault.New(fault.Transport, fault.CodeEnded, "", "")
+	afterProof := map[string]struct {
+		end  func(*login.Handshake) error
+		want error
 	}{
-		"unsigned challenge": {func(s *server) func() []byte {
+		"close": {func(h *login.Handshake) error { return h.Lost(closed, false) }, fault.ErrPrimaryLoginRequired},
+		"cut":   {func(h *login.Handshake) error { return h.Lost(ended, true) }, fault.ErrEnded},
+		"abort": {func(h *login.Handshake) error { h.Abort(); return nil }, nil},
+	}
+	for name, c := range afterProof {
+		s, session := loggedIn(t)
+		state := stateOf(t, session)
+		h, challenge := s.startResume(state)
+		if _, err := h.Next(context.Background(), challenge); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.end(h); !errors.Is(err, c.want) {
+			t.Errorf("%s after the proof: %v", name, err)
+		}
+		mustBeOver(t, h)
+		mustNeedALogin(t, s, state)
+	}
+
+	s, session := loggedIn(t)
+	state := stateOf(t, session)
+	state.Forget()
+	mustNeedALogin(t, s, state)
+	if _, err := sent(session, 1, nil); err != nil {
+		t.Errorf("the connection after Forget: %v", err)
+	}
+}
+
+// startResume starts a reconnect and returns the server's challenge.
+func (s *server) startResume(state *login.ResumeState) (*login.Handshake, []byte) {
+	s.t.Helper()
+	h, err := login.NewResume(s.resumeConfig(state))
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	out, err := h.Start()
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return h, s.onReconnect(out)
+}
+
+// TestResumeKeepsTheStateOtherwise has everything that can happen although the
+// server still holds the session.
+func TestResumeKeepsTheStateOtherwise(t *testing.T) {
+	signed := func(change func(*frame.ReconnectChallenge)) func(*server, *login.Handshake, []byte) error {
+		return func(s *server, h *login.Handshake, _ []byte) error {
+			_, err := h.Next(context.Background(), s.signReconnect(change))
+			return err
+		}
+	}
+	lost := func(code string, cut bool) func(*server, *login.Handshake, []byte) error {
+		return func(_ *server, h *login.Handshake, _ []byte) error {
+			return h.Lost(fault.New(fault.Transport, code, "", ""), cut)
+		}
+	}
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := map[string]struct {
+		fail func(*server, *login.Handshake, []byte) error
+		want error
+	}{
+		"close": {lost(fault.CodeClosed, false), fault.ErrReconnectRefused},
+		"end":   {lost(fault.CodeEnded, false), fault.ErrReconnectRefused},
+		"cut":   {lost(fault.CodeEnded, true), fault.ErrEnded},
+		"reset": {lost(fault.CodeIO, false), fault.ErrTransport},
+		"abort": {func(_ *server, h *login.Handshake, _ []byte) error { h.Abort(); return nil }, nil},
+		"deadline before the proof": {func(_ *server, h *login.Handshake, challenge []byte) error {
+			_, err := h.Next(canceled, challenge)
+			return err
+		}, context.Canceled},
+		"broken frame": {func(_ *server, h *login.Handshake, _ []byte) error {
+			_, err := h.Next(context.Background(), []byte{0x91})
+			return err
+		}, fault.ErrLayout},
+		"unsigned challenge": {func(s *server, h *login.Handshake, _ []byte) error {
 			s.alter["reconnect challenge"] = flip(16)
-			return func() []byte { return s.signReconnect(nil) }
+			_, err := h.Next(context.Background(), s.signReconnect(nil))
+			return err
 		}, fault.ErrIdentitySignature},
-		"another server": {func(s *server) func() []byte {
-			return func() []byte {
-				s.key = privateKey(0x44)
-				return s.signReconnect(func(c *frame.ReconnectChallenge) { c.ServerKey = publicKey(s.key) })
-			}
+		"another server": {func(s *server, h *login.Handshake, _ []byte) error {
+			s.key = privateKey(0x44)
+			_, err := h.Next(context.Background(), s.signReconnect(func(c *frame.ReconnectChallenge) { c.ServerKey = publicKey(s.key) }))
+			return err
 		}, fault.ErrPinMismatch},
-		"another key version": {func(s *server) func() []byte {
-			return func() []byte {
-				return s.signReconnect(func(c *frame.ReconnectChallenge) { c.ServerVersion++ })
-			}
-		}, fault.ErrPinMismatch},
-		"another audience": {func(s *server) func() []byte {
-			return func() []byte {
-				return s.signReconnect(func(c *frame.ReconnectChallenge) { c.Audience = "other" })
-			}
-		}, fault.ErrProtocol},
-		"an origin": {func(s *server) func() []byte {
-			return func() []byte {
-				return s.signReconnect(func(c *frame.ReconnectChallenge) { c.Origin = frame.Origin{Text: "https://a", Set: true} })
-			}
-		}, fault.ErrProtocol},
-		"another channel": {func(s *server) func() []byte {
-			return func() []byte {
-				return s.signReconnect(func(c *frame.ReconnectChallenge) { c.Exporter = secret(0x01) })
-			}
-		}, fault.ErrProtocol},
-		"broken frame": {func(*server) func() []byte { return func() []byte { return []byte{0x91} } }, fault.ErrLayout},
+		"another key version": {signed(func(c *frame.ReconnectChallenge) { c.ServerVersion++ }), fault.ErrPinMismatch},
+		// An old challenge of the server, replayed: also with the generation of its time.
+		"another nonce":    {signed(func(c *frame.ReconnectChallenge) { c.ClientNonce[0] ^= 1; c.Generation++ }), fault.ErrProtocol},
+		"expired":          {signed(func(c *frame.ReconnectChallenge) { c.ExpiresAtNS = testNow - 1 }), fault.ErrExpired},
+		"another audience": {signed(func(c *frame.ReconnectChallenge) { c.Audience = "other" }), fault.ErrProtocol},
+		"an origin": {signed(func(c *frame.ReconnectChallenge) {
+			c.Origin = frame.Origin{Text: "https://a", Set: true}
+		}), fault.ErrProtocol},
+		"another channel": {signed(func(c *frame.ReconnectChallenge) { c.Exporter = secret(0x01) }), fault.ErrProtocol},
+		"zero connection": {signed(func(c *frame.ReconnectChallenge) { c.NewConnectionNonce = secret(0) }), fault.ErrProtocol},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
 			s, session := loggedIn(t)
 			state := stateOf(t, session)
 			key := s.key
-			h, err := s.resume(s.resumeConfig(state), c.change(s))
-			wantFault(t, err, c.want)
+			h, challenge := s.startResume(state)
+			if err := c.fail(s, h, challenge); !errors.Is(err, c.want) {
+				t.Errorf("got %v, want %v", err, c.want)
+			}
 			mustBeOver(t, h)
 
-			// The right server still continues the session.
 			s.key, s.alter = key, map[string]func([]any) []any{}
 			if _, err := s.resume(s.resumeConfig(state), nil); err != nil {
 				t.Errorf("the state was lost: %v", err)
@@ -301,7 +350,7 @@ func TestResumeLifetime(t *testing.T) {
 	if _, err := session.ResumeState(); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
 		t.Errorf("a new state after the logout: %v", err)
 	}
-	if _, err := session.Request(1, nil); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+	if _, err := sent(session, 1, nil); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
 		t.Errorf("a request after the logout: %v", err)
 	}
 
@@ -309,7 +358,7 @@ func TestResumeLifetime(t *testing.T) {
 	s, session = loggedIn(t)
 	state = stateOf(t, session)
 	session.Wipe()
-	if _, err := session.Request(1, nil); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+	if _, err := sent(session, 1, nil); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
 		t.Errorf("a request on a closed connection: %v", err)
 	}
 	if _, err := s.resume(s.resumeConfig(state), nil); err != nil {
@@ -351,7 +400,7 @@ func TestResumeTruncated(t *testing.T) {
 // TestSessionPreparesAccountOperations checks that a session gives its own
 // facts to a password change and to an enrollment.
 func TestSessionPreparesAccountOperations(t *testing.T) {
-	s, session := loggedIn(t)
+	_, session := loggedIn(t)
 	change, err := session.ChangePassword(crypto.NewSecret([]byte(testPassword)), crypto.NewSecret([]byte("another good password")),
 		credential.KeepKeys, nil)
 	if err != nil {
@@ -363,8 +412,34 @@ func TestSessionPreparesAccountOperations(t *testing.T) {
 	}
 	change.Wipe()
 
-	enrollment := session.Enrollment("")
-	if enrollment.Account != testAccount || enrollment.Server != *s.pin() || enrollment.ForUser != "" {
-		t.Errorf("enrollment: %+v", enrollment)
+	key := loginKey(t, 0x45)
+	begun := func(e credential.Enrollment, err error) []byte {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := e.Begin(key.PublicKey(), "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return body
+	}
+	bob := "bob"
+	for name, target := range map[string]*string{"own": nil, "bob": &bob} {
+		want, err := frame.BeginEnrollment(target, key.PublicKey(), "laptop")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := begun(session.EnrollOwnKey())
+		if target != nil {
+			got = begun(session.EnrollKeyFor("Bob"))
+		}
+		if !bytes.Equal(got, want) {
+			t.Errorf("%s: got %x, want %x", name, got, want)
+		}
+	}
+	// A form field that was left empty does not enroll the key for the caller.
+	if _, err := session.EnrollKeyFor(""); !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("another user without a name: %v", err)
 	}
 }

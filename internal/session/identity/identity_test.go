@@ -1,12 +1,24 @@
 package identity
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/hex"
 	"errors"
+	"io"
 	"math"
+	"math/big"
+	"net"
+	"net/netip"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
@@ -21,43 +33,167 @@ func key(seed byte) (ed25519.PrivateKey, [32]byte) {
 }
 
 func TestBindings(t *testing.T) {
-	exporter := make([]byte, ExporterBytes)
-	exporter[5] = 1
-	tcp, err := TLS(exporter)
+	raw := make([]byte, exporterBytes)
+	raw[5] = 1
+	bound, zeros := crypto.NewSecret(raw), crypto.NewSecret(make([]byte, exporterBytes))
+	plain, err := PlainTCP(netip.MustParseAddr("127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	socket, err := WebSocketTLS(exporter)
-	if err != nil {
-		t.Fatal(err)
-	}
-	names := map[string]Binding{"tcp": tcp, "ws": socket, "unix": LocalSocket()}
-	for name, b := range names {
-		if b.Listener != name || b.Check() != nil || !b.Equal(b) {
-			t.Errorf("%s: %+v", name, b)
+	tcp := Binding{Listener: "tcp", Transport: TCP, Mode: TLSExporter, Exporter: bound}
+	socket := Binding{Listener: "ws", Transport: WebSocket, Mode: TLSExporter, Exporter: bound}
+	for _, b := range []Binding{plain, tcp, socket, LocalSocket()} {
+		if b.Check() != nil || !b.Equal(b) {
+			t.Errorf("%+v is refused", b)
 		}
 	}
-	if tcp.Equal(PlainTCP()) || tcp.Equal(socket) {
+	if plain.Listener != "tcp" || LocalSocket().Listener != "unix" {
+		t.Error("the names of the listeners changed")
+	}
+	if tcp.Equal(plain) || tcp.Equal(socket) {
 		t.Error("different channels are equal")
 	}
-	for _, bad := range [][]byte{nil, exporter[:31], make([]byte, ExporterBytes)} {
-		if _, err := TLS(bad); !errors.Is(err, fault.ErrLocal) {
-			t.Errorf("an exporter of %d bytes: %v", len(bad), err)
-		}
-	}
-	bound := crypto.NewSecret(exporter)
 	for _, bad := range []Binding{
 		{},
 		{Transport: TCP, Mode: TLSExporter, Exporter: bound},
+		{Listener: "tcp", Transport: TCP, Mode: TLSExporter},
+		{Listener: "tcp", Transport: TCP, Mode: TLSExporter, Exporter: crypto.NewSecret(raw[:31])},
+		{Listener: "tcp", Transport: TCP, Mode: TLSExporter, Exporter: zeros},
 		{Listener: "tcp", Transport: TCP, Mode: NoTLS, Exporter: bound},
 		{Listener: "tcp", Transport: TCP, Mode: 2, Exporter: bound},
-		{Listener: "ws", Transport: WebSocket, Mode: NoTLS, Exporter: PlainTCP().Exporter},
+		{Listener: "ws", Transport: WebSocket, Mode: NoTLS, Exporter: zeros},
 		{Listener: "unix", Transport: Local, Mode: TLSExporter, Exporter: bound},
 		{Listener: "x", Transport: 4, Mode: TLSExporter, Exporter: bound},
 	} {
 		if err := bad.Check(); !errors.Is(err, fault.ErrLocal) {
 			t.Errorf("%+v: %v", bad, err)
 		}
+	}
+}
+
+func TestPlainTCPIsForLoopback(t *testing.T) {
+	for _, text := range []string{"127.0.0.1", "127.9.9.9", "::1", "::ffff:127.0.0.1"} {
+		if _, err := PlainTCP(netip.MustParseAddr(text)); err != nil {
+			t.Errorf("%s: %v", text, err)
+		}
+	}
+	addresses := []netip.Addr{{}}
+	for _, text := range []string{"10.0.0.1", "0.0.0.0", "::", "::ffff:10.0.0.1", "fe80::1", "128.0.0.1"} {
+		addresses = append(addresses, netip.MustParseAddr(text))
+	}
+	for _, address := range addresses {
+		if _, err := PlainTCP(address); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("%s: %v", address, err)
+		}
+	}
+}
+
+// tlsPair connects a client to a server through memory. wire is the server's
+// end under its TLS.
+func tlsPair(t *testing.T, version uint16) (client *tls.Conn, watch *EndWatch, server *tls.Conn, wire net.Conn) {
+	t.Helper()
+	signer, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	certificate, err := x509.CreateCertificate(rand.Reader, template, template, signer.Public(), signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	near, wire := net.Pipe()
+	watch = Watch(near)
+	// The server is known by its pin, not by its certificate.
+	client = tls.Client(watch, &tls.Config{InsecureSkipVerify: true, MaxVersion: version})
+	server = tls.Server(wire, &tls.Config{
+		Certificates:           []tls.Certificate{{Certificate: [][]byte{certificate}, PrivateKey: signer}},
+		SessionTicketsDisabled: true,
+	})
+	t.Cleanup(func() {
+		_ = near.Close()
+		_ = wire.Close()
+	})
+	done := make(chan error, 1)
+	go func() { done <- server.Handshake() }()
+	if err := client.Handshake(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	return client, watch, server, wire
+}
+
+func TestTLSBinding(t *testing.T) {
+	client, _, server, _ := tlsPair(t, tls.VersionTLS13)
+	state := server.ConnectionState()
+	// What the server takes: its label with an empty context.
+	exporter, err := state.ExportKeyingMaterial("EXPORTER-ShamirDB-AUTH-v1", []byte{}, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcp, err := TLS(client.ConnectionState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Binding{Listener: "tcp", Transport: TCP, Mode: TLSExporter, Exporter: crypto.NewSecret(exporter)}); !tcp.Equal(want) {
+		t.Error("the client and the server have different bindings")
+	}
+	socket, err := WebSocketTLS(client.ConnectionState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (Binding{Listener: "ws", Transport: WebSocket, Mode: TLSExporter, Exporter: crypto.NewSecret(exporter)}); !socket.Equal(want) {
+		t.Error("the WebSocket binding differs")
+	}
+	other, _, _, _ := tlsPair(t, tls.VersionTLS13)
+	if b, err := TLS(other.ConnectionState()); err != nil || b.Equal(tcp) {
+		t.Errorf("two connections have one binding: %v", err)
+	}
+
+	old, _, _, _ := tlsPair(t, tls.VersionTLS12)
+	for name, state := range map[string]tls.ConnectionState{"TLS 1.2": old.ConnectionState(), "no handshake": {}} {
+		if _, err := TLS(state); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestEndWatchTellsACloseFromACut(t *testing.T) {
+	cases := map[string]struct {
+		end func(server *tls.Conn, wire net.Conn) error
+		cut bool
+	}{
+		"close_notify": {func(server *tls.Conn, _ net.Conn) error { return server.Close() }, false},
+		"cut":          {func(_ *tls.Conn, wire net.Conn) error { return wire.Close() }, true},
+	}
+	for name, c := range cases {
+		client, watch, server, wire := tlsPair(t, tls.VersionTLS13)
+		done := make(chan error, 1)
+		go func() { done <- c.end(server, wire) }()
+		// crypto/tls says the same in both cases.
+		if n, err := client.Read(make([]byte, 1)); n != 0 || !errors.Is(err, io.EOF) {
+			t.Errorf("%s: %d bytes, %v", name, n, err)
+		}
+		if watch.Cut() != c.cut {
+			t.Errorf("%s: cut is %v", name, watch.Cut())
+		}
+		if err := <-done; err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// TestRotationTranscriptBytes has the bytes written out: the tag, SHA-256 of
+// the previous key, the current key, the end.
+func TestRotationTranscriptBytes(t *testing.T) {
+	previous, current := [32]byte(bytes.Repeat([]byte{0x11}, 32)), [32]byte(bytes.Repeat([]byte{0x22}, 32))
+	want := "5348414d49522d524f544154452d50524f4f462d7631" +
+		"02d449a31fbb267c8f352e9968a79e3e5fc95c1bbeaa502fd6454ebde5a4bedc" +
+		"2222222222222222222222222222222222222222222222222222222222222222" +
+		"17979cff0cbda400"
+	if got := hex.EncodeToString(RotationTranscript(previous, current, 1_700_000_003_600_000_000)); got != want {
+		t.Errorf("got %s\nwant %s", got, want)
 	}
 }
 

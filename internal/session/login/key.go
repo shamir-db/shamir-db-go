@@ -70,7 +70,7 @@ func NewKey(c KeyConfig) (*Handshake, error) {
 	if err := c.Binding.Check(); err != nil {
 		return nil, err
 	}
-	k := &keyLogin{signer: c.Signer, binding: c.Binding, trust: c.Trust, now: c.Now, random: c.Random}
+	k := &keyLogin{signer: c.Signer, binding: c.Binding, trust: ownTrust(c.Trust), now: c.Now, random: c.Random}
 	if err := k.now.check(); err != nil {
 		return nil, err
 	}
@@ -129,8 +129,8 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	k.challenge, k.hash = c, crypto.SHA256(transcript)
 
 	proofs := frame.KeyProofs{ChallengeID: c.ChallengeID, ServerKey: c.ServerKey, TranscriptHash: k.hash}
-	if err := ctx.Err(); err != nil {
-		return nil, fault.Wrap(fault.Local, fault.CodeCanceled, step, "canceled before the signature", err)
+	if err := k.stopped(ctx); err != nil {
+		return nil, at(step, err)
 	}
 	if proofs.Credential, err = credential.Sign(ctx, k.signer, CredentialTranscript(k.hash)); err != nil {
 		return nil, at(step, err)

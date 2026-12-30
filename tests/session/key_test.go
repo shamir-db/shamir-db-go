@@ -70,7 +70,7 @@ func TestKeyLogin(t *testing.T) {
 		t.Fatalf("session: %v", session)
 	}
 	for want := range uint64(3) {
-		request, err := session.Request(1, []byte{byte(want)})
+		request, err := sent(session, 1, []byte{byte(want)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,6 +208,73 @@ func TestKeyLoginSigner(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 		mustBeOver(t, h)
+	}
+}
+
+// waitingSigner holds a signature back until it is told to go on.
+type waitingSigner struct {
+	*credential.Ed25519
+	asked, release chan struct{}
+}
+
+func (w *waitingSigner) Sign(ctx context.Context, message []byte) ([]byte, error) {
+	close(w.asked)
+	<-w.release
+	return w.Ed25519.Sign(ctx, message)
+}
+
+// TestKeyLoginAbortedWhileSigning aborts from another goroutine, as a timeout does.
+func TestKeyLoginAbortedWhileSigning(t *testing.T) {
+	s := newServer(t)
+	c := s.keyConfig()
+	signer := &waitingSigner{Ed25519: loginKey(t, 0x42), asked: make(chan struct{}), release: make(chan struct{})}
+	c.Signer = signer
+	h, err := login.NewKey(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := h.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	challenge := s.onHello(out)
+	go func() {
+		<-signer.asked
+		h.Abort()
+		close(signer.release)
+	}()
+	out, err = h.Next(context.Background(), challenge)
+	if f := wantFault(t, err, fault.ErrLocal); f.Code != fault.CodeCanceled || out != nil {
+		t.Errorf("an aborted login: % x, %v", out, err)
+	}
+	mustBeOver(t, h)
+}
+
+func TestLoginKeepsItsOwnPin(t *testing.T) {
+	s := newServer(t)
+	password, key := s.passwordConfig(), s.keyConfig()
+	first, err := login.NewPassword(password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := login.NewKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The caller reuses its variables while the logins run.
+	*password.Trust.Pin, *key.Trust.Pin = identity.Pin{}, identity.Pin{}
+	out, err := first.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Next(context.Background(), s.onAuthInit(out)); err != nil {
+		t.Errorf("a login with a password: %v", err)
+	}
+	if out, err = second.Start(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := second.Next(context.Background(), s.onHello(out)); err != nil {
+		t.Errorf("a login with a key: %v", err)
 	}
 }
 

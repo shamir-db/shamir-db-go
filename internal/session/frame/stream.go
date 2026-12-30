@@ -43,13 +43,14 @@ func AppendClose(dst []byte) []byte { return append(dst, 0, 0, 0, 0) }
 const firstRead = 4 << 10
 
 // Read takes one frame from a byte stream. After any error the stream may
-// stand inside a frame: close the connection. fault.ErrClosed is a clean end
+// stand inside a frame: close the connection. fault.ErrClosed is a close the
+// peer announced with an empty frame, fault.ErrEnded an end of the stream
 // between two frames.
 func Read(r io.Reader, limit int) ([]byte, error) {
 	var prefix [prefixBytes]byte
 	if n, err := io.ReadFull(r, prefix[:]); err != nil {
 		if n == 0 && errors.Is(err, io.EOF) {
-			return nil, closed()
+			return nil, fault.New(fault.Transport, fault.CodeEnded, "", "the connection ended between two frames")
 		}
 		return nil, broken(err)
 	}
@@ -100,7 +101,7 @@ func checkLength(prefix [prefixBytes]byte, limit int) (int, error) {
 }
 
 func closed() error {
-	return fault.New(fault.Transport, fault.CodeClosed, "", "the peer closed the connection")
+	return fault.New(fault.Transport, fault.CodeClosed, "", "the peer announced the end of the connection")
 }
 
 func broken(err error) error {

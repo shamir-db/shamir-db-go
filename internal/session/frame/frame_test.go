@@ -64,7 +64,7 @@ func TestReadRefusals(t *testing.T) {
 		in   io.Reader
 		want error
 	}{
-		{"clean end", bytes.NewReader(nil), fault.ErrClosed},
+		{"end between frames", bytes.NewReader(nil), fault.ErrEnded},
 		{"close frame", bytes.NewReader([]byte{0, 0, 0, 0}), fault.ErrClosed},
 		{"end in the prefix", bytes.NewReader([]byte{0, 0, 0}), io.ErrUnexpectedEOF},
 		{"end after the prefix", bytes.NewReader([]byte{0, 0, 0, 2}), io.ErrUnexpectedEOF},
@@ -78,8 +78,10 @@ func TestReadRefusals(t *testing.T) {
 		if !errors.Is(err, c.want) || got != nil {
 			t.Errorf("%s: %d bytes, %v", c.name, len(got), err)
 		}
-		if errors.Is(err, fault.ErrClosed) != (c.want == fault.ErrClosed) {
-			t.Errorf("%s: a break is not a clean close: %v", c.name, err)
+		for _, end := range []error{fault.ErrClosed, fault.ErrEnded} {
+			if errors.Is(err, end) != (c.want == end) {
+				t.Errorf("%s: another kind of end: %v", c.name, err)
+			}
 		}
 	}
 	for name, message := range map[string][]byte{
@@ -408,33 +410,43 @@ func TestEveryReaderHasTheLimitOfItsStage(t *testing.T) {
 	}
 }
 
-// TestPromisesTakeNoMemory gives every reader containers inside containers,
-// each with the largest count the rest of the frame allows.
+// TestPromisesTakeNoMemory gives the readers of lists a flat list as long as a
+// frame allows, whose first element already is a wrong one. The frame is well
+// formed, so only a reader that trusts the count takes memory for it.
 func TestPromisesTakeNoMemory(t *testing.T) {
-	hostile := func(head []byte, marker byte, perElement int) []byte {
-		b := bytes.Clone(head)
-		for MaxBeforeLogin-len(b) > 5 {
-			count := (MaxBeforeLogin - len(b) - 5) / perElement
-			b = append(b, marker, 0, 0, byte(count>>8), byte(count))
-		}
-		return append(b, make([]byte, MaxBeforeLogin-len(b))...)
+	// list replaces the nil at the end of head by a container of count elements.
+	list := func(head []byte, marker byte, count, elementBytes int) []byte {
+		b := make([]byte, 0, len(head)+4+count*elementBytes)
+		b = append(b, head[:len(head)-1]...)
+		b = append(b, marker, byte(count>>24), byte(count>>16), byte(count>>8), byte(count))
+		return append(b, bytes.Repeat([]byte{0xc0}, count*elementBytes)...)
 	}
-	bodies := [][]byte{hostile(nil, 0xdd, 1), hostile(nil, 0xdf, 2)}
-	// The last element of a grant and of auth_ok is where a list may stand.
 	grant := grantFrame(t, nil)
-	bodies = append(bodies, hostile(grant[:len(grant)-1], 0xdd, 1), hostile(grant[:len(grant)-1], 0xdf, 2))
-	for name, reader := range allReaders {
-		for i, body := range bodies {
-			var before, after runtime.MemStats
-			runtime.ReadMemStats(&before)
-			err := reader.read(body)
-			runtime.ReadMemStats(&after)
-			if err == nil {
-				t.Errorf("%s accepts the body %d", name, i)
-			}
-			if taken := after.TotalAlloc - before.TotalAlloc; taken > 16*MaxBeforeLogin {
-				t.Errorf("%s takes %d bytes for the body %d of %d bytes", name, taken, i, len(body))
-			}
+	names := grantFrame(t, []any{dictionary(entry{Key: uint64(5), Value: nil})})
+	push := []byte{0x92, rolePush, 0xc0}
+	cases := map[string]struct {
+		body   []byte
+		read   func([]byte) error
+		reason string
+	}{
+		"dictionaries": {list(grant, 0xdd, MaxAfterLogin-len(grant)-4, 1), allReaders["activation grant"].read, "not a map"},
+		"entries":      {list(names, 0xdd, maxDictionaryEntries, 1), allReaders["activation grant"].read, "not an array"},
+		"too many":     {list(names, 0xdd, maxDictionaryEntries+1, 1), allReaders["activation grant"].read, "too many"},
+		"push members": {list(push, 0xdf, (MaxAfterLogin-len(push)-4)/2, 2), allReaders["reply"].read, "not an unsigned number"},
+	}
+	for name, c := range cases {
+		if len(c.body) > MaxAfterLogin || extent(c.body) != len(c.body) {
+			t.Fatalf("%s: %d bytes that are not one value", name, len(c.body))
+		}
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := c.read(c.body)
+		runtime.ReadMemStats(&after)
+		if !errors.Is(err, fault.ErrLayout) || !strings.Contains(err.Error(), c.reason) {
+			t.Errorf("%s: %v", name, err)
+		}
+		if taken := after.TotalAlloc - before.TotalAlloc; taken > 64<<10 {
+			t.Errorf("%s takes %d bytes", name, taken)
 		}
 	}
 }

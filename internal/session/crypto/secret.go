@@ -11,28 +11,31 @@ const redacted = "[redacted]"
 
 // Secret is a byte string that no formatting shows. Copies share the bytes.
 //
-// The bytes lie behind a pointer: fmt does not call methods of unexported
-// fields, and prints a nested pointer as an address.
+// Only a closure holds the bytes. fmt does not call the methods of a value in
+// an unexported field but walks it by reflection, and with a verb that does
+// not fit it follows even a pointer; reflection has no way into a closure.
 type Secret struct {
-	bytes *[]byte
+	box func() *[]byte
 }
 
 // NewSecret takes a copy of b. The caller still owns b and clears it.
 func NewSecret(b []byte) Secret {
 	own := make([]byte, len(b))
 	copy(own, b)
-	return Secret{bytes: &own}
+	return ownSecret(own)
 }
 
 // ownSecret takes b itself.
-func ownSecret(b []byte) Secret { return Secret{bytes: &b} }
+func ownSecret(b []byte) Secret {
+	return Secret{box: func() *[]byte { return &b }}
+}
 
 // Bytes returns the bytes themselves, nil after Wipe. Do not keep or change them.
 func (s Secret) Bytes() []byte {
-	if s.bytes == nil {
+	if s.box == nil {
 		return nil
 	}
-	return *s.bytes
+	return *s.box()
 }
 
 // Len returns the number of bytes.
@@ -44,11 +47,12 @@ func (s Secret) Clone() Secret { return NewSecret(s.Bytes()) }
 // Wipe clears the bytes for every copy of s. It is best effort: copies the
 // runtime or a library made are out of reach.
 func (s Secret) Wipe() {
-	if s.bytes == nil {
+	if s.box == nil {
 		return
 	}
-	clear(*s.bytes)
-	*s.bytes = nil
+	bytes := s.box()
+	clear(*bytes)
+	*bytes = nil
 }
 
 // Format prints a placeholder for every verb.
