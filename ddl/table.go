@@ -29,16 +29,17 @@ func (op CreateTableOp) Repo(name string) CreateTableOp {
 }
 
 // IfNotExists makes it no error that there is one already, whatever its rules are; the
-// reply says which it was.
+// reply says which it was. In a migration it has no effect.
 func (op CreateTableOp) IfNotExists() CreateTableOp {
 	op.made = op.made.Set("if_not_exists", true)
 	return op
 }
 
-// Schema adds rules for the records. The table appears with them or not at all. It has no
-// index yet, so Unique and a ForeignKey to itself have to wait for AddSchemaRule.
+// Schema adds rules for the records, at least one. The table appears with them or not at
+// all. It has no index yet, so Unique and a ForeignKey to itself have to wait for
+// AddSchemaRule.
 func (op CreateTableOp) Schema(rules ...FieldRule) CreateTableOp {
-	op.made = op.made.Append("schema", ruleList(rules), "Schema")
+	op.made = op.made.Append("schema", ruleList(rules, "a table without rules is made without Schema"), "Schema")
 	return op
 }
 
@@ -49,16 +50,13 @@ func (op CreateTableOp) Retention(retention Retention) CreateTableOp {
 }
 
 // DropTableOp removes a table.
-type DropTableOp struct {
-	operation
-	step
-}
+type DropTableOp struct{ operation }
 
 // DropTable removes a table with its records. It needs Confirm. A table that a foreign key
 // of another one points at stays.
 func DropTable(name string) DropTableOp {
 	made := draft.Operation("ddl.DropTableOp", "DropTable", "drop_table", "repo", "hmac", "if_exists", "cascade")
-	return DropTableOp{operation: operation{made.Named("drop_table", name, "a table").Set("repo", mainRepo)}}
+	return DropTableOp{operation{made.Named("drop_table", name, "a table").Set("repo", mainRepo)}}
 }
 
 // Repo removes the table of this name in another repository.
@@ -199,8 +197,10 @@ func KeepCurrent() Retention {
 	return r
 }
 
-// Keep keeps the versions that meet all of the limits: MaxVersions, MaxAge, or both.
-// MinVersions makes an exception from MaxAge.
+// Keep keeps an old version as long as one of the limits keeps it: MaxVersions, MaxAge or
+// MinVersions. So with MaxVersions(10) and a MaxAge of 30 days a record has its last ten old
+// versions, however old they are, and besides all others of the last 30 days, however many
+// they are. For an upper bound on either, only that limit is given.
 func Keep(limits ...RetentionOption) Retention {
 	r := newRetention()
 	form.Apply(&r, limits)
@@ -217,17 +217,20 @@ func Keep(limits ...RetentionOption) Retention {
 // RetentionOption is one limit of Keep.
 type RetentionOption func(*Retention)
 
-// MaxVersions keeps at most so many old versions of a record.
+// MaxVersions keeps the last so many old versions of a record. Others stay only as long as
+// MaxAge keeps them.
 func MaxVersions(versions uint64) RetentionOption {
 	return func(r *Retention) { r.made = r.made.Set("max_count", versions) }
 }
 
-// MaxAge removes a version so long after it was replaced, in whole seconds.
+// MaxAge keeps a version for so long after it was replaced, in whole seconds. Older ones
+// stay only while they are among those of MaxVersions or MinVersions.
 func MaxAge(age time.Duration) RetentionOption {
 	return func(r *Retention) { r.made = r.made.Put("max_age_secs", draft.Seconds(age), "Keep", "MaxAge") }
 }
 
-// MinVersions keeps this many versions of a record, however old they are.
+// MinVersions keeps the last so many old versions of a record beside a MaxAge, however old
+// they are. Beside MaxVersions, which keeps as many or more, it changes nothing.
 func MinVersions(versions uint64) RetentionOption {
 	return func(r *Retention) { r.made = r.made.Set("min_count", versions) }
 }
@@ -235,8 +238,9 @@ func MinVersions(versions uint64) RetentionOption {
 // SetRetentionOp changes how many old versions a table keeps.
 type SetRetentionOp struct{ operation }
 
-// SetRetention changes how many old versions a table keeps from now on. It needs Confirm.
-// A replica does not take this over: it is set there too.
+// SetRetention changes how many old versions a table keeps. It needs Confirm. Those that are
+// there already and that nothing keeps any more go too, with the next write of their
+// record. A replica does not take this over: it is set there too.
 func SetRetention(table string, retention Retention) SetRetentionOp {
 	made := draft.Operation("ddl.SetRetentionOp", "SetRetention", "set_retention", "repo", "retention", "hmac")
 	made = made.Named("set_retention", table, "a table").Set("repo", mainRepo)
@@ -264,18 +268,38 @@ func purge(call, table, kind, member string, before form.Part, what string) Purg
 	return PurgeHistoryOp{operation{made.Set("scope", value.Object{{Name: kind, Value: value.Object{{Name: member, Value: before.Tree}}}})}}
 }
 
-// PurgeHistoryBefore removes the versions that were replaced before a moment, once and for
-// good. It needs Confirm. The moment is counted in milliseconds: one with a fraction of a
-// millisecond, such as time.Now gives, is refused, so it goes through its Truncate.
+// PurgeHistoryBefore removes the versions that were replaced before a moment of the past,
+// once and for good. It needs Confirm. It looks neither at MaxVersions nor at MinVersions.
+// The moment is counted in milliseconds, and what is less than one is cut off.
 func PurgeHistoryBefore(table string, moment time.Time) PurgeHistoryOp {
-	return purge("PurgeHistoryBefore", table, "older_than", "timestamp", draft.Moment(moment), "moment")
+	before := draft.Moment(moment)
+	if moment.After(time.Now()) {
+		before.Err = form.Refuse("it is in the future, which would be the whole history: PurgeAllHistory removes that")
+	}
+	return purge("PurgeHistoryBefore", table, "older_than", "timestamp", before, "moment")
 }
 
 // PurgeHistoryOlderThan does the same with the versions that were replaced so long ago, in
-// whole seconds.
+// whole seconds and at least one.
 func PurgeHistoryOlderThan(table string, age time.Duration) PurgeHistoryOp {
-	return purge("PurgeHistoryOlderThan", table, "older_than_age", "age_secs", draft.Whole(age, time.Second, "seconds"), "age")
+	before := draft.Seconds(age)
+	if age == 0 {
+		before.Err = form.Refuse("0 would be the whole history: PurgeAllHistory removes that")
+	}
+	return purge("PurgeHistoryOlderThan", table, ofAge, ageSeconds, before, "age")
 }
+
+// PurgeAllHistory removes all old versions of the records of a table, once and for good, and
+// keeps the present ones. It needs Confirm. What an open transaction or cursor still reads
+// stays.
+func PurgeAllHistory(table string) PurgeHistoryOp {
+	return purge("PurgeAllHistory", table, ofAge, ageSeconds, form.Part{Tree: uint64(0)}, "")
+}
+
+const (
+	ofAge      = "older_than_age"
+	ageSeconds = "age_secs"
+)
 
 // Repo takes the table of this name in another repository.
 func (op PurgeHistoryOp) Repo(name string) PurgeHistoryOp {
@@ -315,63 +339,5 @@ func (op ChangesSinceOp) Limit(commits uint64) ChangesSinceOp {
 // that was dropped and created again shows.
 func (op ChangesSinceOp) Incarnations() ChangesSinceOp {
 	op.made = op.made.Set("incarnations", true)
-	return op
-}
-
-// InternerDumpOp reads the names of the fields of a repository.
-type InternerDumpOp struct{ operation }
-
-// InternerDump gives the names of all fields of a repository with their ids. The client
-// does that by itself when it needs them.
-func InternerDump() InternerDumpOp {
-	made := draft.Operation("ddl.InternerDumpOp", "InternerDump", "interner_dump", "since", "incarnation")
-	return InternerDumpOp{operation{made.Set("interner_dump", mainRepo)}}
-}
-
-// Repo reads another repository.
-func (op InternerDumpOp) Repo(name string) InternerDumpOp {
-	op.made = op.made.Put("interner_dump", draft.Name(name, "a repository"), "Repo")
-	return op
-}
-
-// Since gives only the names that came after this id into the dictionary of this
-// incarnation, as an earlier reply has named them.
-func (op InternerDumpOp) Since(id value.FieldID, incarnation [16]byte) InternerDumpOp {
-	op.made = op.made.Set("since", uint64(id)).Set("incarnation", incarnation[:])
-	return op
-}
-
-// InternerTouchOp gives ids to names of fields.
-type InternerTouchOp struct{ operation }
-
-// maxTouched is how many names one request registers, maxTouchedBytes how long one is.
-const (
-	maxTouched      = 256
-	maxTouchedBytes = 256
-)
-
-// InternerTouch gives an id to each of these names of fields that has none, and returns the
-// ids of all. The incarnation is that of the dictionary, from a reply to InternerDump. The
-// client does that by itself for what it writes.
-func InternerTouch(incarnation [16]byte, names ...string) InternerTouchOp {
-	made := draft.Operation("ddl.InternerTouchOp", "InternerTouch", "interner_touch", "names", "incarnation")
-	made = made.Set("interner_touch", mainRepo).Put("names", draft.Names(names, "a field"))
-	switch {
-	case len(names) == 0:
-		made = made.Note(form.Refuse("no name is given"))
-	case len(names) > maxTouched:
-		made = made.Note(form.Refuse("one request takes at most %d names, not %d", maxTouched, len(names)))
-	}
-	for i, name := range names {
-		if len(name) > maxTouchedBytes {
-			made = made.Note(form.Refuse("the name has more than %d bytes", maxTouchedBytes), form.Item("name", i))
-		}
-	}
-	return InternerTouchOp{operation{made.Set("incarnation", incarnation[:])}}
-}
-
-// Repo registers the names in another repository.
-func (op InternerTouchOp) Repo(name string) InternerTouchOp {
-	op.made = op.made.Put("interner_touch", draft.Name(name, "a repository"), "Repo")
 	return op
 }

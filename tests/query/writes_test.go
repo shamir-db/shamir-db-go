@@ -69,8 +69,8 @@ func changeCases() []testCase {
 			`{"delete_from": "users", "where": `+adultsWant+`, "select": {"fields": ["name"]}, "expected_version": 9}`),
 		operation("delete returning records", query.Delete("users", adults).Repo("second").Returning(),
 			`{"delete_from": ["second", "users"], "where": `+adultsWant+`, "select": {}}`),
-		operation("call", query.Call("people.reindex", 37, "Ada", nil, query.Fn("NOW")),
-			`{"call": "people.reindex", "repo": "main", "params": [37, "Ada", null, {"$fn": "NOW"}]}`),
+		operation("go: call with arguments", query.Call("people.reindex", 37, "Ada", nil, query.Fn("datetime/now")),
+			`{"call": "people.reindex", "repo": "main", "params": [37, "Ada", null, {"$fn": "datetime/now"}]}`),
 		operation("call without arguments", query.Call("people.audit").Repo("second"), `{"call": "people.audit", "repo": "second"}`),
 		queries("call with a result", source.Add("audit", query.Call("people.audit", query.Result("source").Column(name))), `{
 			"source": {
@@ -136,15 +136,15 @@ func storedCases() []testCase {
 			]`,
 		},
 		{
-			"computed values",
+			"go: computed values",
 			map[string]any{
-				"created_at": query.Fn("NOW"),
+				"created_at": query.Fn("datetime/now"),
 				"name":       query.Fn("strings/concat", email, city, "x", 1.5, nil),
 				"score":      query.Apply(query.OpAdd, 1, query.Apply(query.OpNeg, 2)),
 				"tags":       []any{query.Cond(query.Literal(2).Gt(1), "yes", "no")},
 			},
 			`{
-				"created_at": {"$fn": "NOW"},
+				"created_at": {"$fn": "datetime/now"},
 				"name": {"$fn": {
 					"name": "strings/concat",
 					"args": [{"$ref": ["email"]}, {"$ref": ["address", "city"]}, "x", 1.5, null]

@@ -11,14 +11,15 @@ import (
 // Code is what a function or a validator runs: a Module or a Source.
 type Code struct {
 	// member is `wasm` or `source`, language what the server calls it.
-	member, language, text string
-	err                    error
+	member, language string
+	text             form.Hidden[string]
+	err              error
 }
 
 // Module is a compiled WebAssembly module, the bytes of a `.wasm` file. Uploading one takes
 // a superuser.
 func Module(wasm []byte) Code {
-	code := Code{member: "wasm", language: "wasm", text: base64.StdEncoding.EncodeToString(wasm)}
+	code := Code{member: "wasm", language: "wasm", text: form.Hide(base64.StdEncoding.EncodeToString(wasm))}
 	if len(wasm) == 0 {
 		code.err = form.In(form.Refuse("the module is empty"), "Module")
 	}
@@ -28,7 +29,7 @@ func Module(wasm []byte) Code {
 // Source is a text in the language `shamir`, which the server compiles. It takes no other
 // one: Rust is built into a module first.
 func Source(text string) Code {
-	code := Code{member: "source", language: "shamir", text: text, err: form.In(form.Text(text), "Source")}
+	code := Code{member: "source", language: "shamir", text: form.Hide(text), err: form.In(form.Text(text), "Source")}
 	if text == "" {
 		code.err = form.In(form.Refuse("the source is empty"), "Source")
 	}
@@ -43,7 +44,7 @@ func (c Code) put(made draft.Object) draft.Object {
 	if c.member == "" {
 		return made.Note(form.Refuse("the code is empty: it is made by Module or Source"), "code")
 	}
-	return made.Note(c.err).Set(c.member, c.text).Set("lang", c.language)
+	return made.Note(c.err).Set(c.member, c.text.Get()).Set("lang", c.language)
 }
 
 // Optimization says when the server compiles a module a second time, for speed.
@@ -95,8 +96,8 @@ type CreateFunctionOp struct {
 // CreateFunction stores a function under a name, which may lead through folders:
 // `reports/daily/sum`. It belongs to the server, not to a database.
 //
-// It needs Confirm with Replace, with Security(Definer) and with SecretGrants. A migration
-// takes none of these three.
+// It needs Confirm with Replace, with Security(Definer) and with SecretGrants, and a
+// migration takes none of these three.
 func CreateFunction(name string, code Code) CreateFunctionOp {
 	made := draft.Operation("ddl.CreateFunctionOp", "CreateFunction",
 		"create_function", "source", "wasm", "replace", "visibility", "security", "secret_grants", "net_grants", "lang",
@@ -185,15 +186,12 @@ func AlterFunction(name string, how Optimization) AlterFunctionOp {
 }
 
 // DropFunctionOp removes a function.
-type DropFunctionOp struct {
-	operation
-	step
-}
+type DropFunctionOp struct{ operation }
 
 // DropFunction removes a function. It needs Confirm.
 func DropFunction(name string) DropFunctionOp {
 	made := draft.Operation("ddl.DropFunctionOp", "DropFunction", "drop_function", "if_exists", "hmac")
-	return DropFunctionOp{operation: operation{made.Named("drop_function", name, "a function")}}
+	return DropFunctionOp{operation{made.Named("drop_function", name, "a function")}}
 }
 
 // IfExists makes it no error that there is none; the reply says which it was.
@@ -242,26 +240,24 @@ func ListFunctions() Op {
 // ListFunctionsIn lists the functions of a folder and of those inside of it:
 // ListFunctionsIn("reports/daily").
 func ListFunctionsIn(folder string) Op {
-	return Op{operation{newOp("ListFunctionsIn", "list", "folder").Set("list", "functions").Named("folder", folder, "a folder")}}
+	made := newOp("ListFunctionsIn", "list", "folder").Set("list", "functions")
+	return Op{operation{inFolder(made, "folder", folder)}}
 }
 
-// CreateFunctionFolder makes a folder for functions, by the names that lead to it:
-// CreateFunctionFolder("reports", "daily").
-func CreateFunctionFolder(path ...string) Op {
-	return Op{operation{newOp("CreateFunctionFolder", "create_function_folder").Put("create_function_folder", folder(path))}}
+// inFolder gives an operation the path of a folder as one text.
+func inFolder(made draft.Object, member, path string) draft.Object {
+	return made.Note(draft.Folder(path).Err).Set(member, path)
+}
+
+// CreateFunctionFolder makes a folder for functions: CreateFunctionFolder("reports/daily").
+func CreateFunctionFolder(path string) Op {
+	return Op{operation{newOp("CreateFunctionFolder", "create_function_folder").Put("create_function_folder", draft.Folder(path))}}
 }
 
 // RenameFunctionFolder gives a folder another path. What is in it moves along.
-func RenameFunctionFolder(from, to []string) Op {
+func RenameFunctionFolder(from, to string) Op {
 	made := newOp("RenameFunctionFolder", "rename_function_folder", "to")
-	return Op{operation{made.Put("rename_function_folder", folder(from), "from").Put("to", folder(to), "to")}}
-}
-
-func folder(path []string) form.Part {
-	if len(path) == 0 {
-		return form.Part{Err: form.Refuse("a folder has at least one name")}
-	}
-	return draft.Names(path, "a folder")
+	return Op{operation{made.Put("rename_function_folder", draft.Folder(from), "from").Put("to", draft.Folder(to), "to")}}
 }
 
 // ListFunctionFolders lists all folders of functions.
@@ -273,7 +269,7 @@ func ListFunctionFolders() Op {
 // ListFunctionFoldersIn("reports").
 func ListFunctionFoldersIn(parent string) Op {
 	made := newOp("ListFunctionFoldersIn", "list", "parent").Set("list", "function_folders")
-	return Op{operation{made.Named("parent", parent, "a folder")}}
+	return Op{operation{inFolder(made, "parent", parent)}}
 }
 
 // CreateValidatorOp stores a validator.
@@ -304,16 +300,13 @@ func (op CreateValidatorOp) Confirm() CreateValidatorOp {
 }
 
 // DropValidatorOp removes a validator.
-type DropValidatorOp struct {
-	operation
-	step
-}
+type DropValidatorOp struct{ operation }
 
 // DropValidator removes a validator. It needs Confirm, and UnbindValidator before it for
 // every table that has it.
 func DropValidator(name string) DropValidatorOp {
 	made := draft.Operation("ddl.DropValidatorOp", "DropValidator", "drop_validator", "if_exists", "hmac")
-	return DropValidatorOp{operation: operation{made.Named("drop_validator", name, "a validator")}}
+	return DropValidatorOp{operation{made.Named("drop_validator", name, "a validator")}}
 }
 
 // IfExists makes it no error that there is none; the reply says which it was.
@@ -356,14 +349,11 @@ const (
 )
 
 // BindValidatorOp attaches a validator to a table.
-type BindValidatorOp struct {
-	operation
-	step
-}
+type BindValidatorOp struct{ operation }
 
 // BindValidator lets a validator see these kinds of writes to a table of a database. Of
 // several validators the one with the lowest priority, from 1000 to 9999, is asked first.
-// Binding one again changes its priority and its kinds. It takes a superuser.
+// Binding one again changes its priority and its kinds. A migration cannot do it.
 func BindValidator(name, db, table string, priority uint16, writes ...WriteKind) BindValidatorOp {
 	made := draft.Operation("ddl.BindValidatorOp", "BindValidator", "bind_validator", "db", "repo", "table", "ops", "priority")
 	made = boundTo(made.Named("bind_validator", name, "a validator"), db, table)
@@ -383,7 +373,7 @@ func BindValidator(name, db, table string, priority uint16, writes ...WriteKind)
 	if priority < minPriority || priority > maxPriority {
 		made = made.Note(form.Refuse("it is from %d to %d, not %d", minPriority, maxPriority, priority), "priority")
 	}
-	return BindValidatorOp{operation: operation{made}}
+	return BindValidatorOp{operation{made}}
 }
 
 func boundTo(made draft.Object, db, table string) draft.Object {

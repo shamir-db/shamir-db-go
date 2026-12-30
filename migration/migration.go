@@ -8,23 +8,33 @@
 //
 // The database keeps a journal of what was applied. Plan and Apply say from which state
 // they start, and the server refuses them when the journal says otherwise. So a program
-// asks for the Status first, applies one migration, and asks again; it does the same when
-// a reply was lost, instead of sending Apply twice.
+// asks for the Status first, applies one migration, and asks again. What it does when a
+// reply was lost is said at Apply.
 //
 // # A migration does not change
 //
 // The journal has the checksum of every migration, and a migration that was edited since
-// no longer matches it. A mistake is repaired by a further migration. The checksum is the
-// same in every client of ShamirDB, so a program may take its migrations along from one
-// language to another. It is computed here and never given.
+// no longer matches it. A mistake is repaired by a further migration. The checksum is
+// computed here and never given.
+//
+// The same migration has the same checksum in every client of ShamirDB. But this module
+// always writes what others may leave out: the tokenizer of a full-text index, the metric of
+// a vector index and the language of a source. A migration of another client that was
+// applied without one of these has another checksum here. It stays out of Plan, which needs
+// only those that come after the head.
 //
 // # What a migration can do
 //
 // Its steps are operations of package ddl, in the order in which they take effect. The
-// server applies none that would need Confirm: DropTable, DropIndex, DropFunction,
-// DropValidator, and CreateFunction or CreateValidator with Replace, Definer or
-// SecretGrants. Those are sent on their own, and so are rules with OneOf, ForeignKey,
-// Unique, Scalar or Compare.
+// server applies none that would need Confirm. So DropTable, DropIndex, DropFunction and
+// DropValidator are no steps, and New refuses CreateFunction and CreateValidator with
+// Replace, Definer or SecretGrants. BindValidator is no step either, because nothing would
+// look at the records that are there. All of these are sent on their own, and so are rules
+// with OneOf, ForeignKey, Unique, Scalar or Compare.
+//
+// What a step makes must not be there yet, and what it renames must be. IfNotExists and
+// IfExists do not help: the migration is refused all the same, with the code `exists` when
+// it makes a table or an index that is there.
 package migration
 
 import (
@@ -34,13 +44,15 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/named/canonical"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// Step is an operation of package ddl that may stand in a migration.
+// Step is an operation of package ddl that may stand in a migration. Those that the server
+// applies in none are of another type, see the package comment.
 type Step interface {
 	query.Operation
 	// MigrationStep is for the packages of this module.
@@ -51,7 +63,12 @@ type Step interface {
 // use it.
 type Migration struct {
 	first form.First
-	body  canonical.Migration
+	held  form.Hidden[body]
+}
+
+// body is a migration in its two forms. It is empty when nobody has made the migration.
+type body struct {
+	canonical.Migration
 	// parts are the steps as they are sent.
 	parts []any
 }
@@ -60,7 +77,8 @@ type Migration struct {
 // place among all migrations of the program, which begin with 1 and have no gaps; the name
 // is for people.
 func New(id string, ordinal uint64, name string, steps ...Step) Migration {
-	m := Migration{body: canonical.Migration{ID: id, Ordinal: ordinal, Name: name}}
+	var m Migration
+	made := body{Migration: canonical.Migration{ID: id, Ordinal: ordinal, Name: name}}
 	if strings.TrimSpace(id) == "" {
 		m.first.Note(form.Refuse("a migration has no id"), "id")
 	}
@@ -75,14 +93,12 @@ func New(id string, ordinal uint64, name string, steps ...Step) Migration {
 		if len(op) == 0 {
 			continue
 		}
-		m.body.Steps = append(m.body.Steps, op)
-		m.parts = append(m.parts, value.Object{{Name: "operation", Value: op[0].Name}, {Name: "payload", Value: op}})
+		made.Steps = append(made.Steps, op)
+		made.parts = append(made.parts, value.Object{{Name: "operation", Value: op[0].Name}, {Name: "payload", Value: op}})
 	}
+	m.held = form.Hide(made)
 	return m
 }
-
-// builtIn are the functions of an index that the server knows without looking.
-var builtIn = []any{"lower", "upper", "trim", "length"}
 
 func stepOf(step Step) (value.Object, error) {
 	if form.IsNil(step) {
@@ -91,13 +107,27 @@ func stepOf(step Step) (value.Object, error) {
 	part := step.Operation()
 	op, _ := part.Tree.(value.Object)
 	for _, member := range op {
-		switch {
-		case member.Name == "hmac":
-			return nil, form.Refuse("a step takes no Confirm: the server applies no migration with an operation that needs it, so send that one alone")
-		case member.Name == "request_id":
+		gated := ""
+		switch member.Name {
+		case "hmac":
+			gated = "Confirm"
+		case "replace":
+			if on, _ := member.Value.(bool); on {
+				gated = "Replace"
+			}
+		case "security":
+			if member.Value == string(ddl.Definer) {
+				gated = "Security(Definer)"
+			}
+		case "secret_grants":
+			if names, _ := member.Value.([]any); len(names) > 0 {
+				gated = "SecretGrants"
+			}
+		case "request_id":
 			return nil, form.Refuse("a step takes no RequestID: Status tells what has become of a migration")
-		case member.Name == "functional_op" && !slices.Contains(builtIn, member.Value):
-			return nil, form.Refuse("the function of an index is one of lower, upper, trim and length in a migration")
+		}
+		if gated != "" {
+			return nil, form.Refuse("a step takes no %s: the server applies no migration with an operation that needs a confirmation, so send that one alone", gated)
 		}
 	}
 	return op, part.Err
@@ -106,9 +136,9 @@ func stepOf(step Step) (value.Object, error) {
 // DependsOn says that a function calls others. The plan of a migration that replaces one
 // of them names the functions to look at.
 func (m Migration) DependsOn(function string, others ...string) Migration {
-	step := form.Quote("DependsOn", function)
+	step, made := form.Quote("DependsOn", function), m.held.Get()
 	m.first.Note(form.Name(strings.TrimSpace(function), "a function"), step)
-	if slices.ContainsFunc(m.body.Dependencies, func(d canonical.Dependency) bool { return d.Function == function }) {
+	if slices.ContainsFunc(made.Dependencies, func(d canonical.Dependency) bool { return d.Function == function }) {
 		m.first.Note(form.Refuse("the function is given twice: name all others in one call"), step)
 	}
 	for i, other := range others {
@@ -117,13 +147,15 @@ func (m Migration) DependsOn(function string, others ...string) Migration {
 			m.first.Note(form.Refuse("it names a function twice"), step)
 		}
 	}
-	m.body.Dependencies = append(slices.Clip(m.body.Dependencies), canonical.Dependency{Function: function, On: slices.Clone(others)})
+	made.Dependencies = append(slices.Clip(made.Dependencies), canonical.Dependency{Function: function, On: slices.Clone(others)})
+	m.held = form.Hide(made)
 	return m
 }
 
 // Format shows the id and how many steps there are, and none of their values.
 func (m Migration) Format(state fmt.State, _ rune) {
-	form.Show(state, "migration.Migration", fmt.Sprintf("%s, %d steps", form.Quote("id", m.body.ID), len(m.body.Steps)))
+	made := m.held.Get()
+	form.Show(state, "migration.Migration", fmt.Sprintf("%s, %d steps", form.Quote("id", made.ID), len(made.Steps)))
 }
 
 // Checksum tells a migration from every other one, and from an edited one.
@@ -152,7 +184,7 @@ func (m Migration) Checksum() (Checksum, error) {
 
 func (m Migration) sum() (Checksum, error) {
 	encoding := canonical.Current
-	if m.body.IsOlder() {
+	if m.held.Get().IsOlder() {
 		encoding = canonical.BeforeFieldIDs
 	}
 	return m.sumIn(encoding)
@@ -162,10 +194,10 @@ func (m Migration) sumIn(encoding canonical.Form) (Checksum, error) {
 	switch {
 	case m.first.Err != nil:
 		return Checksum{}, m.first.Err
-	case m.body.ID == "":
+	case m.held.Get().ID == "":
 		return Checksum{}, form.Refuse("the migration is empty: it is made by New")
 	}
-	sum, err := m.body.Checksum(encoding)
+	sum, err := m.held.Get().Checksum(encoding)
 	var wrong *canonical.StepError
 	if errors.As(err, &wrong) {
 		err = form.In(form.Refuse("%v", wrong.Err), form.Item("step", wrong.Step))
@@ -179,17 +211,18 @@ func (m Migration) submission(applied bool) form.Part {
 	if err == nil && !applied {
 		_, err = m.sumIn(canonical.Current)
 	}
+	made := m.held.Get()
 	var o form.Object
 	o.Fail(err)
 	o.Set("metadata", value.Object{
-		{Name: "id", Value: m.body.ID},
-		{Name: "ordinal", Value: m.body.Ordinal},
-		{Name: "display_name", Value: m.body.Name},
+		{Name: "id", Value: made.ID},
+		{Name: "ordinal", Value: made.Ordinal},
+		{Name: "display_name", Value: made.Name},
 		{Name: "canonical_version", Value: uint64(canonical.Version)},
 	})
-	if len(m.body.Dependencies) > 0 {
-		dependencies := make([]any, len(m.body.Dependencies))
-		for i, dependency := range m.body.Dependencies {
+	if len(made.Dependencies) > 0 {
+		dependencies := make([]any, len(made.Dependencies))
+		for i, dependency := range made.Dependencies {
 			others := make([]any, len(dependency.On))
 			for j, other := range dependency.On {
 				others[j] = other
@@ -198,7 +231,7 @@ func (m Migration) submission(applied bool) form.Part {
 		}
 		o.Set("function_dependencies", dependencies)
 	}
-	steps := m.parts
+	steps := made.parts
 	if steps == nil {
 		steps = []any{}
 	}

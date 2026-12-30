@@ -25,7 +25,7 @@ type Object struct {
 	isRepo bool
 	// members are all that the object can have, in the order of the wire. One that was not
 	// given is absent.
-	members value.Object
+	members form.Hidden[value.Object]
 	err     error
 }
 
@@ -33,11 +33,11 @@ type absent struct{}
 
 // Part begins a part of an operation, of this public type and with these members.
 func Part(about string, members ...string) Object {
-	o := Object{about: about, members: make(value.Object, len(members))}
+	all := make(value.Object, len(members))
 	for i, name := range members {
-		o.members[i] = value.Member{Name: name, Value: absent{}}
+		all[i] = value.Member{Name: name, Value: absent{}}
 	}
-	return o
+	return Object{about: about, members: form.Hide(all)}
 }
 
 // Operation begins an operation that this call makes. The first member is the one that
@@ -54,12 +54,13 @@ func (o Object) Set(name string, tree any) Object {
 		// Part says so.
 		return o
 	}
-	at := slices.IndexFunc(o.members, func(member value.Member) bool { return member.Name == name })
+	all := slices.Clone(o.members.Get())
+	at := slices.IndexFunc(all, func(member value.Member) bool { return member.Name == name })
 	if at < 0 {
 		return o.Note(form.Refuse("%s has no member %q", o.about, name))
 	}
-	o.members = slices.Clone(o.members)
-	o.members[at].Value = tree
+	all[at].Value = tree
+	o.members = form.Hide(all)
 	return o
 }
 
@@ -84,7 +85,7 @@ func (o Object) Append(name string, list form.Part, steps ...string) Object {
 
 // Get gives a member, or nil when it was not given.
 func (o Object) Get(name string) any {
-	node, _ := tree.Get(o.members, name)
+	node, _ := tree.Get(o.members.Get(), name)
 	if node == any(absent{}) {
 		return nil
 	}
@@ -95,11 +96,11 @@ func (o Object) Get(name string) any {
 func (o Object) Has(name string) bool { return o.Get(name) != nil }
 
 // IsEmpty reports whether nobody has begun the object.
-func (o Object) IsEmpty() bool { return o.members == nil }
+func (o Object) IsEmpty() bool { return o.members.IsEmpty() }
 
 // Knows reports whether the object can have a member.
 func (o Object) Knows(name string) bool {
-	return slices.ContainsFunc(o.members, func(member value.Member) bool { return member.Name == name })
+	return slices.ContainsFunc(o.members.Get(), func(member value.Member) bool { return member.Name == name })
 }
 
 // Note remembers a mistake, if there was none before.
@@ -122,8 +123,9 @@ func (o Object) Part() form.Part {
 	case o.IsEmpty():
 		return form.Part{Err: form.Refuse("it is empty: a variable of its type was never set")}
 	}
-	given := make(value.Object, 0, len(o.members))
-	for _, member := range o.members {
+	all := o.members.Get()
+	given := make(value.Object, 0, len(all))
+	for _, member := range all {
 		if member.Value != any(absent{}) {
 			given = append(given, member)
 		}

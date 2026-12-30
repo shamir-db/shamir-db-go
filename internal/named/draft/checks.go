@@ -7,6 +7,7 @@ import (
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // OneOf takes a word that has to be one of its type.
@@ -53,16 +54,36 @@ func Seconds(length time.Duration) form.Part {
 	return part
 }
 
-// Moment counts the milliseconds since 1970. A moment with a fraction of one is refused.
+// Moment counts the milliseconds since 1970. What is less than one is cut off.
 func Moment(moment time.Time) form.Part {
 	since := moment.UnixMilli()
-	switch {
-	case since < 0:
+	if since < 0 {
 		return form.Part{Err: form.Refuse("the time %s is before 1970", moment.UTC().Format(time.RFC3339))}
-	case !time.UnixMilli(since).Equal(moment):
-		return form.Part{Err: form.Refuse("the time has a fraction of a millisecond, which would be lost: use its Truncate(time.Millisecond)")}
 	}
 	return form.Part{Tree: uint64(since)}
+}
+
+// ID takes the id that a program or a reply has for an operation.
+func ID(id value.RecordID) form.Part {
+	if id == (value.RecordID{}) {
+		return form.Part{Err: form.Refuse("the id is empty: value.NewRecordID makes a new one")}
+	}
+	return form.Part{Tree: id}
+}
+
+// Folder takes the path of a folder of functions, `reports/daily`, and gives its names.
+func Folder(path string) form.Part {
+	if path == "" {
+		return form.Part{Err: form.Refuse("a folder has no name")}
+	}
+	var names []any
+	for name := range strings.SplitSeq(path, "/") {
+		if err := form.Name(name, "a folder in the path "+tree.Quote(path)); err != nil {
+			return form.Part{Err: err}
+		}
+		names = append(names, name)
+	}
+	return form.Part{Tree: names}
 }
 
 // Positive takes a number that cannot be 0; what says of what it is.

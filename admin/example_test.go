@@ -30,15 +30,18 @@ func ExampleChmod() {
 	// {"op":"execute","query_version":5,"db":"shop","batch":{"id":1,"queries":{"db":{"chmod":{"database":"shop"},"mode":493,"hmac":"confirm"},"repo":{"chmod":{"store":["shop","main"]},"mode":457,"hmac":"confirm"},"group":{"chgrp":{"table":["shop","main","orders"]},"group":3,"hmac":"confirm"},"table":{"chmod":{"table":["shop","main","orders"]},"mode":504,"hmac":"confirm"}}}}
 }
 
-// A new user. The password goes to the server and into no log.
+// A new user. A log may have the request: the password is not in it. The text of Named, which
+// goes to the server, has it.
 func ExampleCreateScramUserRequest() {
-	request := admin.CreateScramUserRequest("ann", "a long passphrase").Confirm()
+	password := "a long passphrase" // It comes from the user, or from a store of secrets.
+	request := admin.CreateScramUserRequest("ann", password).Confirm()
+	if _, err := request.Named(); err != nil {
+		fmt.Println(err)
+		return
+	}
 	fmt.Println(request)
-	text, err := request.Named()
-	fmt.Println(string(text), err)
 	// Output:
 	// admin.Request{CreateScramUserRequest "ann"}
-	// {"op":"create_scram_user","name":"ann","password":"a long passphrase","roles":[],"hmac":"confirm"} <nil>
 }
 
 // A server that has a copy of the repository `main` of another one.

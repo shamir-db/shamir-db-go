@@ -4,6 +4,7 @@ package value
 import (
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids"
 )
@@ -127,6 +128,10 @@ func ParseDecimal(text string) (Decimal, error) {
 	}
 	return Decimal(text), nil
 }
+
+// NewRecordID makes an id that nobody else has, for what a program names itself: the
+// RequestID of an operation on an index. A record gets its id from the server.
+func NewRecordID() RecordID { return ids.NewRecord(time.Now()) }
 
 // ParseRecordID strictly parses canonical base58btc text for a 16-byte ID.
 func ParseRecordID(text string) (RecordID, error) {

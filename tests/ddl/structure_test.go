@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/named/draft"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -187,17 +188,8 @@ func indexCases() []testCase {
 				"vector_metric": "cosine",
 				"vector_quantization": "sq8"
 			}`),
-		operation("create_index for words", ddl.CreateIndex("notes", "by_body", ddl.FullText(body, ddl.Unicode).Language("english")), `{
-			"create_index": "by_body",
-			"table": "notes",
-			"fields": [["body"]],
-			"unique": false,
-			"sorted": false,
-			"repo": "main",
-			"index_type": "fts",
-			"fts_tokenizer": "unicode",
-			"fts_language": "english"
-		}`),
+		index("go: create_index for words", ddl.FullText(body, ddl.Unicode),
+			`"fields": [["body"]], "unique": false, "sorted": false, "repo": "main", "index_type": "fts", "fts_tokenizer": "unicode"`),
 		operation("create_index with more fields", ddl.CreateIndex("users", "by_age", ddl.Sorted(age).Include(name, city)), `{
 			"create_index": "by_age",
 			"table": "users",
@@ -274,7 +266,7 @@ func schemaCases() []testCase {
 			],
 			"expected_version": 3
 		}`),
-		operation("go: set_table_schema to nothing", ddl.SetTableSchema("users").Repo("second"),
+		operation("go: set_table_schema to nothing", ddl.ClearTableSchema("users").Repo("second"),
 			`{"set_table_schema": "users", "repo": "second", "schema": []}`),
 		refusedByServer("only a text can be an email", operation("add_schema_rule", ddl.AddSchemaRule("users",
 			ddl.Rule(query.Path("address", "zip"), ddl.Int).
@@ -301,14 +293,14 @@ func schemaCases() []testCase {
 				"auto_now_add": true
 			}
 		}`)),
-		operation("add_schema_rule with a computed default", ddl.AddSchemaRule("users",
-			ddl.Rule(query.Field("created_at"), ddl.Int).Default(query.Fn("NOW")).AutoNow().ForeignKey("days", query.Field("id"))), `{
+		operation("go: add_schema_rule with a computed default", ddl.AddSchemaRule("users",
+			ddl.Rule(query.Field("created_at"), ddl.Int).Default(query.Fn("datetime/now")).AutoNow().ForeignKey("days", query.Field("id"))), `{
 			"add_schema_rule": "users",
 			"repo": "main",
 			"rule": {
 				"path": ["created_at"],
 				"type": "int",
-				"default": {"$fn": "NOW"},
+				"default": {"$fn": "datetime/now"},
 				"foreign_key": {"ref_table": "days", "ref_field": "id", "on_delete": "restrict"},
 				"auto_now": true
 			}
@@ -323,8 +315,17 @@ func schemaCases() []testCase {
 				"foreign_key": {"ref_table": "totals", "ref_field": "id", "on_delete": "no_action"}
 			}
 		}`),
-		rule("go: add_schema_rule with whole floats", ddl.Rule(total, ddl.Float).MinFloat(1).MaxFloat(math.Copysign(0, -1)),
-			`{"path": ["total"], "type": "f64", "min": {"$f64": "1"}, "max": {"$f64": "-0"}}`),
+		rule("go: add_schema_rule with functions in its default", ddl.Rule(name, ddl.Any).Default([]any{
+			nil, query.Fn("strings/concat", "a", 1, query.Fn("strings/upper", "b")), query.Literal("c"),
+		}), `{"path": ["name"], "type": "any", "default": [
+			null, {"$fn": {"name": "strings/concat", "args": ["a", 1, {"$fn": {"name": "strings/upper", "args": ["b"]}}]}}, "c"
+		]}`),
+		rule("go: add_schema_rule with whole floats", ddl.Rule(total, ddl.Float).MinFloat(math.Copysign(0, -1)).MaxFloat(1),
+			`{"path": ["total"], "type": "f64", "min": {"$f64": "-0"}, "max": {"$f64": "1"}}`),
+		rule("go: add_schema_rule with one value and one length", ddl.Rule(total, ddl.Any).Min(5).MaxFloat(5).MinLen(2).MaxLen(2),
+			`{"path": ["total"], "type": "any", "min": 5, "max": {"$f64": "5"}, "max_len": 2, "min_len": 2}`),
+		rule("go: add_schema_rule whose bounds were wrong for a while", ddl.Rule(age, ddl.Int).Min(9).Max(1).Max(10),
+			`{"path": ["age"], "type": "int", "min": 9, "max": 10}`),
 		rule("go: add_schema_rule with integers", ddl.Rule(age, ddl.Int).Min(math.MinInt64).Max(150),
 			`{"path": ["age"], "type": "int", "min": {"$i64": "-9223372036854775808"}, "max": 150}`),
 		rule("go: add_schema_rule with defaults of data", ddl.Rule(body, ddl.List).Default([]string{"a", "b"}).OneOf([]string{"a"}, []int{1}),
@@ -404,8 +405,8 @@ func codeCases() []testCase {
 			`{"check_function": {"lang": "shamir", "source": "return 1", "optimize": "auto"}}`),
 		operation("go: check_function of a module", ddl.CheckFunction(module), `{"check_function": {"lang": "wasm", "wasm": "AGFzbQ=="}}`),
 		operation("alter_function", ddl.AlterFunction("text/slug", ddl.OptimizeNever), `{"alter_function": "text/slug", "optimize": "never"}`),
-		operation("create_function_folder", ddl.CreateFunctionFolder("reports", "daily"), `{"create_function_folder": ["reports", "daily"]}`),
-		operation("rename_function_folder", ddl.RenameFunctionFolder([]string{"reports", "daily"}, []string{"reports", "old"}),
+		operation("create_function_folder", ddl.CreateFunctionFolder("reports/daily"), `{"create_function_folder": ["reports", "daily"]}`),
+		operation("rename_function_folder", ddl.RenameFunctionFolder("reports/daily", "reports/old"),
 			`{"rename_function_folder": ["reports", "daily"], "to": ["reports", "old"]}`),
 		operation("create_validator", ddl.CreateValidator("check", ddl.Source("return true")).Replace().Confirm(),
 			`{"create_validator": "check", "source": "return true", "replace": true, "hmac": "confirm", "lang": "shamir"}`),
@@ -433,17 +434,19 @@ func codeCases() []testCase {
 
 func historyCases() []testCase {
 	return []testCase{
-		operation("interner_dump", ddl.InternerDump().Repo("main").Since(2, incarnation),
+		operation("interner_dump", draft.DumpNamesSince("main", 2, incarnation),
 			`{"interner_dump": "main", "since": 2, "incarnation": `+recordBin+`}`),
-		operation("interner_dump of everything", ddl.InternerDump(), `{"interner_dump": "main"}`),
-		operation("interner_touch", ddl.InternerTouch(incarnation, "age"), `{"interner_touch": "main", "names": ["age"], "incarnation": `+recordBin+`}`),
-		operation("go: interner_touch in another repository", ddl.InternerTouch(incarnation, "age", "name").Repo("second"),
+		operation("interner_dump of everything", draft.DumpNames("main"), `{"interner_dump": "main"}`),
+		operation("interner_touch", draft.TouchNames("main", incarnation, "age"), `{"interner_touch": "main", "names": ["age"], "incarnation": `+recordBin+`}`),
+		operation("go: interner_touch in another repository", draft.TouchNames("second", incarnation, "age", "name"),
 			`{"interner_touch": "second", "names": ["age", "name"], "incarnation": `+recordBin+`}`),
 		operation("purge_history", ddl.PurgeHistoryOlderThan("users", time.Hour).Confirm(),
 			`{"purge_history": "users", "repo": "main", "scope": {"older_than_age": {"age_secs": 3600}}, "hmac": "confirm"}`),
 		operation("purge_history before a time", ddl.PurgeHistoryBefore("users", time.UnixMilli(1_700_000_000_000)).Confirm(),
 			`{"purge_history": "users", "repo": "main", "scope": {"older_than": {"timestamp": 1700000000000}}, "hmac": "confirm"}`),
-		operation("go: purge_history in another repository", ddl.PurgeHistoryOlderThan("users", 0).Repo("second"),
+		operation("go: purge_history before a time with a fraction", ddl.PurgeHistoryBefore("users", time.UnixMilli(1_700_000_000_000).Add(999_999)),
+			`{"purge_history": "users", "repo": "main", "scope": {"older_than": {"timestamp": 1700000000000}}}`),
+		operation("go: purge_history of everything", ddl.PurgeAllHistory("users").Repo("second"),
 			`{"purge_history": "users", "repo": "second", "scope": {"older_than_age": {"age_secs": 0}}}`),
 		operation("go: set_retention", ddl.SetRetention("users",
 			ddl.Keep(ddl.MaxAge(30*24*time.Hour), ddl.MinVersions(1), ddl.MaxVersions(5))).Repo("second").Confirm(), `{
@@ -458,7 +461,7 @@ func historyCases() []testCase {
 			`{"set_retention": "users", "repo": "main", "retention": {}}`),
 		operation("changes_since", ddl.ChangesSince(7).Limit(25).Incarnations(),
 			`{"changes_since": 7, "repo": "main", "limit": 25, "incarnations": true}`),
-		operation("changes_since the last version", ddl.ChangesSince(math.MaxUint64).Repo("main"),
-			`{"changes_since": {"$u64": "18446744073709551615"}, "repo": "main"}`),
+		refusedByServer("nothing can come after the greatest version", operation("changes_since the last version",
+			ddl.ChangesSince(math.MaxUint64).Repo("main"), `{"changes_since": {"$u64": "18446744073709551615"}, "repo": "main"}`)),
 	}
 }

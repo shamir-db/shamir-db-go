@@ -39,11 +39,12 @@ func ExampleMigration_Checksum() {
 	// 15f5240430dbf153e24a68c09ea137356ec0feed5e4c7fb68180bed2af3736d8 <nil>
 }
 
-// A step that needs a confirmation has no place in a migration.
+// An operation that needs a confirmation has no place in a migration.
 func ExampleNew() {
-	wrong := migration.New("cleanup", 2, "", ddl.DropTable("drafts").Confirm())
+	vat := ddl.Source("@entry scalar vat() -> i64 { return 19; }")
+	wrong := migration.New("vat", 2, "", ddl.CreateFunction("vat", vat).Replace())
 	_, err := wrong.Checksum()
 	fmt.Println(err)
 	// Output:
-	// query: step 0: a step takes no Confirm: the server applies no migration with an operation that needs it, so send that one alone
+	// query: step 0: a step takes no Replace: the server applies no migration with an operation that needs a confirmation, so send that one alone
 }

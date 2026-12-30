@@ -16,6 +16,7 @@ var (
 	errOnlyOlder = errors.New("a new migration takes no rule with OneOf, ForeignKey or Unique: add it by an AddSchemaRule of its own")
 	errNever     = errors.New("a migration takes no rule with Scalar or Compare, which depend on more than the field: add it by an AddSchemaRule of its own")
 	errDynamic   = errors.New("the default of a rule in a migration is a constant, not a function or another expression")
+	errNull      = errors.New("the default of a rule in a migration has no null in its list")
 	errNoLiteral = errors.New("the value has no form in the checksum of a migration")
 	errDepth     = errors.New("a value of a rule is nested deeper than 64 levels")
 )
@@ -136,8 +137,8 @@ func (e *encoder) foreignKey(r reader, form Form) {
 	}
 }
 
-// tags are the numbers of the literals that are not the same everywhere. A map has none
-// where it cannot stand.
+// tags are the numbers of the literals that are not the same everywhere. A map has none in a
+// default, where neither it nor null can stand.
 type tags struct{ text, bytes, list, entries byte }
 
 var (
@@ -172,6 +173,9 @@ func (e *encoder) literal(r reader, node any, tags tags, depth int) {
 	}
 	switch view.Kind {
 	case tree.Null:
+		if tags.entries == 0 {
+			r.refuse(errNull)
+		}
 		e.byte(tagNull)
 	case tree.Bool:
 		e.byte(tagBool)

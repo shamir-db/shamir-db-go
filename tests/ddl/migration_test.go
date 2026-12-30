@@ -16,51 +16,42 @@ import (
 func everyStep() []migration.Step {
 	return []migration.Step{
 		ddl.CreateTable("users").IfNotExists().Retention(ddl.Keep(ddl.MaxVersions(10))),
-		ddl.DropTable("old").IfExists().Cascade(),
 		ddl.RenameTable("people", "persons").Repo("second"),
 		ddl.CreateIndex("users", "by_age", ddl.Functional(age, "length")),
-		ddl.DropIndex("users", "by_city").IfExists(),
 		ddl.RenameIndex("users", "by_age", "age"),
-		ddl.SetTableSchema("users"),
+		ddl.ClearTableSchema("users"),
 		ddl.AddSchemaRule("users", ddl.Rule(age, ddl.Int).Default(7)).Repo("second"),
 		ddl.RemoveSchemaRule("users", city),
-		ddl.CreateFunction("text/slug", ddl.Source("return 1")),
-		ddl.DropFunction("text/trim").IfExists(),
+		// What a function has by itself may be said.
+		ddl.CreateFunction("text/slug", ddl.Source("return 1")).Security(ddl.Invoker).SecretGrants(),
 		ddl.RenameFunction("text/a", "text/b"),
 		ddl.CheckFunction(ddl.Source("return 1")),
 		ddl.AlterFunction("text/slug", ddl.OptimizeNow),
 		ddl.CreateValidator("check", ddl.Source("return true")),
-		ddl.DropValidator("old_check").IfExists(),
 		ddl.RenameValidator("a", "b"),
-		ddl.BindValidator("check", "app", "users", 1000, ddl.Inserts),
 		ddl.UnbindValidator("check", "app", "users"),
 	}
 }
 
 const everyStepWant = `[
 	{"operation": "create_table", "payload": {"create_table": "users", "repo": "main", "if_not_exists": true, "retention": {"max_count": 10}}},
-	{"operation": "drop_table", "payload": {"drop_table": "old", "repo": "main", "if_exists": true, "cascade": true}},
 	{"operation": "rename_table", "payload": {"rename_table": "people", "to": "persons", "repo": "second"}},
 	{"operation": "create_index", "payload": {
 		"create_index": "by_age", "table": "users", "fields": [["age"]], "unique": false, "sorted": false, "repo": "main",
 		"index_type": "functional", "functional_op": "length"
 	}},
-	{"operation": "drop_index", "payload": {"drop_index": "by_city", "table": "users", "repo": "main", "if_exists": true}},
 	{"operation": "rename_index", "payload": {"rename_index": "by_age", "to": "age", "table": "users"}},
 	{"operation": "set_table_schema", "payload": {"set_table_schema": "users", "repo": "main", "schema": []}},
 	{"operation": "add_schema_rule", "payload": {"add_schema_rule": "users", "repo": "second", "rule": {"path": ["age"], "type": "int", "default": 7}}},
 	{"operation": "remove_schema_rule", "payload": {"remove_schema_rule": "users", "repo": "main", "path": ["address", "city"]}},
-	{"operation": "create_function", "payload": {"create_function": "text/slug", "source": "return 1", "replace": false, "lang": "shamir"}},
-	{"operation": "drop_function", "payload": {"drop_function": "text/trim", "if_exists": true}},
+	{"operation": "create_function", "payload": {
+		"create_function": "text/slug", "source": "return 1", "replace": false, "security": "invoker", "secret_grants": [], "lang": "shamir"
+	}},
 	{"operation": "rename_function", "payload": {"rename_function": "text/a", "to": "text/b"}},
 	{"operation": "check_function", "payload": {"check_function": {"lang": "shamir", "source": "return 1"}}},
 	{"operation": "alter_function", "payload": {"alter_function": "text/slug", "optimize": "now"}},
 	{"operation": "create_validator", "payload": {"create_validator": "check", "source": "return true", "replace": false, "lang": "shamir"}},
-	{"operation": "drop_validator", "payload": {"drop_validator": "old_check", "if_exists": true}},
 	{"operation": "rename_validator", "payload": {"rename_validator": "a", "to": "b"}},
-	{"operation": "bind_validator", "payload": {
-		"bind_validator": "check", "db": "app", "repo": "main", "table": "users", "ops": ["insert"], "priority": 1000
-	}},
 	{"operation": "unbind_validator", "payload": {"unbind_validator": "check", "db": "app", "repo": "main", "table": "users"}}
 ]`
 
@@ -83,7 +74,7 @@ func migrationCases() []testCase {
 	return []testCase{
 		operation("application_schema_status", migration.Status(recordID),
 			`{"application_schema": true, "operation": "application_schema_status", "payload": {`+target+`}}`),
-		refusedByServer("a migration has no operation that needs a confirmation", operation("go: application_schema_plan",
+		operation("go: application_schema_plan",
 			migration.Plan(recordID, migration.NoneApplied(), first, second), `{
 				"application_schema": true,
 				"operation": "application_schema_plan",
@@ -104,7 +95,7 @@ func migrationCases() []testCase {
 						}
 					]
 				}
-			}`)),
+			}`),
 		operation("go: application_schema_apply", migration.Apply(recordID, migration.LastApplied("m1", 1, last), 4, second), `{
 			"application_schema": true,
 			"operation": "apply_application_schema_migration",
@@ -185,6 +176,8 @@ func TestRefusalsOfMigration(t *testing.T) {
 		return step(ddl.CreateTable("a"), ddl.AddSchemaRule("t", given))
 	}
 	var nothing *ddl.CreateTableOp
+	code := ddl.Source("return 1")
+	const needsTag = "the server applies no migration with an operation that needs a confirmation, so send that one alone"
 	for name, row := range map[string]struct {
 		m    migration.Migration
 		want string
@@ -196,17 +189,20 @@ func TestRefusalsOfMigration(t *testing.T) {
 		"nil":        {step(nil), "query: step 0: the step is nil"},
 		"nil step":   {step(nothing), "query: step 0: the step is nil"},
 		"mistake":    {step(ddl.CreateTable("a"), ddl.CreateTable("")), "query: step 1: CreateTable: a table has no name"},
-		"empty step": {step(ddl.DropTableOp{}), "query: step 0: it is empty: a variable of its type was never set"},
-		"confirmed": {step(ddl.DropTable("t").Confirm()),
-			"query: step 0: a step takes no Confirm: the server applies no migration with an operation that needs it, so send that one alone"},
+		"empty step": {step(ddl.CreateTableOp{}), "query: step 0: it is empty: a variable of its type was never set"},
+		"confirmed":  {step(ddl.CreateFunction("f", code).Confirm()), "query: step 0: a step takes no Confirm: " + needsTag},
+		"replaced":   {step(ddl.CreateTable("a"), ddl.CreateFunction("f", code).Replace().Confirm()), "query: step 1: a step takes no Replace: " + needsTag},
+		"validator":  {step(ddl.CreateValidator("v", code).Replace()), "query: step 0: a step takes no Replace: " + needsTag},
+		"definer":    {step(ddl.CreateFunction("f", code).Security(ddl.Definer)), "query: step 0: a step takes no Security(Definer): " + needsTag},
+		"secrets":    {step(ddl.CreateFunction("f", code).SecretGrants("KEY")), "query: step 0: a step takes no SecretGrants: " + needsTag},
 		"request id": {step(ddl.RenameIndex("t", "a", "b").RequestID(recordID)),
 			"query: step 0: a step takes no RequestID: Status tells what has become of a migration"},
-		"own function": {step(ddl.CreateIndex("t", "i", ddl.Functional(age, "mine"))),
-			"query: step 0: the function of an index is one of lower, upper, trim and length in a migration"},
-		"scalar": {rule(ddl.Rule(age, ddl.Int).Scalar("f")),
+		"scalar": {rule(ddl.Rule(age, ddl.Int).Scalar("a/f")),
 			"query: step 1: a migration takes no rule with Scalar or Compare, which depend on more than the field: add it by an AddSchemaRule of its own"},
-		"computed": {rule(ddl.Rule(age, ddl.Int).Default(query.Fn("NOW"))),
+		"computed": {rule(ddl.Rule(age, ddl.Int).Default(query.Fn("datetime/now"))),
 			"query: step 1: the default of a rule in a migration is a constant, not a function or another expression"},
+		"null": {rule(ddl.Rule(age, ddl.List).Default([]any{1, nil})),
+			"query: step 1: the default of a rule in a migration has no null in its list"},
 		"large": {rule(ddl.Rule(age, ddl.Int).Default(uint64(1 << 63))),
 			"query: step 1: the value has no form in the checksum of a migration"},
 		"dependency":       {step().DependsOn(""), `query: DependsOn "": a function has no name`},
@@ -235,6 +231,10 @@ func TestRefusalsOfMigration(t *testing.T) {
 		{migration.Plan(recordID, migration.NoneApplied(), one, migration.New("m", 2, "")), "Plan: migration 1: another one has the same id"},
 		{migration.Plan(recordID, migration.NoneApplied(), one, migration.Migration{}),
 			"Plan: migration 1: the migration is empty: it is made by New"},
+		{migration.Plan(recordID, migration.LastApplied("two", 2, migration.Checksum{}), one, two),
+			"Plan: the database has all of these migrations already, so there is nothing to plan"},
+		{migration.Plan(recordID, migration.LastApplied("m", 1, migration.Checksum{}), three),
+			"Plan: migration 0: it is number 3 and follows number 1: the numbers have no gaps"},
 		{migration.Apply(recordID, migration.NoneApplied(), 0, two), "Apply: next: it is number 2 and cannot follow number 0"},
 		{migration.Apply(recordID, migration.NoneApplied(), 0, rule(ddl.Rule(age, ddl.Int).Unique())),
 			"Apply: next: step 1: a new migration takes no rule with OneOf, ForeignKey or Unique: add it by an AddSchemaRule of its own"},

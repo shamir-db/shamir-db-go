@@ -44,7 +44,16 @@ var notBuilt = map[string]string{
 	"batch with async indexes":           "without a transaction the option has no effect, so the builder refuses it",
 	"read $query of everything":          "a whole result is equal to no value, so the builder refuses to compare with it",
 	"operation as it is written by hand": "it is no form of a builder",
+	"read computed":                      "the server compares only lower, upper, trim and length of a field, so the builder takes no `mod`",
+	"read $fn":                           noNow,
+	"read $fn with arguments":            noNow,
+	"read select function":               noNow,
+	"call":                               noNow,
+	"insert computed values":             noNow,
+	"update to computed values":          noNow,
 }
+
+const noNow = "the server has no function `NOW`, which is `datetime/now`, so the builder refuses it"
 
 // whole is a case of any request.
 func whole(name string, request query.Request, want string) testCase {

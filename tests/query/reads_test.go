@@ -64,8 +64,8 @@ func filterCases() []testCase {
 				"k": 1,
 				"oversample": 1.5
 			}`),
-		refusedByServer("a computed comparison takes no further arguments", where("read computed", age.Computed("mod", 2).Eq(1),
-			`{"op": "computed", "expr_op": "mod", "field": ["age"], "cmp": "eq", "value": 1, "expr_args": [2]}`)),
+		refusedByServer("a computed comparison takes no further arguments", where("go: computed with an argument", name.Computed("trim", 2).Eq("ada"),
+			`{"op": "computed", "expr_op": "trim", "field": ["name"], "cmp": "eq", "value": "ada", "expr_args": [2]}`)),
 		where("go: computed with every comparison", query.And(
 			name.Computed("lower").Ne("ada"), name.Computed("length").Gt(1), name.Computed("length").Gte(2),
 			name.Computed("length").Lt(9), name.Computed("length").Lte(8),
@@ -124,7 +124,7 @@ func literal(name string, given any, want string) testCase {
 
 // arguments gives several values to a function, whose result is compared.
 func arguments(name string, given []any, want string) testCase {
-	return literal(name, query.Fn("f", given...), `{"$fn": {"name": "f", "args": `+want+`}}`)
+	return literal(name, query.Fn("a/f", given...), `{"$fn": {"name": "a/f", "args": `+want+`}}`)
 }
 
 func literalCases() []testCase {
@@ -167,11 +167,11 @@ func literalCases() []testCase {
 func expressionCases() []testCase {
 	cases := []testCase{
 		where("read $ref", age.Eq(query.Path("address", "zip")), `{"op": "eq", "field": ["age"], "value": {"$ref": ["address", "zip"]}}`),
-		where("read $fn", query.Field("created_at").Lt(query.Fn("NOW")), `{"op": "lt", "field": ["created_at"], "value": {"$fn": "NOW"}}`),
-		where("read $fn with arguments", name.Eq(query.Fn("strings/concat", "A", email, query.Fn("NOW"))), `{
+		where("go: $fn", query.Field("created_at").Lt(query.Fn("datetime/now")), `{"op": "lt", "field": ["created_at"], "value": {"$fn": "datetime/now"}}`),
+		where("go: $fn with arguments", name.Eq(query.Fn("strings/concat", "A", email, query.Fn("datetime/now"))), `{
 			"op": "eq",
 			"field": ["name"],
-			"value": {"$fn": {"name": "strings/concat", "args": ["A", {"$ref": ["email"]}, {"$fn": "NOW"}]}}
+			"value": {"$fn": {"name": "strings/concat", "args": ["A", {"$ref": ["email"]}, {"$fn": "datetime/now"}]}}
 		}`),
 		where("read $cond", score.Eq(query.Cond(age.Gte(65), "senior", query.Cond(age.Gte(18), "adult", nil))), choice),
 		where("go: choices", score.Eq(query.Choose([]query.Choice{
@@ -240,13 +240,13 @@ func referenceCases() []testCase {
 			`{"from": ["second", "users"]}`, `{"$query": "@source", "path": "[0].age"}`),
 		queries("go: $query of a whole row and of a nested field", query.NewBatch().
 			Add("reader", users.Where(tags.In(
-				query.Fn("f", query.Result("source"), query.Result("source").Row(2)), query.Result("source").Row(0).Field(city),
+				query.Fn("a/f", query.Result("source"), query.Result("source").Row(2)), query.Result("source").Row(0).Field(city),
 			))).
 			Add("source", users), `{
 				"reader": {
 					"from": "users",
 					"where": {"op": "in", "field": ["tags"], "values": [
-						{"$fn": {"name": "f", "args": [{"$query": "source"}, {"$query": "source", "path": "[2]"}]}},
+						{"$fn": {"name": "a/f", "args": [{"$query": "source"}, {"$query": "source", "path": "[2]"}]}},
 						{"$query": "source", "path": "[0].address.city"}
 					]}
 				},
@@ -338,10 +338,10 @@ func selectionCases() []testCase {
 			"input": {"$fn": {"name": "math/abs", "args": [{"$ref": ["age"]}]}},
 			"alias": "middle"
 		}]`, query.AggregateFn("median", query.Fn("math/abs", age)).Distinct().As("middle")),
-		columns("read select function", `[
+		columns("go: select function", `[
 			{"type": "function", "name": "strings/upper", "args": [{"$ref": ["name"]}], "alias": "loud"},
-			{"type": "function", "name": "NOW", "args": []}
-		]`, query.Fn("strings/upper", name).As("loud"), query.Fn("NOW")),
+			{"type": "function", "name": "datetime/now", "args": []}
+		]`, query.Fn("strings/upper", name).As("loud"), query.Fn("datetime/now")),
 		columns("read select expr", `[{"type": "expr", "expr": {
 			"op": "add",
 			"left": {

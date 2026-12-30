@@ -4,7 +4,29 @@ import (
 	"bytes"
 	"math"
 	"testing"
+	"time"
 )
+
+// The first eight bytes are those of RecordId::from_ts in record_id.rs of the server.
+func TestNewRecord(t *testing.T) {
+	epoch := time.Date(2026, time.January, 31, 0, 0, 0, 0, time.UTC)
+	for _, row := range []struct {
+		now  time.Time
+		want [8]byte
+	}{
+		{epoch.Add(2 * time.Hour), [8]byte{0, 0, 0, 1, 0xad, 0x27, 0x48, 0}},
+		{epoch, [8]byte{3: 1}},
+		{time.Unix(0, 0), [8]byte{3: 1}},
+	} {
+		first, second := NewRecord(row.now), NewRecord(row.now)
+		if [8]byte(first[:8]) != row.want || [8]byte(second[:8]) != row.want {
+			t.Errorf("%s: got %x and %x, want %x in front", row.now, first, second, row.want)
+		}
+		if first == second {
+			t.Errorf("%s: two ids are equal: %x", row.now, first)
+		}
+	}
+}
 
 func TestRecordText(t *testing.T) {
 	counting := [16]byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}

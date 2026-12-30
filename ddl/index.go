@@ -53,7 +53,7 @@ func (op CreateIndexOp) Repo(name string) CreateIndexOp {
 }
 
 // IfNotExists makes it no error that the table has an index of this name already,
-// whatever its kind is; the reply says which it was.
+// whatever its kind is; the reply says which it was. In a migration it has no effect.
 func (op CreateIndexOp) IfNotExists() CreateIndexOp {
 	op.made = op.made.Set("if_not_exists", true)
 	return op
@@ -248,22 +248,15 @@ func FullText(field query.FieldPath, tokenizer Tokenizer) FullTextIndex {
 	return FullTextIndex{on(call, field).set("index_type", "fts").with("fts_tokenizer", tokenizer.part(), call)}
 }
 
-// Language notes the language of the text. It changes nothing yet: Stemmed chooses the
-// language of the words.
-func (i FullTextIndex) Language(name string) FullTextIndex {
-	i.indexKind = i.with("fts_language", draft.Name(name, "a language"), "Language")
-	return i
-}
-
 // FunctionalIndex finds records by a function of a field.
 type FunctionalIndex struct{ indexKind }
 
 // Functional finds records by a function of a field, for FieldPath.Computed: `lower`,
-// `upper`, `trim`, `length`, or a scalar function that was registered as pure.
+// `upper`, `trim` or `length`. The server indexes no other one.
 func Functional(field query.FieldPath, function string) FunctionalIndex {
 	const call = "Functional"
 	return FunctionalIndex{on(call, field).set("index_type", "functional").
-		with("functional_op", draft.Name(function, "a function"), call)}
+		with("functional_op", draft.OneOf(function, "lower", "upper", "trim", "length"), call)}
 }
 
 // Metric says how near two vectors are.
@@ -305,10 +298,7 @@ func (i VectorIndex) Quantized(quantization Quantization) VectorIndex {
 }
 
 // DropIndexOp removes an index.
-type DropIndexOp struct {
-	operation
-	step
-}
+type DropIndexOp struct{ operation }
 
 // DropIndex removes an index of a table. It needs Confirm. What the index has answered
 // goes on by reading the whole table; only VectorSimilarity and OnConflictSelect are
@@ -316,7 +306,7 @@ type DropIndexOp struct {
 func DropIndex(table, name string) DropIndexOp {
 	made := draft.Operation("ddl.DropIndexOp", "DropIndex", "drop_index", "table", "repo", "hmac", "if_exists", "request_id")
 	made = made.Named("drop_index", name, "an index").Put("table", draft.Name(table, "a table"), "table")
-	return DropIndexOp{operation: operation{made.Set("repo", mainRepo)}}
+	return DropIndexOp{operation{made.Set("repo", mainRepo)}}
 }
 
 // Repo takes the table of this name in another repository.
@@ -331,10 +321,12 @@ func (op DropIndexOp) IfExists() DropIndexOp {
 	return op
 }
 
-// RequestID names this very request, so that its state can be asked for when the reply was
-// lost, and so that it runs once even when it is sent twice. A migration takes none.
+// RequestID names this very operation by a new id, which value.NewRecordID makes. Then
+// admin.DDLOpStatusRequest tells what has become of it when the reply was lost, and it runs
+// once even when it is sent twice: with an id that the table has seen before nothing is
+// done.
 func (op DropIndexOp) RequestID(id value.RecordID) DropIndexOp {
-	op.made = op.made.Set("request_id", id)
+	op.made = op.made.Put("request_id", draft.ID(id), "RequestID")
 	return op
 }
 
@@ -363,14 +355,15 @@ func (op RenameIndexOp) Repo(name string) RenameIndexOp {
 	return op
 }
 
-// IfExists makes it no error that there is none; the reply says which it was.
+// IfExists makes it no error that there is none; the reply says which it was. In a migration
+// it has no effect.
 func (op RenameIndexOp) IfExists() RenameIndexOp {
 	op.made = op.made.Set("if_exists", true)
 	return op
 }
 
-// RequestID names this very request, see DropIndexOp.RequestID.
+// RequestID names this very operation, see DropIndexOp.RequestID. A migration takes none.
 func (op RenameIndexOp) RequestID(id value.RecordID) RenameIndexOp {
-	op.made = op.made.Set("request_id", id)
+	op.made = op.made.Put("request_id", draft.ID(id), "RequestID")
 	return op
 }

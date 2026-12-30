@@ -47,15 +47,9 @@ func place(whats []string, names ...string) form.Part {
 // Function is a stored function, by its whole name: `reports/daily/sum`.
 func Function(name string) Resource { return resource("function", draft.Name(name, "a function")) }
 
-// FunctionFolder is a folder of functions, by the names that lead to it:
-// FunctionFolder("reports", "daily").
-func FunctionFolder(path ...string) Resource {
-	part := draft.Names(path, "a folder")
-	if len(path) == 0 {
-		part.Err = form.Refuse("a folder has at least one name: the place of all functions is FunctionNamespace")
-	}
-	return resource("function_folder", part)
-}
+// FunctionFolder is a folder of functions, by its path: FunctionFolder("reports/daily"). The
+// place of all functions is FunctionNamespace.
+func FunctionFolder(path string) Resource { return resource("function_folder", draft.Folder(path)) }
 
 // FunctionNamespace is the place of all functions: who may write there may make some.
 func FunctionNamespace() Resource {
@@ -76,8 +70,10 @@ func (r Resource) part() form.Part {
 	return form.Part{Tree: r.tree, Err: r.err}
 }
 
-// maxMode has all bits of a mode: that of the owner's rights and three times `rwx`.
-const maxMode = 0o7777
+// modeBits are those that the server reads: that of the owner's rights and three times
+// `rwx`. The two between them have no meaning, and a number from 512 to 1023 has one of
+// them: 750, which was meant to be 0o750.
+const modeBits = 0o4777
 
 // Chmod says what the owner, the group and everybody else may do: 0o750 is everything,
 // reading and passing through, nothing. It needs Confirm. A new object is 0o700.
@@ -86,8 +82,8 @@ const maxMode = 0o7777
 // bit 0o4000 of a function runs it with the rights of its owner.
 func Chmod(resource Resource, mode uint16) GatedOp {
 	made := newGated("Chmod", "chmod", "mode").Put("chmod", resource.part(), "resource").Set("mode", uint64(mode))
-	if mode > maxMode {
-		made = made.Note(form.Refuse("it is at most 0o7777, not 0o%o: a mode is an octal number and begins with 0o", mode), "mode")
+	if mode&^modeBits != 0 {
+		made = made.Note(form.Refuse("%d is 0o%o, which has bits without a meaning: a mode is an octal number and begins with 0o", mode, mode), "mode")
 	}
 	return GatedOp{operation{made}}
 }
@@ -95,7 +91,22 @@ func Chmod(resource Resource, mode uint16) GatedOp {
 // Chown gives something to another owner, by the number of the user, see AddGroupMember.
 // It needs Confirm.
 func Chown(resource Resource, owner uint64) GatedOp {
-	made := newGated("Chown", "chown", "owner").Put("chown", resource.part(), "resource")
+	op := chown("Chown", resource, owner)
+	if owner == systemOwner {
+		op.made = op.made.Note(form.Refuse("0 is no user but the system: ChownSystem gives something to it"), "owner")
+	}
+	return op
+}
+
+// ChownSystem gives something to the system: then only a superuser can manage it. It needs
+// Confirm.
+func ChownSystem(resource Resource) GatedOp { return chown("ChownSystem", resource, systemOwner) }
+
+// systemOwner is the number that no user has.
+const systemOwner = 0
+
+func chown(call string, resource Resource, owner uint64) GatedOp {
+	made := newGated(call, "chown", "owner").Put("chown", resource.part(), "resource")
 	return GatedOp{operation{made.Set("owner", owner)}}
 }
 

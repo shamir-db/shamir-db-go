@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"io/fs"
 	"os"
 	"slices"
 	"strconv"
@@ -137,7 +136,7 @@ func TestWhatCounts(t *testing.T) {
 		``, `, "required": true`, `, "required": false`, `, "nullable": true`, `, "unsigned": true`,
 		`, "min": 1`, `, "min": {"$f64": "1"}`, `, "min": -1`, `, "max": 1`, `, "len": 1`, `, "max_len": 1`, `, "min_len": 1`,
 		`, "default": 1`, `, "default": {"$f64": "1"}`, `, "default": "1"`, `, "default": true`, `, "default": {"$bin": "MQ"}`,
-		`, "default": [1]`, `, "default": [[1]]`, `, "default": [null]`, `, "default": {"$dec": "1.5"}`,
+		`, "default": [1]`, `, "default": [[1]]`, `, "default": {"$dec": "1.5"}`,
 		`, "array_of": "int"`, `, "format": "date"`, `, "auto_now": true`, `, "auto_now_add": true`,
 	} {
 		bytes, err := step(steps(t, strings.Replace(base, "%s", members, 1))[0], Current)
@@ -170,7 +169,8 @@ func TestRefusals(t *testing.T) {
 	for text, want := range map[string]error{
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "scalar": "f"}}`:                               errNever,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "compare": {"other": ["b"], "op": "<"}}}`:      errNever,
-		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$fn": "NOW"}}}`:                   errDynamic,
+		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$fn": "datetime/now"}}}`:          errDynamic,
+		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": [1, [null]]}}`:                      errNull,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$ref": ["b"]}}}`:                  errDynamic,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$u64": "18446744073709551615"}}}`: errNoLiteral,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": ` + deep + `}}`:                     errDepth,
@@ -197,13 +197,9 @@ func TestRefusals(t *testing.T) {
 // sharedVectors is the file that the Rust and the TypeScript client read too.
 const sharedVectors = "../../../testdata/contract/crates/query/shamir-query-builder/tests/fixtures/schema_migration_canonical_vectors.json"
 
-// Every migration of the shared file has its bytes and its checksum. Until the contract
-// copy has the file, only the checksums above are compared.
+// Every migration of the shared file has its bytes and its checksum.
 func TestSharedVectors(t *testing.T) {
 	content, err := os.ReadFile(sharedVectors)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip("schema_migration_canonical_vectors.json is NOT in the contract copy yet")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}

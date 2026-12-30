@@ -29,10 +29,27 @@
 // The client that sends the request puts the tag of its session in this place. A request
 // that goes through mcp-jack keeps the word that Named writes, and the server replaces it.
 //
+// The rules of a table are an exception: SetTableSchema, ClearTableSchema and
+// RemoveSchemaRule take them away without being confirmed.
+//
+// # Who may do it
+//
+// Over the network almost everything here is refused to anybody but a superuser, whatever
+// Chmod and Chown of package admin have given. Another user may
+//
+//   - use the operations whose names begin with List, but for ListValidatorsOf, and
+//     DescribeTable and GetTableSchema of a table that he may read,
+//   - change the schema rules of a table that he owns,
+//   - use CreateFunction and CheckFunction with a Source, when he may execute
+//     admin.Compiler, but without NetGrants and SecretGrants,
+//   - apply a migration to a database that he owns, which may also make tables and indexes,
+//     see package migration.
+//
 // # Migrations
 //
-// The operations on tables, indexes, schema rules, functions and validators are also the
-// steps of a migration of an application, see package migration.
+// Most operations on tables, indexes, schema rules, functions and validators are also the
+// steps of a migration of an application, see package migration. Those that remove a table,
+// an index, a function or a validator are not, nor is BindValidator.
 package ddl
 
 import (

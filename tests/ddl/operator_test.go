@@ -31,11 +31,13 @@ func accessCases() []testCase {
 		chmod("Database", admin.Database("app"), `{"database": "app"}`),
 		chmod("Store", admin.Repo("app", "main"), `{"store": ["app", "main"]}`),
 		chmod("Function", admin.Function("text/slug"), `{"function": "text/slug"}`),
-		chmod("FunctionFolder", admin.FunctionFolder("reports", "daily"), `{"function_folder": ["reports", "daily"]}`),
+		chmod("FunctionFolder", admin.FunctionFolder("reports/daily"), `{"function_folder": ["reports", "daily"]}`),
 		chmod("FunctionNamespace", admin.FunctionNamespace(), `{"function_namespace": true}`),
 		chmod("Compiler", admin.Compiler(), `{"compiler": true}`),
 		operation("chown", admin.Chown(admin.Database("app"), math.MaxUint64).Confirm(),
 			`{"chown": {"database": "app"}, "owner": {"$u64": "18446744073709551615"}, "hmac": "confirm"}`),
+		operation("go: chown to the system", admin.ChownSystem(admin.Function("f")).Confirm(), `{"chown": {"function": "f"}, "owner": 0, "hmac": "confirm"}`),
+		operation("go: chmod with the rights of the owner", admin.Chmod(admin.Function("f"), 0o4777), `{"chmod": {"function": "f"}, "mode": 2559}`),
 		operation("chgrp", admin.Chgrp(admin.Repo("app", "main"), 4).Confirm(), `{"chgrp": {"store": ["app", "main"]}, "group": 4, "hmac": "confirm"}`),
 		operation("chgrp to no group", admin.ChgrpNone(admin.Repo("app", "main")).Confirm(),
 			`{"chgrp": {"store": ["app", "main"]}, "group": null, "hmac": "confirm"}`),
@@ -55,21 +57,21 @@ func accessCases() []testCase {
 
 func replicationCases() []testCase {
 	return []testCase{
-		operation("create_replication_profile", admin.CreateReplicationProfile("edge",
+		operation("go: create_replication_profile", admin.CreateReplicationProfile("edge",
 			admin.StreamOf(admin.WholeRepo("app", "main")),
-			admin.StreamOf(admin.OneTable("app", "main", "users")).Direction(admin.Push).Mode(admin.ReadWrite),
-			admin.StreamOf(admin.WholeDatabase("logs")).Direction(admin.Both).Mode(admin.ReadWrite),
+			admin.StreamOf(admin.WholeRepo("logs", "main")).Mode(admin.ReadWrite),
 		), `{
 			"create_replication_profile": "edge",
 			"streams": [
 				{"scope": {"db": "app", "repo": "main"}, "direction": "pull", "mode": "read_only"},
-				{"scope": {"db": "app", "repo": "main", "table": "users"}, "direction": "push", "mode": "read_write"},
-				{"scope": {"db": "logs"}, "direction": "both", "mode": "read_write"}
+				{"scope": {"db": "logs", "repo": "main"}, "direction": "pull", "mode": "read_write"}
 			]
 		}`),
 		operation("drop_replication_profile", admin.DropReplicationProfile("edge").Confirm(), `{"drop_replication_profile": "edge", "hmac": "confirm"}`),
 		operation("create_publication", admin.CreatePublication("app_main", admin.WholeRepo("app", "main")),
 			`{"create_publication": "app_main", "scopes": [{"db": "app", "repo": "main"}]}`),
+		operation("go: create_publication of every size", admin.CreatePublication("all", admin.WholeDatabase("logs"), admin.OneTable("app", "main", "users")),
+			`{"create_publication": "all", "scopes": [{"db": "logs"}, {"db": "app", "repo": "main", "table": "users"}]}`),
 		operation("drop_publication", admin.DropPublication("app_main").Confirm(), `{"drop_publication": "app_main", "hmac": "confirm"}`),
 		operation("create_subscription", admin.CreateSubscription("edge_1", admin.Subscription{
 			Upstream: "leader.example.com:8443", Publication: "app_main", Profile: "edge",
@@ -99,15 +101,8 @@ func jobCases() []testCase {
 		operation("start_backup", admin.StartBackup("nightly"), `{"start_backup": true, "to": "nightly"}`),
 		operation("backup_status", admin.BackupStatus(), `{"backup_status": true}`),
 		operation("cancel_backup", admin.CancelBackup(), `{"cancel_backup": true}`),
-		refusedByServer("it cannot export modules yet", operation("start_export",
-			admin.StartExport(admin.OneTable("app", "main", "users")).SchemaOnly().IncludeArtifacts(), `{
-				"start_export": true,
-				"database": "app",
-				"repo": "main",
-				"table": "users",
-				"schema_only": true,
-				"include_artifacts": true
-			}`)),
+		operation("go: start_export of a table", admin.StartExport(admin.OneTable("app", "main", "users")).SchemaOnly(),
+			`{"start_export": true, "database": "app", "repo": "main", "table": "users", "schema_only": true}`),
 		operation("start_export of the database", admin.StartExport(admin.WholeDatabase("app")), `{"start_export": true, "database": "app"}`),
 		operation("export_status", admin.ExportStatus(), `{"export_status": true}`),
 		operation("cancel_export", admin.CancelExport(), `{"cancel_export": true}`),
@@ -115,7 +110,7 @@ func jobCases() []testCase {
 			`{"list_activity": true, "scope": "own", "kind": "all", "limit": 20, "continuation": "page-2"}`),
 		operation("cancel_request", admin.CancelRequest(77), `{"cancel_request": 77}`),
 		operation("cancel_tx", admin.CancelTx(math.MaxUint64), `{"cancel_tx": {"$u64": "18446744073709551615"}}`),
-		operation("cancel_cursor_admin", admin.CancelCursorAdmin(12), `{"cancel_cursor_admin": 12}`),
+		operation("cancel_cursor_admin", admin.CancelCursor(12), `{"cancel_cursor_admin": 12}`),
 		operation("list_shape_stats", admin.ListShapeStats("main").Limit(10), `{"list_shape_stats": true, "repo": "main", "limit": 10}`),
 		operation("reset_shape_stats", admin.ResetShapeStats("main"), `{"reset_shape_stats": true, "repo": "main"}`),
 	}
@@ -137,10 +132,8 @@ func rootCases() []testCase {
 	key := bytes.Clone(signature[:32])
 	return []testCase{
 		whole("status", admin.StatusRequest(), `{"op": "status"}`),
-		whole("get_ddl_op_status", admin.DDLOpStatusRequest("app", "main", "users", "op-1"),
-			`{"op": "get_ddl_op_status", "db": "app", "repo": "main", "table": "users", "op_id": "op-1"}`),
-		whole("get_record", admin.GetRecordRequest("app", "second", "users", recordID),
-			`{"op": "get_record", "db": "app", "repo": "second", "table": "users", "key": `+recordBin+`}`),
+		whole("go: get_ddl_op_status", admin.DDLOpStatusRequest("app", "main", "users", recordID),
+			`{"op": "get_ddl_op_status", "db": "app", "repo": "main", "table": "users", "op_id": "`+recordText+`"}`),
 		whole("logout", admin.LogoutRequest(), `{"op": "logout", "other_sessions": false}`),
 		whole("logout everywhere", admin.LogoutEverywhereRequest(), `{"op": "logout", "other_sessions": true}`),
 		whole("kick_sessions", admin.KickSessionRequest("alice", 19).Confirm(),
@@ -173,9 +166,13 @@ func rootCases() []testCase {
 		}`),
 		whole("create_scram_user", admin.CreateScramUserRequest("alice", "not-a-secret", "reader").Confirm(),
 			`{"op": "create_scram_user", "name": "alice", "password": "not-a-secret", "roles": ["reader"], "hmac": "confirm"}`),
-		whole("set_superuser", admin.SetSuperuserRequest("bob", true).Confirm(), `{"op": "set_superuser", "user": "bob", "on": true, "hmac": "confirm"}`),
-		whole("set_replicator", admin.SetReplicatorRequest("carol", false).Confirm(),
+		whole("set_superuser", admin.GrantSuperuserRequest("bob").Confirm(), `{"op": "set_superuser", "user": "bob", "on": true, "hmac": "confirm"}`),
+		whole("go: set_superuser off", admin.RevokeSuperuserRequest("bob").Confirm(),
+			`{"op": "set_superuser", "user": "bob", "on": false, "hmac": "confirm"}`),
+		whole("set_replicator", admin.RevokeReplicatorRequest("carol").Confirm(),
 			`{"op": "set_replicator", "user": "carol", "on": false, "hmac": "confirm"}`),
+		whole("go: set_replicator on", admin.GrantReplicatorRequest("carol").Confirm(),
+			`{"op": "set_replicator", "user": "carol", "on": true, "hmac": "confirm"}`),
 		whole("list_auth_keys", admin.ListAuthKeysRequest(admin.ForUser("alice")), `{"op": "list_auth_keys", "for_user": "alice"}`),
 		whole("list_auth_keys of the caller", admin.ListAuthKeysRequest(), `{"op": "list_auth_keys", "for_user": null}`),
 		whole("begin_auth_key_enrollment", admin.BeginAuthKeyEnrollmentRequest(key, "laptop", admin.ForUser("alice")), `{

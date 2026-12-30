@@ -30,7 +30,8 @@
 //
 // Neither an error nor a printed builder shows a value of the caller, because it may be a
 // secret. Printing has one limit, which is that of package fmt: a struct of the program that
-// has a builder in a field without a capital letter is printed with everything in it.
+// has a builder in a field without a capital letter is printed with everything in it. Only a
+// Request keeps its values to itself there too.
 //
 // # Values and expressions
 //

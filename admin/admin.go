@@ -9,8 +9,9 @@
 // Most of it stands in a batch like the operations of package query, and what is said there
 // holds here: a step gives a new value and leaves the old one as it was; the first mistake
 // is remembered and comes back from Named with its place as a *query.Error; %v shows what
-// a builder is and none of the values in it, so no password gets into a log. What is no
-// operation of a batch is a Request of this package, by a function whose name ends so.
+// a builder is and none of the values in it, so no password gets into a log, also not when
+// the builder is a field of a struct that is printed. What is no operation of a batch is a
+// Request of this package, by a function whose name ends so.
 //
 // An operation takes effect at once and is not undone with the batch around it.
 //
@@ -92,14 +93,38 @@ func secret(password string) form.Part {
 }
 
 // Roles gives the user labels, which mean something to the application and not to the
-// server. `superuser` is none of them: see SetSuperuserRequest.
+// server. `superuser` and `replicator` are none of them: see GrantSuperuserRequest and
+// GrantReplicatorRequest.
 func (op CreateUserOp) Roles(roles ...string) CreateUserOp {
-	op.made = op.made.Append("roles", draft.Names(roles, "a role"), "Roles")
+	op.made = op.made.Append("roles", labels(roles), "Roles")
 	return op
 }
 
-// Database lets the owner of this database manage the user too, and make him. It gives the
-// user no rights there.
+func labels(roles []string) form.Part {
+	part := draft.Names(roles, "a role")
+	for i, role := range roles {
+		if err := label(role).Err; part.Err == nil && err != nil {
+			part.Err = form.In(err, form.Item("name", i))
+		}
+	}
+	return part
+}
+
+// label takes a role that is a label. The two others are rights of their own: as labels they
+// would be there and give nothing, or a user would be made without them.
+func label(role string) form.Part {
+	part := draft.Name(role, "a role")
+	switch role {
+	case "superuser":
+		part.Err = form.Refuse("superuser is no label but a right: GrantSuperuserRequest gives it, RevokeSuperuserRequest takes it")
+	case "replicator":
+		part.Err = form.Refuse("replicator is no label but a right: GrantReplicatorRequest gives it, RevokeReplicatorRequest takes it")
+	}
+	return part
+}
+
+// Database notes the database that the user belongs to. It gives him no rights there, and
+// its owner none over him: over the network only a superuser makes and manages users.
 func (op CreateUserOp) Database(name string) CreateUserOp {
 	op.made = op.made.Put("database", draft.Name(name, "a database"), "Database")
 	return op
@@ -143,7 +168,7 @@ func GrantRole(role, user string) GatedOp { return roleOp("GrantRole", "grant_ro
 func RevokeRole(role, user string) GatedOp { return roleOp("RevokeRole", "revoke_role", role, user) }
 
 func roleOp(call, member, role, user string) GatedOp {
-	made := newGated(call, member, "user").Named(member, role, "a role")
+	made := newGated(call, member, "user").Named(member, role, "a role").Note(label(role).Err)
 	return GatedOp{operation{made.Put("user", draft.Name(user, "a user"), "user")}}
 }
 

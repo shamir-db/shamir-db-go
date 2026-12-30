@@ -297,6 +297,13 @@ func requestCases() []testCase {
 		cursor("create_cursor in another repository", users.Repo("second"), `{"from": ["second", "users"]}`),
 		cursor("create_cursor with an unknown name", users.Where(query.Field("never").Eq(7)),
 			`{"from": "users", "where": {"op": "eq", "field": ["never"], "value": 7}}`),
+		whole("get_record", query.GetRecordRequest("app", "second", "users", recordID), `{
+			"op": "get_record",
+			"db": "app",
+			"repo": "second",
+			"table": "users",
+			"key": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEA"}
+		}`),
 		whole("fetch_next", query.FetchNextRequest(17, 25), `{"op": "fetch_next", "cursor_id": 17, "page_size": 25}`),
 		whole("fetch_next of the same size", query.FetchNextRequest(17, 0), `{"op": "fetch_next", "cursor_id": 17}`),
 		whole("cancel_cursor", query.CancelCursorRequest(17), `{"op": "cancel_cursor", "cursor_id": 17}`),

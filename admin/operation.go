@@ -23,11 +23,12 @@ func CancelBackup() Op { return flagged("CancelBackup", "cancel_backup") }
 type StartExportOp struct{ operation }
 
 // StartExport begins an export of a part of the data into the directory that the server
-// is configured with. It is the only operation of its batch, and the database is that of
-// the request. ExportStatus of the same session says how far it is and names the file.
+// is configured with, without the modules of functions. It is the only operation of its
+// batch, and the database is that of the request. ExportStatus of the same session says how
+// far it is and names the file.
 func StartExport(scope Scope) StartExportOp {
 	made := draft.Operation("admin.StartExportOp", "StartExport",
-		"start_export", "database", "repo", "table", "schema_only", "include_artifacts",
+		"start_export", "database", "repo", "table", "schema_only",
 	)
 	return StartExportOp{operation{scope.put(made.Set("start_export", true), "database")}}
 }
@@ -35,13 +36,6 @@ func StartExport(scope Scope) StartExportOp {
 // SchemaOnly exports tables, indexes and rules without the records.
 func (op StartExportOp) SchemaOnly() StartExportOp {
 	op.made = op.made.Set("schema_only", true)
-	return op
-}
-
-// IncludeArtifacts asks for the modules of functions too. The server cannot do that yet:
-// the export then fails.
-func (op StartExportOp) IncludeArtifacts() StartExportOp {
-	op.made = op.made.Set("include_artifacts", true)
 	return op
 }
 
@@ -80,8 +74,8 @@ const (
 type ListActivityOp struct{ operation }
 
 // ListActivity shows what is running on this server, page by page: for CancelRequest,
-// CancelTx, CancelCursorAdmin and KickSessionRequest. It is the only operation of its
-// batch, which is not transactional.
+// CancelTx, CancelCursor and KickSessionRequest. It is the only operation of its batch,
+// which is not transactional.
 func ListActivity(scope ActivityScope, kind ActivityKind) ListActivityOp {
 	made := draft.Operation("admin.ListActivityOp", "ListActivity", "list_activity", "scope", "kind", "limit", "continuation")
 	made = made.Set("list_activity", true).Put("scope", draft.OneOf(scope, Own, Everybody), "scope").
@@ -114,10 +108,9 @@ func CancelRequest(id uint64) Op { return numbered("CancelRequest", "cancel_requ
 // operation of its batch.
 func CancelTx(handle uint64) Op { return numbered("CancelTx", "cancel_tx", handle) }
 
-// CancelCursorAdmin closes a cursor of another session, by the number that ListActivity
-// shows: query.CancelCursorRequest closes one of its own. It is the only operation of its
-// batch.
-func CancelCursorAdmin(id uint64) Op { return numbered("CancelCursorAdmin", "cancel_cursor_admin", id) }
+// CancelCursor closes a cursor of any session, by the number that ListActivity shows:
+// query.CancelCursorRequest closes one of its own. It is the only operation of its batch.
+func CancelCursor(id uint64) Op { return numbered("CancelCursor", "cancel_cursor_admin", id) }
 
 func numbered(call, member string, number uint64) Op {
 	return Op{operation{newOp(call, member).Set(member, number)}}

@@ -41,11 +41,14 @@ func Literal(constant any) Expr {
 	return Expr{part: part, kind: form.Constant}
 }
 
-// Fn calls a scalar function of the server: Fn("NOW"), or
-// Fn("strings/concat", query.Field("name"), "!").
+// Fn calls a scalar function of the server by its folder and its name: Fn("datetime/now"),
+// or Fn("strings/concat", query.Field("name"), "!"). The server has a fixed set of them. A
+// function that was stored is called by Call and not here.
+//
+// A time of the folder datetime is a number of milliseconds since 1970.
 func Fn(name string, args ...any) Expr {
 	var o form.Object
-	o.Fail(form.Name(name, "a function"))
+	o.Fail(form.Function(name))
 	items, err := form.Values(args, "argument")
 	o.Fail(err)
 	if len(args) == 0 {

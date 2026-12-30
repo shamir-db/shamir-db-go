@@ -55,19 +55,25 @@ without is a parameter, and a name of the caller is quoted. `form.Speak` gives t
 an operation, so that a refusal of `internal/named` is placed in them too. A public type of
 request wraps `form.Request` and is made known to the client by `form.Register`. Neither a
 refusal nor `%v` of a builder shows a value: refusals quote names only, and each type has a
-`Format`.
+`Format`. Package `fmt` does not ask it for a field without a capital letter, so a type that
+may hold a secret has its values in a `form.Hidden`, as `form.Request` and `draft.Object` do.
 
 Packages `ddl`, `admin` and `migration` build operations with many members of which most
 may be left out. Each of them is a `draft.Object` of `internal/named/draft`: the constructor
 names all members in the order of the wire, a step sets one of them. An operation that the
 server does only with a tag has the step `Confirm`, which writes the word `confirm`; the
-client puts the tag there. `internal/named/canonical` makes the bytes that a checksum is
-computed of, and belongs together with `canonical/` and `security/hmac.rs` of the server.
+client puts the tag there. What the server refuses always, or takes and does not do, is not
+offered. The two operations on the dictionary of a repository are in `draft`, because only
+the client sends them. `internal/named/canonical` makes the bytes that a checksum is
+computed of, and belongs together with `canonical/` and `security/hmac.rs` of the server;
+`schema_migration_canonical_vectors.json` in the contract copy has the bytes of the shared
+migrations.
 
 A case of `tests/query` and of `tests/ddl` has the name that the same request has in
 `named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
 names every operation, variant and member of the package's scope that no case uses. A
-case that only shows a form which the server refuses is marked with the reason.
+case that only shows a form which the server refuses is marked with the reason. `notBuilt`
+has the rows of `named_vectors.json` that the builders cannot make, with the reason.
 
 ## Server contract drift
 

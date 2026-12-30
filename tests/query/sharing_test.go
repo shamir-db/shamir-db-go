@@ -3,6 +3,7 @@ package query_test
 import (
 	"fmt"
 	"math/big"
+	"strings"
 	"sync"
 	"testing"
 
@@ -23,7 +24,7 @@ func TestSharedBase(t *testing.T) {
 		OrderBy(name.Asc()).OrderBy(age.Asc()).OrderBy(city.Asc()).
 		Limit(10)
 	nested := query.SubBatch(query.NewBatch().Add("found", read)).Bind("a", 1).Bind("b", 2).Bind("c", 3)
-	insert := query.Insert("users", map[string]any{"seen": query.Fn("NOW")})
+	insert := query.Insert("users", map[string]any{"seen": query.Fn("datetime/now")})
 	options := []query.AddOption{query.DependsOn("read"), query.DependsOn("nested"), query.When(query.Literal(1).Eq(1))}
 	base := query.NewBatch().
 		Add("read", read).
@@ -143,10 +144,10 @@ func TestGivenValuesAreCopied(t *testing.T) {
 		Add("a", query.Insert("users", record)).
 		Add("b", query.Insert("users", object).OnConflictSelect(fields...)).
 		Add("c", users.Where(
-			query.Path(names...).In(data, number, query.Fn("f", list, texts)),
+			query.Path(names...).In(data, number, query.Fn("a/f", list, texts)),
 			query.Path("v").VectorSimilarity(vector, 1),
 			query.And(filters...),
-			age.Computed("f", args...).Eq(query.Fn("f", args...)),
+			age.Computed("lower", args...).Eq(query.Fn("a/f", args...)),
 		), query.DependsOn(aliases...)).
 		ReturnOnly(aliases...)
 	before := namedText(t, of(body))
@@ -173,35 +174,43 @@ func TestPrintedBuilders(t *testing.T) {
 	const secret = "hunter2"
 	record := map[string]any{"password": secret}
 	filter := query.Field("password").Eq(secret)
-	expression := query.Fn("f", secret)
+	expression := query.Fn("a/f", secret)
 	batch := query.NewBatch().Add("a", query.Insert("users", record))
 	for want, made := range map[string]any{
-		`query.Request{op: "execute", db: "app"}`: query.ExecuteRequest("app", batch),
-		`query.Request{op: "fetch_next"}`:         query.FetchNextRequest(1, 2),
-		`query.Batch{1 operations}`:               batch,
-		`query.Query{"second", "users"}`:          users.Repo("second").Where(filter).After(secret),
-		`query.InsertOp{"users"}`:                 query.Insert("users", record),
-		`query.UpdateOp{"users"}`:                 query.Update("users", record, filter),
-		`query.UpsertOp{"users"}`:                 query.Upsert("users", record, record),
-		`query.DeleteOp{"users"}`:                 query.Delete("users", filter),
-		`query.CallOp{"f"}`:                       query.Call("f", secret),
-		`query.SubBatchOp{1 bindings}`:            query.SubBatch(batch).Bind("x", secret),
-		`query.ForEachOp{"x"}`:                    query.ForEach([]any{secret}, "x", batch),
-		`query.SubscribeOp{1 sources}`:            query.Subscribe(query.Watch("users").Where(filter)),
-		`query.UnsubscribeOp{7}`:                  query.Unsubscribe(7),
-		`query.Source{"users"}`:                   query.Watch("users").Where(filter),
-		`query.Filter{eq}`:                        filter,
-		`query.Choice{eq}`:                        query.Choice{If: filter, Then: secret},
-		`query.Expr{$fn}`:                         expression,
-		`query.Expr{}`:                            query.Literal(secret),
-		`query.Column{"x"}`:                       expression.As("x"),
-		`query.Aggregate{percentile}`:             query.AggregateFn("percentile", age, secret),
-		`query.ComputedField{"lower"}`:            query.Field("password").Computed("lower", secret),
+		`query.Request{op: "execute", db: "app"}`:  query.ExecuteRequest("app", batch),
+		`query.Request{op: "fetch_next"}`:          query.FetchNextRequest(1, 2),
+		`query.Request{op: "get_record", db: "a"}`: query.GetRecordRequest("a", "b", "c", recordID),
+		`query.Batch{1 operations}`:                batch,
+		`query.Query{"second", "users"}`:           users.Repo("second").Where(filter).After(secret),
+		`query.InsertOp{"users"}`:                  query.Insert("users", record),
+		`query.UpdateOp{"users"}`:                  query.Update("users", record, filter),
+		`query.UpsertOp{"users"}`:                  query.Upsert("users", record, record),
+		`query.DeleteOp{"users"}`:                  query.Delete("users", filter),
+		`query.CallOp{"f"}`:                        query.Call("f", secret),
+		`query.SubBatchOp{1 bindings}`:             query.SubBatch(batch).Bind("x", secret),
+		`query.ForEachOp{"x"}`:                     query.ForEach([]any{secret}, "x", batch),
+		`query.SubscribeOp{1 sources}`:             query.Subscribe(query.Watch("users").Where(filter)),
+		`query.UnsubscribeOp{7}`:                   query.Unsubscribe(7),
+		`query.Source{"users"}`:                    query.Watch("users").Where(filter),
+		`query.Filter{eq}`:                         filter,
+		`query.Choice{eq}`:                         query.Choice{If: filter, Then: secret},
+		`query.Expr{$fn}`:                          expression,
+		`query.Expr{}`:                             query.Literal(secret),
+		`query.Column{"x"}`:                        expression.As("x"),
+		`query.Aggregate{percentile}`:              query.AggregateFn("percentile", age, secret),
+		`query.ComputedField{"lower"}`:             query.Field("password").Computed("lower", secret),
 	} {
 		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%d"} {
 			if got := fmt.Sprintf(verb, made); got != want {
 				t.Errorf("%s: got %s, want %s", verb, got, want)
 			}
+		}
+	}
+	// Package fmt prints a field without a capital letter without asking it for its Format.
+	hidden := struct{ held any }{query.ExecuteRequest("app", batch)}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if got := fmt.Sprintf(verb, hidden); strings.Contains(got, secret) || strings.Contains(got, "password") {
+			t.Errorf("%s: %T in a struct is printed as %s", verb, hidden.held, got)
 		}
 	}
 	branch := fmt.Sprintf("%+v", query.Branch{Alias: "a", If: filter, Op: query.Insert("users", record)})

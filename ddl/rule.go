@@ -3,9 +3,11 @@ package ddl
 import (
 	"fmt"
 	"math"
+	"math/big"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/draft"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -64,6 +66,36 @@ func (r FieldRule) put(call, name string, part form.Part) FieldRule {
 	return r
 }
 
+// part is the finished rule. Only now it is known which bounds count.
+func (r FieldRule) part() form.Part {
+	switch {
+	case isAbove(r.made.Get("min"), r.made.Get("max")):
+		r.made = r.made.Note(form.Refuse("Min is more than Max, so no number would do"))
+	case isAbove(r.made.Get("min_len"), r.made.Get("max_len")):
+		r.made = r.made.Note(form.Refuse("MinLen is more than MaxLen, so no length would do"))
+	}
+	return r.made.Part()
+}
+
+// isAbove reports whether both bounds are given and the least is more than the greatest.
+func isAbove(least, most any) bool {
+	low, high := number(least), number(most)
+	return low != nil && high != nil && low.Cmp(high) > 0
+}
+
+// number gives a bound with all of its digits, which a float64 has not for every integer.
+func number(bound any) *big.Float {
+	switch bound := bound.(type) {
+	case int64:
+		return new(big.Float).SetInt64(bound)
+	case uint64:
+		return new(big.Float).SetUint64(bound)
+	case float64:
+		return big.NewFloat(bound)
+	}
+	return nil
+}
+
 // Required asks for the field to be there.
 func (r FieldRule) Required() FieldRule { return r.set("required", true) }
 
@@ -117,41 +149,57 @@ func (r FieldRule) OneOf(values ...any) FieldRule {
 	return r.put("OneOf", "one_of", part)
 }
 
-// Default is stored when an inserted record has no such field: a value, or a function that
-// is built in, such as query.Fn("NOW"). It works only for a field of the record itself.
+// Default is stored when an inserted record has no such field: a constant, or a function of
+// constants, such as query.Fn("datetime/now"), which gives milliseconds since 1970. It
+// works only for a field of the record itself, and in a migration only with a constant.
 func (r FieldRule) Default(given any) FieldRule {
 	part := form.Value(given, form.Operand)
 	switch {
 	case part.Err != nil:
 	case part.Tree == nil:
 		part.Err = form.Refuse("null is no default: a missing field is read as null anyway")
-	case ofRequest(part.Tree):
-		part.Err = form.Refuse("a default is worked out for records of later requests, which have no Result, Param or Event of this one")
+	default:
+		part.Err = noDefault(part.Tree, false)
 	}
 	return r.put("Default", "default", part)
 }
 
-// ofRequest reports whether an expression reads something of the request it stands in.
-func ofRequest(node any) bool {
+// noDefault says why the server would refuse a default. All that it works out are functions
+// of constants.
+func noDefault(node any, isArgument bool) error {
 	switch node := node.(type) {
 	case []any:
-		for _, item := range node {
-			if ofRequest(item) {
-				return true
-			}
+		if isArgument {
+			return form.Refuse("a function of a default takes no list")
 		}
+		return noDefaults(node, "item", false)
 	case value.Object:
+		if call, isCall := form.Single(node, "$fn"); isCall {
+			// Without arguments the call is only the name.
+			called, _ := tree.Get(call, "name")
+			given, _ := tree.Get(call, "args")
+			name, _ := called.(string)
+			items, _ := given.([]any)
+			return form.In(noDefaults(items, "argument", true), form.Quote("Fn", name))
+		}
 		for _, member := range node {
 			switch member.Name {
 			case "$query", "$param", "$event":
-				return true
-			}
-			if ofRequest(member.Value) {
-				return true
+				return form.Refuse("a default is worked out for records of later requests, which have no Result, Param or Event of this one")
 			}
 		}
+		return form.Refuse("a default is a constant that is no map, or a function of constants: the server works out nothing else")
 	}
-	return false
+	return nil
+}
+
+func noDefaults(items []any, what string, areArguments bool) error {
+	for i, item := range items {
+		if err := noDefault(item, areArguments); err != nil {
+			return form.In(err, form.Item(what, i))
+		}
+	}
+	return nil
 }
 
 // ArrayOf asks for a list of items of this type.
@@ -159,9 +207,11 @@ func (r FieldRule) ArrayOf(kind FieldType) FieldRule {
 	return r.put("ArrayOf", "array_of", kind.part())
 }
 
-// Scalar asks a registered scalar function, which says yes or no to a value.
+// Scalar asks a scalar function of the server, one that query.Fn knows and that says true or
+// false to a value: `validate/is_ipv4`. When there is no such function every value is
+// refused.
 func (r FieldRule) Scalar(function string) FieldRule {
-	return r.put("Scalar", "scalar", draft.Name(function, "a function"))
+	return r.put("Scalar", "scalar", form.Part{Tree: function, Err: form.Function(function)})
 }
 
 // TextFormat is a form that a text may have.
@@ -201,16 +251,17 @@ func (r FieldRule) Compare(how Comparison, other query.FieldPath) FieldRule {
 	return r.put("Compare", "compare", compared.Part())
 }
 
-// Unique lets no two records have the same value. The field needs a Hash or a Unique index
-// first; while it has one, a write is quick.
+// Unique lets no two records have the same value. It works only for a field of the record
+// itself, which needs a Hash or a Unique index first; while it has one, a write is quick.
 func (r FieldRule) Unique() FieldRule { return r.set("unique", true) }
 
-// AutoNowAdd stores the time of the insert, in nanoseconds since 1970, unless the record
-// has a value.
+// AutoNowAdd stores the time of the insert unless the record has a value. It counts in
+// nanoseconds since 1970, a million times as many as query.Fn("datetime/now"), and works
+// only for a field of the record itself.
 func (r FieldRule) AutoNowAdd() FieldRule { return r.set("auto_now_add", true) }
 
-// AutoNow stores the time of every write, in nanoseconds since 1970, whatever the record
-// has.
+// AutoNow stores the time of every write, whatever the record has. The number and the field
+// are as with AutoNowAdd.
 func (r FieldRule) AutoNow() FieldRule { return r.set("auto_now", true) }
 
 // ReferenceAction is what becomes of a record when the one that it points at changes.
@@ -248,7 +299,8 @@ func OnUpdate(action ReferenceAction) ReferenceOption {
 }
 
 // ForeignKey asks for a value that a record of another table has in this field. That table
-// is in the same repository, and its field needs a Hash or a Unique index first.
+// is in the same repository, and its field needs a Hash or a Unique index first. A table may
+// point at itself, but then not with OnDelete(Cascade).
 func (r FieldRule) ForeignKey(table string, field query.FieldPath, options ...ReferenceOption) FieldRule {
 	other := path(field)
 	if names, _ := other.Tree.([]any); other.Err == nil {
@@ -264,11 +316,14 @@ func (r FieldRule) ForeignKey(table string, field query.FieldPath, options ...Re
 	return r.put("ForeignKey", "foreign_key", key.made.Part())
 }
 
-// ruleList takes the rules of a table.
-func ruleList(rules []FieldRule) form.Part {
+// ruleList takes the rules of a table, at least one; instead says what is done without any.
+func ruleList(rules []FieldRule, instead string) form.Part {
+	if len(rules) == 0 {
+		return form.Part{Err: form.Refuse("no rule is given: %s", instead)}
+	}
 	list := make([]any, len(rules))
 	for i, rule := range rules {
-		part := rule.made.Part()
+		part := rule.part()
 		if part.Err != nil {
 			return form.Part{Err: form.In(part.Err, form.Item("rule", i))}
 		}
@@ -283,12 +338,22 @@ type SetTableSchemaOp struct {
 	step
 }
 
-// SetTableSchema gives a table exactly these rules. The rules that it had before and that
-// are not among them are gone, so without any the table has none.
+// SetTableSchema gives a table exactly these rules, at least one. The rules that it had
+// before and that are not among them are gone, and the server asks for no confirmation.
 func SetTableSchema(table string, rules ...FieldRule) SetTableSchemaOp {
-	made := draft.Operation("ddl.SetTableSchemaOp", "SetTableSchema", "set_table_schema", "repo", "schema", "expected_version")
+	return tableSchema("SetTableSchema", table, ruleList(rules, "ClearTableSchema removes all that the table has"))
+}
+
+// ClearTableSchema removes all rules of a table, foreign keys and uniqueness included. The
+// server asks for no confirmation.
+func ClearTableSchema(table string) SetTableSchemaOp {
+	return tableSchema("ClearTableSchema", table, form.Part{Tree: []any{}})
+}
+
+func tableSchema(call, table string, rules form.Part) SetTableSchemaOp {
+	made := draft.Operation("ddl.SetTableSchemaOp", call, "set_table_schema", "repo", "schema", "expected_version")
 	made = made.Named("set_table_schema", table, "a table").Set("repo", mainRepo)
-	return SetTableSchemaOp{operation: operation{made.Append("schema", ruleList(rules))}}
+	return SetTableSchemaOp{operation: operation{made.Put("schema", rules)}}
 }
 
 // Repo takes the table of this name in another repository.
@@ -314,7 +379,7 @@ type AddSchemaRuleOp struct {
 func AddSchemaRule(table string, rule FieldRule) AddSchemaRuleOp {
 	made := draft.Operation("ddl.AddSchemaRuleOp", "AddSchemaRule", "add_schema_rule", "repo", "rule")
 	made = made.Named("add_schema_rule", table, "a table").Set("repo", mainRepo)
-	return AddSchemaRuleOp{operation: operation{made.Put("rule", rule.made.Part(), "rule")}}
+	return AddSchemaRuleOp{operation: operation{made.Put("rule", rule.part(), "rule")}}
 }
 
 // Repo takes the table of this name in another repository.
@@ -329,7 +394,7 @@ type RemoveSchemaRuleOp struct {
 	step
 }
 
-// RemoveSchemaRule removes the rule for a field.
+// RemoveSchemaRule removes the rule for a field. The server asks for no confirmation.
 func RemoveSchemaRule(table string, field query.FieldPath) RemoveSchemaRuleOp {
 	made := draft.Operation("ddl.RemoveSchemaRuleOp", "RemoveSchemaRule", "remove_schema_rule", "repo", "path")
 	made = made.Named("remove_schema_rule", table, "a table").Set("repo", mainRepo)

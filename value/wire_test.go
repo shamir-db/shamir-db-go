@@ -122,6 +122,16 @@ func TestExactDecimalAndRecordID(t *testing.T) {
 	}
 }
 
+func TestNewRecordID(t *testing.T) {
+	first, second := NewRecordID(), NewRecordID()
+	if first == second || first == (RecordID{}) {
+		t.Errorf("got %s and %s", first, second)
+	}
+	if again, err := ParseRecordID(first.String()); err != nil || again != first {
+		t.Errorf("%s is read as %s, %v", first, again, err)
+	}
+}
+
 func TestSchemaAwareNestedQueryValueRoundTrip(t *testing.T) {
 	maxUint := new(big.Int).SetUint64(math.MaxUint64)
 	decimal, err := ParseDecimal("-12345678901234567890.0000000000000000001e+4")

@@ -22,3 +22,5 @@
   build. An operation that destroys something is refused by the server unless its step
   `Confirm` was called. The checksum of a migration is computed here and is the same as in
   the other clients.
+- `query.GetRecordRequest`, one record by its id without a batch.
+- `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.

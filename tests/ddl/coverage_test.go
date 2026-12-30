@@ -31,6 +31,7 @@ var elsewhere = map[string]string{
 	"BatchOp::unsubscribe": ofQuery,
 
 	"DbRequest::execute":       ofQuery,
+	"DbRequest::get_record":    ofQuery,
 	"DbRequest::create_cursor": ofQuery,
 	"DbRequest::fetch_next":    ofQuery,
 	"DbRequest::cancel_cursor": ofQuery,
@@ -53,12 +54,24 @@ var elsewhere = map[string]string{
 
 // without are the parts that no request here has, and why.
 var without = map[string]string{
-	"CreateRepoOp.path":             "the server refuses every path: it chooses the directory itself",
-	"CreateIndexOp.functional_args": "the server never reads it",
-	"DescribeRepoOp.repo":           "the server never reads it: the repository is in describe_repo",
-	"FieldRuleDto.keyset_safe":      "the server overwrites it with what it finds itself",
-	"FkAction::no_action":           "it is the default, which the bytes leave out",
+	"CreateRepoOp.path":                 "the server refuses every path: it chooses the directory itself",
+	"CreateIndexOp.functional_args":     "the server never reads it",
+	"DescribeRepoOp.repo":               "the server never reads it: the repository is in describe_repo",
+	"FieldRuleDto.keyset_safe":          "the server overwrites it with what it finds itself",
+	"FkAction::no_action":               "it is the default, which the bytes leave out",
+	"CreateIndexOp.fts_language":        "the server does nothing with it",
+	"ReplStream.direction":              "it is always the default: the server only pulls",
+	"ReplDirection::push":               "the server does nothing with it",
+	"ReplDirection::both":               "the server does nothing with it",
+	"StartExportOp.include_artifacts":   "the server cannot do it",
+	"SchemaMigrationOp::drop_table":     neverApplied,
+	"SchemaMigrationOp::drop_index":     neverApplied,
+	"SchemaMigrationOp::drop_function":  neverApplied,
+	"SchemaMigrationOp::drop_validator": neverApplied,
+	"SchemaMigrationOp::bind_validator": neverApplied,
 }
+
+const neverApplied = "the server applies no migration with it"
 
 // Every operation, request, variant and member of the tables that package query does not
 // build stands in a case, or is excused by its name.

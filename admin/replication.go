@@ -50,45 +50,29 @@ func (s Scope) part() form.Part {
 	return s.put(draft.Part("admin.Scope", "db", "repo", "table"), "db").Part()
 }
 
-// Direction says which way a stream goes, seen from the server that has the profile.
-type Direction string
-
-// The directions.
-const (
-	// Pull gets the changes of the other server. It is what a stream does by itself.
-	Pull Direction = "pull"
-	// Push and Both are kept by the server and do nothing yet.
-	Push Direction = "push"
-	Both Direction = "both"
-)
-
-// StreamMode says who writes the data of a stream.
+// StreamMode says who is meant to write the data of a stream. The server does not enforce
+// it: this one takes writes to the data in both modes, so it is for the program to send none.
 type StreamMode string
 
 // The modes of a stream.
 const (
-	// ReadOnly leaves the data to the other server. It is what a stream has by itself.
+	// ReadOnly means that only the other server writes. It is what a stream has by itself.
 	ReadOnly StreamMode = "read_only"
-	// ReadWrite lets this server write too.
+	// ReadWrite means that this server writes too.
 	ReadWrite StreamMode = "read_write"
 )
 
 // Stream is one rule of a replication profile.
 type Stream struct{ made draft.Object }
 
-// StreamOf pulls a part of the data and does not write it here.
+// StreamOf gets the changes of a part of the data from the other server. Nothing keeps that
+// data from being written here too, see StreamMode.
 func StreamOf(scope Scope) Stream {
 	made := draft.Part("admin.Stream", "scope", "direction", "mode").Put("scope", scope.part())
-	return Stream{made.Set("direction", string(Pull)).Set("mode", string(ReadOnly))}
+	return Stream{made.Set("direction", "pull").Set("mode", string(ReadOnly))}
 }
 
-// Direction chooses the way of the changes.
-func (s Stream) Direction(direction Direction) Stream {
-	s.made = s.made.Put("direction", draft.OneOf(direction, Pull, Push, Both), "Direction")
-	return s
-}
-
-// Mode says who writes the data.
+// Mode says who is meant to write the data.
 func (s Stream) Mode(mode StreamMode) Stream {
 	s.made = s.made.Put("mode", draft.OneOf(mode, ReadOnly, ReadWrite), "Mode")
 	return s
@@ -97,8 +81,9 @@ func (s Stream) Mode(mode StreamMode) Stream {
 // Format shows the type only.
 func (s Stream) Format(state fmt.State, _ rune) { s.made.Show(state) }
 
-// CreateReplicationProfile makes a set of rules for CreateSubscription. A stream that is
-// pulled is a WholeRepo.
+// CreateReplicationProfile makes a set of rules for CreateSubscription. Each of its streams
+// is a WholeRepo. A profile that has the name already is overwritten, without an error and
+// without a confirmation, unless a subscription would then go to other repositories.
 func CreateReplicationProfile(name string, streams ...Stream) Op {
 	made := newOp("CreateReplicationProfile", "create_replication_profile", "streams")
 	made = made.Named("create_replication_profile", name, "a profile")
@@ -129,8 +114,10 @@ func DropReplicationProfile(name string) GatedOp {
 	return GatedOp{operation{made.Named("drop_replication_profile", name, "a profile")}}
 }
 
-// CreatePublication lets other servers subscribe to these parts of the data. Users and
-// rights are data of the database `system`, and are published only when it is named.
+// CreatePublication lets other servers subscribe to these parts of the data. A publication
+// that has the name already is overwritten, without an error and without a confirmation:
+// then its subscribers may read these parts instead of those before. Users and rights are
+// data of the database `system`, and are published only when it is named.
 func CreatePublication(name string, scopes ...Scope) Op {
 	made := newOp("CreatePublication", "create_publication", "scopes").Named("create_publication", name, "a publication")
 	parts := func(i int) form.Part { return scopes[i].part() }

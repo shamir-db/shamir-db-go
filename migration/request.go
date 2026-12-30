@@ -77,8 +77,8 @@ func (h Head) part() form.Part {
 }
 
 // Plan tells what the next migration would do, and does nothing. It gets the migrations of
-// the program in their order: those that the database has are compared with its journal,
-// and the first other one is planned.
+// the program in their order, at least one that the database has not: those that it has are
+// compared with its journal and may be left out, and the first other one is planned.
 func Plan(database value.RecordID, head Head, migrations ...Migration) Op {
 	return about("Plan", "application_schema_plan", database, func(payload *form.Object) {
 		payload.Put("expected_predecessor", head.part(), "head")
@@ -87,18 +87,24 @@ func Plan(database value.RecordID, head Head, migrations ...Migration) Op {
 		}
 		submissions := make([]any, len(migrations))
 		ids := map[string]bool{}
+		before := head.ordinal
 		for i, m := range migrations {
 			step := form.Item("migration", i)
-			part := m.submission(m.body.Ordinal <= head.ordinal)
+			id, ordinal := m.held.Get().ID, m.held.Get().Ordinal
+			part := m.submission(ordinal <= head.ordinal)
 			payload.Fail(form.In(part.Err, step))
 			submissions[i] = part.Tree
-			if i > 0 && m.body.Ordinal != migrations[i-1].body.Ordinal+1 {
-				payload.Fail(form.In(form.Refuse("it is number %d and follows number %d: the numbers have no gaps", m.body.Ordinal, migrations[i-1].body.Ordinal), step))
+			// The first one may be a migration that the database has.
+			if isApplied := i == 0 && ordinal <= before; !isApplied && ordinal != before+1 {
+				payload.Fail(form.In(form.Refuse("it is number %d and follows number %d: the numbers have no gaps", ordinal, before), step))
 			}
-			if ids[m.body.ID] {
+			if ids[id] {
 				payload.Fail(form.In(form.Refuse("another one has the same id"), step))
 			}
-			ids[m.body.ID] = true
+			ids[id], before = true, ordinal
+		}
+		if len(migrations) > 0 && before <= head.ordinal {
+			payload.Fail(form.Refuse("the database has all of these migrations already, so there is nothing to plan"))
 		}
 		payload.Set("migrations", submissions)
 	})
@@ -108,15 +114,18 @@ func Plan(database value.RecordID, head Head, migrations ...Migration) Op {
 // reply to Status has: it changes with every attempt, so that of two programs only one
 // applies the migration.
 //
-// Without a reply nobody knows whether the migration was applied. Then Status says so;
-// sending Apply again does not.
+// Without a reply nobody knows how far the migration came, and Status tells. When it says
+// that the migration is in doubt (`schema_migration_in_doubt`), the database refuses writes
+// and other migrations, and the only way on is the same Apply again, which does what is
+// left. When the database has the migration, the same Apply changes nothing and gives the
+// result of the first one.
 func Apply(database value.RecordID, head Head, fence uint64, next Migration) Op {
 	return about("Apply", "apply_application_schema_migration", database, func(payload *form.Object) {
 		payload.Put("expected_predecessor", head.part(), "head")
 		payload.Set("expected_fence_generation", fence)
 		payload.Put("migration", next.submission(false), "next")
-		if next.body.Ordinal != head.ordinal+1 {
-			payload.Fail(form.In(form.Refuse("it is number %d and cannot follow number %d", next.body.Ordinal, head.ordinal), "next"))
+		if ordinal := next.held.Get().Ordinal; ordinal != head.ordinal+1 {
+			payload.Fail(form.In(form.Refuse("it is number %d and cannot follow number %d", ordinal, head.ordinal), "next"))
 		}
 	})
 }

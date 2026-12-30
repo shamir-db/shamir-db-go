@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // Error is a mistake in a request that was not sent.
@@ -44,6 +45,16 @@ func ExecuteRequest(db string, batch Batch) Request {
 		o.Version()
 		o.Database(db)
 		o.Put("batch", batch.body())
+	})}
+}
+
+// GetRecordRequest is the request for one record of a table by its id, without a batch.
+func GetRecordRequest(db, repo, table string, id value.RecordID) Request {
+	return Request{form.NewRequest("get_record", func(o *form.Object) {
+		o.Database(db)
+		o.Put("repo", form.Part{Tree: repo, Err: form.Name(repo, "a repository")}, "repo")
+		o.Put("table", form.Part{Tree: table, Err: form.Name(table, "a table")}, "table")
+		o.Set("key", id[:])
 	})}
 }
 
