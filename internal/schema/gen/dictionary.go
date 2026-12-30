@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"slices"
@@ -44,31 +45,31 @@ type sourceType struct {
 	Impl      string          `json:"impl"`
 	Serde     []sourceFact    `json:"serde"`
 	Reserved  []uint64        `json:"reserved"`
-	WireShape json.RawMessage `json:"wire_shape"`
+	WireShape *wireShape      `json:"wire_shape"`
 	Fields    []sourceField   `json:"fields"`
 	Variants  []sourceVariant `json:"variants"`
 }
 
 type sourceVariant struct {
 	unused
-	ID        *uint64         `json:"id"`
-	Name      string          `json:"name"`
-	Wire      string          `json:"wire"`
-	Shape     string          `json:"shape"`
-	Serde     []sourceFact    `json:"serde"`
-	WireShape json.RawMessage `json:"wire_shape"`
-	Fields    []sourceField   `json:"fields"`
+	ID     *uint64       `json:"id"`
+	Name   string        `json:"name"`
+	Wire   string        `json:"wire"`
+	Shape  string        `json:"shape"`
+	Serde  []sourceFact  `json:"serde"`
+	Fields []sourceField `json:"fields"`
 }
 
 type sourceField struct {
 	unused
-	ID        *uint64         `json:"id"`
-	NumericID *uint64         `json:"numeric_id"`
-	Name      string          `json:"name"`
-	Wire      string          `json:"wire"`
-	Type      string          `json:"type"`
-	Serde     []sourceFact    `json:"serde"`
-	WireShape json.RawMessage `json:"wire_shape"`
+	ID           *uint64         `json:"id"`
+	NumericID    *uint64         `json:"numeric_id"`
+	Name         string          `json:"name"`
+	Wire         string          `json:"wire"`
+	Type         string          `json:"type"`
+	Serde        []sourceFact    `json:"serde"`
+	DefaultValue json.RawMessage `json:"default_value"`
+	WireShape    *wireShape      `json:"wire_shape"`
 }
 
 type sourceFact struct {
@@ -85,10 +86,18 @@ type typeSet struct {
 	// reserved are the numbers a type has given up: `retire` or `spare` decides
 	// about those of a struct.
 	reserved map[string][]uint64
-	// shapes are the forms the dictionary describes in words that this generator does
-	// not read, by the type or the member that has them: `Row`, `Row 3`,
-	// `Mode::off 0`. A correction has to say what is written there.
-	shapes map[string]string
+	// shapes are what a `wire_shape` says and the tables do not say by themselves, by the
+	// type or the member that has it: `Row`, `Row 3`, `Mode::off 0`.
+	shapes map[string]*wireShape
+	// onlyIn are the variants that an enum has only at some places, places the names of
+	// the members there: `Mode::off 0` is `Mode::Off.why`.
+	onlyIn map[string]map[string][]string
+	places map[string]string
+	// numbers are those of `Row.note` and `Mode::Off`, by their Rust names.
+	numbers map[string]uint64
+	// described: the dictionary has `wire_shape`s, and then the name of an adapter says
+	// nothing about the bytes. In an older one it is all there is.
+	described bool
 }
 
 // typeLine is one type, as a line of the tables with the lines of its variants.
@@ -116,8 +125,8 @@ type memberText struct {
 	name, typ, facts string
 }
 
-// adapters are the serde adapters that are known: "" writes what the type says,
-// "A>B" writes the type A of the member as B.
+// adapters are the serde adapters that are known in a dictionary without `wire_shape`s:
+// "" writes what the type says, "A>B" writes the type A of the member as B.
 var adapters = map[string]string{
 	"serde_bytes":                              "",
 	"optional_bin":                             "",
@@ -145,9 +154,7 @@ var (
 
 func readDictionary(data []byte) (*typeSet, error) {
 	var dictionary source
-	reader := json.NewDecoder(bytes.NewReader(data))
-	reader.DisallowUnknownFields()
-	if err := reader.Decode(&dictionary); err != nil {
+	if err := readStrict(data, &dictionary); err != nil {
 		return nil, err
 	}
 	if len(dictionary.Types) == 0 {
@@ -156,10 +163,19 @@ func readDictionary(data []byte) (*typeSet, error) {
 	types := &typeSet{
 		byName:   make(map[string]*typeLine, len(dictionary.Types)),
 		reserved: map[string][]uint64{},
-		shapes:   map[string]string{},
+		shapes:   map[string]*wireShape{},
+		onlyIn:   map[string]map[string][]string{},
+		places:   map[string]string{},
+		numbers:  map[string]uint64{},
 	}
 	for name, entry := range dictionary.Types {
-		line, err := lineOf(name, entry)
+		if entry.WireShape != nil {
+			types.onlyIn[name] = entry.WireShape.OnlyIn
+		}
+		types.described = types.described || entry.isDescribed()
+	}
+	for name, entry := range dictionary.Types {
+		line, err := types.lineOf(name, entry)
 		if err != nil {
 			return nil, err
 		}
@@ -170,31 +186,23 @@ func readDictionary(data []byte) (*typeSet, error) {
 		if len(entry.Reserved) > 0 {
 			types.reserved[name] = entry.Reserved
 		}
-		types.noteShapes(name, entry)
 	}
 	slices.Sort(types.handWritten)
 	return types, nil
 }
 
-// noteShapes remembers what the dictionary says in a `wire_shape`.
-func (types *typeSet) noteShapes(name string, entry sourceType) {
-	note := func(place string, shape json.RawMessage) {
-		if len(shape) > 0 {
-			types.shapes[place] = string(shape)
-		}
-	}
-	ofFields := func(owner string, fields []sourceField) {
-		for index, field := range fields {
-			note(fmt.Sprintf("%s %d", owner, field.number(index)), field.WireShape)
-		}
-	}
-	note(name, entry.WireShape)
-	ofFields(name, entry.Fields)
-	for _, variant := range entry.Variants {
-		owner := name + "::" + variant.Wire
-		note(owner, variant.WireShape)
-		ofFields(owner, variant.Fields)
-	}
+// readStrict refuses members that the target does not have.
+func readStrict(data []byte, target any) error {
+	reader := json.NewDecoder(bytes.NewReader(data))
+	reader.DisallowUnknownFields()
+	return reader.Decode(target)
+}
+
+// isDescribed reports whether the type or one of its members has a `wire_shape`.
+func (entry sourceType) isDescribed() bool {
+	has := func(field sourceField) bool { return field.WireShape != nil }
+	return entry.WireShape != nil || slices.ContainsFunc(entry.Fields, has) ||
+		slices.ContainsFunc(entry.Variants, func(variant sourceVariant) bool { return slices.ContainsFunc(variant.Fields, has) })
 }
 
 // number is that of the field: given, or its place.
@@ -208,8 +216,17 @@ func (field sourceField) number(index int) uint64 {
 	return uint64(index)
 }
 
-func lineOf(name string, entry sourceType) (*typeLine, error) {
-	members, err := membersOf(name, entry.Fields)
+func (types *typeSet) lineOf(name string, entry sourceType) (*typeLine, error) {
+	if shape := entry.WireShape; shape != nil {
+		if typ, ok := types.wireType(name, "", shape.As, false); ok && shape.As != "" && !shape.saysMore("as") {
+			whole := []memberText{{name: "0", typ: typ}}
+			return &typeLine{kind: "newtype", name: name, flags: map[string]bool{}, members: whole}, nil
+		}
+		if shape.saysMore("only_in") {
+			types.shapes[name] = shape
+		}
+	}
+	members, err := types.membersOf(name, name, entry.Fields)
 	if err != nil {
 		return nil, err
 	}
@@ -227,7 +244,8 @@ func lineOf(name string, entry sourceType) (*typeLine, error) {
 			return nil, fmt.Errorf("%s: variant %d is given twice", name, number)
 		}
 		used[number] = true
-		members, err := membersOf(name+"::"+variant.Name, variant.Fields)
+		types.numbers[name+"::"+variant.Name] = number
+		members, err := types.membersOf(name+"::"+variant.Name, name+"::"+variant.Wire, variant.Fields)
 		if err != nil {
 			return nil, err
 		}
@@ -255,59 +273,79 @@ func formOf(facts []sourceFact) string {
 	return tag + content
 }
 
-func membersOf(owner string, fields []sourceField) ([]memberText, error) {
+// membersOf reads the members of a type or a variant, whose Rust name is the path and
+// whose name in the tables is the owner.
+func (types *typeSet) membersOf(path, owner string, fields []sourceField) ([]memberText, error) {
 	var members []memberText
 	used := map[uint64]bool{}
 	for index, field := range fields {
-		member, err := memberOf(index, field)
+		place := path + "." + field.Name
+		number := field.number(index)
+		member, err := types.memberOf(place, fmt.Sprintf("%s %d", owner, number), number, field)
 		if err != nil {
-			return nil, fmt.Errorf("%s.%s: %w", owner, field.Name, err)
+			return nil, fmt.Errorf("%s: %w", place, err)
 		}
-		if used[member.number] {
-			return nil, fmt.Errorf("%s: member %d is given twice", owner, member.number)
+		if used[number] {
+			return nil, fmt.Errorf("%s: member %d is given twice", path, number)
 		}
-		used[member.number] = true
+		used[number] = true
 		members = append(members, member)
 	}
 	slices.SortFunc(members, byNumber)
 	return members, nil
 }
 
-func memberOf(index int, field sourceField) (memberText, error) {
-	member := memberText{number: field.number(index), name: field.Wire, typ: typeText(field.Type)}
+// memberOf reads a member; name is what a line of corrections.txt calls it: `Row 3`.
+func (types *typeSet) memberOf(place, name string, number uint64, field sourceField) (memberText, error) {
+	member := memberText{number: number, name: field.Wire, typ: typeText(field.Type)}
 	if member.name == "" {
 		member.name = field.Name
 	}
 	if field.ID != nil && field.NumericID != nil && *field.ID != *field.NumericID {
 		return member, fmt.Errorf("two numbers, %d and %d", *field.ID, *field.NumericID)
 	}
+	types.places[name], types.numbers[place] = place, number
 	var facts []string
-	adapted, defaulted := false, false
+	adapted, defaulted, isBin := false, false, false
 	for _, fact := range field.Serde {
 		switch fact.Name {
 		case "default":
 			defaulted = true
-			if fact.Value != nil {
-				facts = append(facts, "default="+*fact.Value)
-			} else {
-				facts = append(facts, "default")
+			text, err := types.defaultOf(field, fact)
+			if err != nil {
+				return member, err
 			}
+			facts = append(facts, text)
 		case "skip_serializing_if":
 			facts = append(facts, "skip="+value(fact))
 		case "deserialize_with":
 			adapted = true
 		case "with":
 			adapted = true
-			change, known := adapters[value(fact)]
-			if !known {
-				return member, fmt.Errorf("the adapter %q is not known here", value(fact))
-			}
-			if from, to, replaced := strings.Cut(change, ">"); replaced {
-				if !strings.Contains(member.typ, from) {
-					return member, fmt.Errorf("the adapter %q without a %s", value(fact), from)
+			isBin = value(fact) == "serde_bytes"
+			if !types.described {
+				if err := member.adapt(value(fact)); err != nil {
+					return member, err
 				}
-				member.typ = strings.ReplaceAll(member.typ, from, to)
 			}
+		}
+	}
+	if len(field.DefaultValue) > 0 && !defaulted {
+		return member, errors.New("a `default_value` without a `default`")
+	}
+	if types.described {
+		shape := field.WireShape
+		if shape == nil {
+			shape = &wireShape{}
+		}
+		if shape.saysMore("as", "flatten") {
+			return member, fmt.Errorf("a member has no wire shape %s", shape.text)
+		}
+		typ, ok := types.wireType(place, field.Type, shape.As, isBin)
+		if !ok || shape.saysMore("as") {
+			types.shapes[name] = shape
+		} else {
+			member.typ = typ
 		}
 	}
 	// Serde takes a missing option for none only where it reads it itself.
@@ -316,6 +354,40 @@ func memberOf(index int, field sourceField) (memberText, error) {
 	}
 	member.facts = strings.Join(facts, ";")
 	return member, nil
+}
+
+// adapt writes the type as an adapter of `adapters` does.
+func (member *memberText) adapt(adapter string) error {
+	change, known := adapters[adapter]
+	if !known {
+		return fmt.Errorf("the adapter %q is not known here", adapter)
+	}
+	if from, to, replaced := strings.Cut(change, ">"); replaced {
+		if !strings.Contains(member.typ, from) {
+			return fmt.Errorf("the adapter %q without a %s", adapter, from)
+		}
+		member.typ = strings.ReplaceAll(member.typ, from, to)
+	}
+	return nil
+}
+
+// defaultOf is the fact of a default: its value, else the zero of the type, or in an older
+// dictionary the function that gives it.
+func (types *typeSet) defaultOf(field sourceField, fact sourceFact) (string, error) {
+	switch {
+	case len(field.DefaultValue) > 0:
+		var text bytes.Buffer
+		if err := json.Compact(&text, field.DefaultValue); err != nil {
+			return "", err
+		}
+		if strings.ContainsAny(text.String(), " ;|") {
+			return "", fmt.Errorf("the tables cannot write the default %s", text.String())
+		}
+		return "value=" + text.String(), nil
+	case types.described || fact.Value == nil:
+		return "default", nil
+	}
+	return "default=" + *fact.Value, nil
 }
 
 func typeText(text string) string {

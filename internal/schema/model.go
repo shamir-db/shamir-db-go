@@ -23,10 +23,12 @@
 // type stands. `check`, code compares the members after the table has read them.
 // `rule`, code reads the type; a table beside it only gives the numbers.
 //
-// Facts, joined by `;`: `default`, `default=NAME`, what a left-out member stands
-// for; `skip=NAME`, the value that is never written; `optional`, the member may be
-// missing on the wire; `required`, it may not, although it has a default;
-// `nonnil`, it is left out and never nil. The type `tombstone` is a retired member.
+// Facts, joined by `;`: `default`, `default=NAME`, `value=JSON`, what a left-out
+// member stands for: the zero of its type, what a function of the server gives, or this
+// value of the wire, with the numbers of members as keys; `skip=NAME`, the value that is
+// never written; `optional`, the member may be missing on the wire; `required`, it may
+// not, although it has a default; `nonnil`, it is left out and never nil. The type
+// `tombstone` is a retired member.
 package schema
 
 //go:generate go run ./gen
@@ -107,8 +109,8 @@ type Member struct {
 	Number uint64
 	Name   string
 	Type   *Ref
-	// Default is what a left-out member stands for; nil: a named request has to
-	// give it, unless its type is an option.
+	// Default is what a left-out member stands for, as a value of the wire; nil: a named
+	// request has to give it, unless its type is an option.
 	Default *Default
 	// Optional: the wire may lack the member.
 	Optional bool
@@ -117,14 +119,11 @@ type Member struct {
 	// Retired: the number was used once and is refused.
 	Retired bool
 	skip    skip
-	unit    uint64
 }
 
-// Default is the value of a left-out member: a value of the wire, or a struct with
-// all of its own defaults.
+// Default is the value of a left-out member. Nobody may change it.
 type Default struct {
-	Value  any
-	Struct *Type
+	Value any
 }
 
 type skip uint8
@@ -135,7 +134,8 @@ const (
 	skipFalse
 	skipEmptyList
 	skipEmptyMap
-	skipUnit
+	// skipDefault is the predicate of an enum: `Pagination::is_none`.
+	skipDefault
 )
 
 // Skipped reports whether the codec leaves the member out when it has this value.
@@ -152,9 +152,9 @@ func (member *Member) Skipped(value any) bool {
 	case skipEmptyMap:
 		entries, ok := value.(msgpack.Map)
 		return ok && len(entries) == 0
-	case skipUnit:
+	case skipDefault:
 		number, ok := value.(uint64)
-		return ok && number == member.unit
+		return ok && number == member.Default.Value
 	default:
 		return false
 	}
