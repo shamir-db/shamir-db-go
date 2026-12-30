@@ -1,0 +1,517 @@
+# Named requests and the tree they become; cases_test.go says how to read them.
+
+=== operation [] | create_user
+{
+    "create_user": "alice",
+    "password": "secret",
+    "roles": ["reader"],
+    "database": "app",
+    "hmac": "aa"
+}
+---
+{26: {0: "alice", 1: "secret", 2: ["reader"], 3: "app", 4: "aa"}}
+
+=== operation [] | drop_user
+{
+    "drop_user": "alice",
+    "hmac": "aa",
+    "if_exists": true
+}
+---
+{27: {0: "alice", 1: "aa", 2: true}}
+
+=== operation [] | grant_role
+{
+    "grant_role": "reader",
+    "user": "alice",
+    "hmac": "aa"
+}
+---
+{28: {0: "reader", 1: "alice", 2: "aa"}}
+
+=== operation [] | revoke_role
+{
+    "revoke_role": "reader",
+    "user": "alice",
+    "hmac": "aa"
+}
+---
+{29: {0: "reader", 1: "alice", 2: "aa"}}
+
+=== operation [] | create_group
+{
+    "create_group": "staff",
+    "hmac": "aa"
+}
+---
+{33: {0: "staff", 1: "aa"}}
+
+=== operation [] | drop_group
+{
+    "drop_group": {"name": "staff"},
+    "if_exists": true,
+    "hmac": "aa"
+}
+---
+{34: {0: {0: {0: "staff"}}, 1: true, 2: "aa"}}
+
+=== operation [] | rename_group
+{
+    "rename_group": {"id": 7},
+    "to": "crew",
+    "hmac": "aa"
+}
+---
+{35: {0: {1: {0: 7}}, 1: "crew", 2: "aa"}}
+
+=== operation [] | add_group_member
+{
+    "add_group_member": {"name": "staff"},
+    "user": {"$u64": "18446744073709551615"},
+    "hmac": "aa"
+}
+---
+{36: {0: {0: {0: "staff"}}, 1: 18446744073709551615, 2: "aa"}}
+
+=== operation [] | remove_group_member
+{
+    "remove_group_member": {"name": "staff"},
+    "user": 42,
+    "hmac": "aa"
+}
+---
+{37: {0: {0: {0: "staff"}}, 1: 42, 2: "aa"}}
+
+=== operation [] | chmod
+{
+    "chmod": {"table": ["app", "main", "users"]},
+    "mode": 420,
+    "hmac": "aa"
+}
+---
+{30: {0: {2: {0: ["app", "main", "users"]}}, 1: 420, 2: "aa"}}
+
+=== operation [] | chown
+{
+    "chown": {"function_folder": ["reports", "daily"]},
+    "owner": 7,
+    "hmac": "aa"
+}
+---
+{31: {0: {4: {0: ["reports", "daily"]}}, 1: 7, 2: "aa"}}
+
+=== operation [] | chgrp
+{
+    "chgrp": {"function_namespace": true},
+    "group": null,
+    "hmac": "aa"
+}
+---
+{32: {0: {5: {0: true}}, 1: nil, 2: "aa"}}
+
+=== operation [] | access_tree
+{
+    "access_tree": true,
+    "depth": 2,
+    "db": "app"
+}
+---
+{38: {0: true, 1: 2, 2: "app"}}
+
+=== operation [] | list databases
+{
+    "list": "databases"
+}
+---
+{21: 0}
+
+=== operation [second] | list tables
+{
+    "list": "tables",
+    "repo": "second"
+}
+---
+{21: {2: {0: "second"}}}
+
+=== operation [main] | list indexes
+{
+    "list": "indexes",
+    "table": "users",
+    "repo": "main"
+}
+---
+{21: {3: {0: "users", 1: "main"}}}
+
+=== operation [] | list functions
+{
+    "list": "functions",
+    "folder": "reports"
+}
+---
+{21: {5: {0: "reports"}}}
+
+=== operation [] | list function_folders
+{
+    "list": "function_folders"
+}
+---
+{21: {7: {}}}
+
+=== operation [] | create_replication_profile
+{
+    "create_replication_profile": "mirror",
+    "streams": [
+        {
+            "scope": {
+                "db": "app",
+                "repo": "main"
+            },
+            "direction": "both",
+            "mode": "read_write"
+        }
+    ]
+}
+---
+{70: {0: "mirror", 1: [{0: {0: "app", 1: "main"}, 1: 2, 2: 1}]}}
+
+=== operation [] | create_replication_profile with defaults
+{
+    "create_replication_profile": "mirror",
+    "streams": [
+        {
+            "scope": {"db": "app"}
+        }
+    ]
+}
+---
+{70: {0: "mirror", 1: [{0: {0: "app"}, 1: 0, 2: 0}]}}
+
+=== operation [] | drop_replication_profile
+{
+    "drop_replication_profile": "mirror",
+    "hmac": "aa"
+}
+---
+{71: {0: "mirror", 1: "aa"}}
+
+=== operation [] | create_publication
+{
+    "create_publication": "news",
+    "scopes": [
+        {
+            "db": "app",
+            "repo": "main",
+            "table": "posts"
+        }
+    ]
+}
+---
+{72: {0: "news", 1: [{0: "app", 1: "main", 2: "posts"}]}}
+
+=== operation [] | drop_publication
+{
+    "drop_publication": "news",
+    "hmac": "aa"
+}
+---
+{73: {0: "news", 1: "aa"}}
+
+=== operation [] | create_subscription
+{
+    "create_subscription": "feed",
+    "upstream": "leader",
+    "publication": "news",
+    "profile": "mirror",
+    "paused": true
+}
+---
+{74: {0: "feed", 1: "leader", 2: "news", 3: "mirror", 4: true}}
+
+=== operation [] | drop_subscription
+{
+    "drop_subscription": "feed",
+    "hmac": "aa",
+    "confirm_quarantine": true
+}
+---
+{75: {0: "feed", 1: "aa", 2: true}}
+
+=== operation [] | alter_subscription
+{
+    "alter_subscription": "feed",
+    "action": {"set_profile": "mirror2"}
+}
+---
+{76: {0: "feed", 1: {2: "mirror2"}}}
+
+=== operation [] | alter_subscription with a unit action
+{
+    "alter_subscription": "feed",
+    "action": "resume"
+}
+---
+{76: {0: "feed", 1: 1}}
+
+=== operation [] | list_publications
+{
+    "list_publications": true
+}
+---
+{77: {0: true}}
+
+=== operation [] | list_subscriptions
+{
+    "list_subscriptions": true
+}
+---
+{78: {0: true}}
+
+=== operation [] | replication_status
+{
+    "replication_status": true
+}
+---
+{79: {0: true}}
+
+=== operation [] | list_journal_holds
+{
+    "list_journal_holds": "main"
+}
+---
+{93: {0: "main"}}
+
+=== operation [main] | cancel_journal_hold
+{
+    "cancel_journal_hold": "h1",
+    "repo": "main"
+}
+---
+{94: {0: "h1", 1: "main"}}
+
+=== operation [] | start_backup
+{
+    "start_backup": true,
+    "to": "nightly"
+}
+---
+{81: {0: true, 1: "nightly"}}
+
+=== operation [] | backup_status
+{
+    "backup_status": true
+}
+---
+{82: {0: true}}
+
+=== operation [] | cancel_backup
+{
+    "cancel_backup": true
+}
+---
+{83: {0: true}}
+
+=== operation [main] | start_export
+{
+    "start_export": true,
+    "database": "app",
+    "repo": "main",
+    "table": "users",
+    "schema_only": true
+}
+---
+{85: {0: true, 1: "app", 2: "main", 3: "users", 4: true, 5: false}}
+
+=== operation [] | export_status
+{
+    "export_status": true
+}
+---
+{86: {0: true}}
+
+=== operation [] | cancel_export
+{
+    "cancel_export": true
+}
+---
+{87: {0: true}}
+
+=== operation [] | list_activity
+{
+    "list_activity": true,
+    "scope": "own",
+    "kind": "requests",
+    "limit": 10
+}
+---
+{84: {0: 1, 1: 1, 2: 10}}
+
+=== operation [] | cancel_request
+{
+    "cancel_request": 7
+}
+---
+{88: 7}
+
+=== operation [] | cancel_tx
+{
+    "cancel_tx": {"$u64": "18446744073709551615"}
+}
+---
+{89: 18446744073709551615}
+
+=== operation [] | cancel_cursor_admin
+{
+    "cancel_cursor_admin": 9
+}
+---
+{90: 9}
+
+=== operation [main] | list_shape_stats
+{
+    "list_shape_stats": true,
+    "repo": "main"
+}
+---
+{91: {0: "main"}}
+
+=== operation [main] | reset_shape_stats
+{
+    "reset_shape_stats": true,
+    "repo": "main"
+}
+---
+{92: {0: "main"}}
+
+=== operation [] | application_schema_status
+{
+    "application_schema": true,
+    "operation": "application_schema_status",
+    "payload": {
+        "protocol_version": 1,
+        "target": {"database_identity": "8DfbjXLth7APvt3qQPgtf"}
+    }
+}
+---
+{80: {0: {0: 1, 1: {0: "8DfbjXLth7APvt3qQPgtf"}}}}
+
+=== operation [second] | application_schema_plan
+{
+    "application_schema": true,
+    "operation": "application_schema_plan",
+    "payload": {
+        "protocol_version": 1,
+        "target": {"database_identity": "8DfbjXLth7APvt3qQPgtf"},
+        "expected_predecessor": {
+            "ordinal": 0,
+            "checksum": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        },
+        "migrations": [
+            {
+                "metadata": {
+                    "id": "m1",
+                    "ordinal": 1,
+                    "display_name": "first",
+                    "canonical_version": 1
+                },
+                "function_dependencies": [
+                    {
+                        "function": "text/slug",
+                        "depends_on": ["text/trim"]
+                    }
+                ],
+                "operations": [
+                    {
+                        "operation": "create_index",
+                        "payload": {
+                            "create_index": "by_city",
+                            "table": "users",
+                            "fields": [["address", "city"]],
+                            "repo": "second"
+                        }
+                    }
+                ],
+                "checksum": [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+            }
+        ]
+    }
+}
+---
+{
+  80: {
+    1: {
+      0: 1,
+      1: {0: "8DfbjXLth7APvt3qQPgtf"},
+      2: {
+        1: 0,
+        2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      3: [
+        {
+          0: {0: "m1", 1: 1, 2: "first", 3: 1},
+          1: [{0: "text/slug", 1: ["text/trim"]}],
+          2: [{3: {0: "by_city", 1: "users", 2: [[8589934597, 8589934892]], 3: false, 4: false, 5: "second"}}],
+          3: [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+        }
+      ]
+    }
+  }
+}
+
+=== operation [main] | apply_application_schema_migration
+{
+    "application_schema": true,
+    "operation": "apply_application_schema_migration",
+    "payload": {
+        "protocol_version": 1,
+        "target": {"database_identity": "8DfbjXLth7APvt3qQPgtf"},
+        "expected_predecessor": {
+            "ordinal": 0,
+            "checksum": {"$bin": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}
+        },
+        "expected_fence_generation": 4,
+        "migration": {
+            "metadata": {
+                "id": "m1",
+                "ordinal": 1,
+                "display_name": "first",
+                "canonical_version": 1
+            },
+            "function_dependencies": [
+                {
+                    "function": "text/slug",
+                    "depends_on": ["text/trim"]
+                }
+            ],
+            "operations": [
+                {
+                    "operation": "remove_schema_rule",
+                    "payload": {
+                        "remove_schema_rule": "users",
+                        "path": ["email"]
+                    }
+                }
+            ],
+            "checksum": {"$bin": "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU"}
+        }
+    }
+}
+---
+{
+  80: {
+    2: {
+      0: 1,
+      1: {0: "8DfbjXLth7APvt3qQPgtf"},
+      2: {
+        1: 0,
+        2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+      },
+      3: 4,
+      4: {
+        0: {0: "m1", 1: 1, 2: "first", 3: 1},
+        1: [{0: "text/slug", 1: ["text/trim"]}],
+        2: [{8: {0: "users", 1: "main", 2: [4]}}],
+        3: [5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5]
+      }
+    }
+  }
+}

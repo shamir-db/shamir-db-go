@@ -249,11 +249,30 @@ func TestDepthAndCountBounds(t *testing.T) {
 			t.Errorf("Decode(%x) unexpectedly succeeded", data)
 		}
 	}
-	if _, err := Encode(make([]any, maxContainer+1)); err == nil {
+	if _, err := Encode(make([]any, maxValueCount)); err == nil {
 		t.Fatal("oversized encoded array accepted")
 	}
-	if _, err := Encode(Map(make([]Entry, maxContainer+1))); err == nil {
+	if _, err := Encode(Map(make([]Entry, maxValueCount/2))); err == nil {
 		t.Fatal("oversized encoded map accepted")
+	}
+}
+
+// A dictionary may have more than 65536 fields, and more than a million values.
+func TestLargeContainers(t *testing.T) {
+	entries := make([]any, 1<<19)
+	for i := range entries {
+		entries[i] = []any{uint64(i), "n"}
+	}
+	encoded, err := Encode(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items, ok := decoded.([]any); !ok || len(items) != len(entries) {
+		t.Fatalf("not the %d entries", len(entries))
 	}
 }
 

@@ -1,13 +1,13 @@
 package value
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"slices"
 
+	"github.com/shamir-db/shamir-db-go/internal/ids"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
-	"github.com/shamir-db/shamir-db-go/internal/readwire"
+	"github.com/shamir-db/shamir-db-go/internal/wire"
 )
 
 // DocumentFromWire decodes one Rust DVal value from its MessagePack tree.
@@ -40,7 +40,7 @@ func documentFromWire(input any, depth int) (any, error) {
 	case msgpack.Map:
 		return documentMapFromWire(v, depth)
 	case msgpack.Ext:
-		if err := validateDocumentExtension(v, depth); err != nil {
+		if err := validateDocumentExtension(v); err != nil {
 			return nil, err
 		}
 		return msgpack.Ext{Type: v.Type, Data: append([]byte(nil), v.Data...)}, nil
@@ -105,7 +105,7 @@ func documentToWire(input any, depth int) (any, error) {
 	case msgpack.Map:
 		return documentMapToWire(v, depth)
 	case msgpack.Ext:
-		if err := validateDocumentExtension(v, depth); err != nil {
+		if err := validateDocumentExtension(v); err != nil {
 			return nil, err
 		}
 		return msgpack.Ext{Type: v.Type, Data: append([]byte(nil), v.Data...)}, nil
@@ -127,21 +127,21 @@ func documentSliceToWire(values []any, depth int) ([]any, error) {
 }
 
 func documentFieldMapToWire(fields FieldMap, depth int) (msgpack.Map, error) {
-	ids := make([]uint64, 0, len(fields))
+	order := make([]uint64, 0, len(fields))
 	for id := range fields {
 		if id == 0 {
 			return nil, errors.New("value: document field id must be nonzero")
 		}
-		ids = append(ids, uint64(id))
+		order = append(order, uint64(id))
 	}
-	slices.SortFunc(ids, cmp.Compare[uint64])
-	entries := make(msgpack.Map, 0, len(ids))
-	for _, id := range ids {
+	slices.Sort(order)
+	entries := make(msgpack.Map, 0, len(order))
+	for _, id := range order {
 		converted, err := documentToWire(fields[FieldID(id)], depth+1)
 		if err != nil {
 			return nil, fmt.Errorf("value: document field %d: %w", id, err)
 		}
-		entries = append(entries, msgpack.Entry{Key: fieldIDWireKey(id), Value: converted})
+		entries = append(entries, msgpack.Entry{Key: ids.FieldKey(id), Value: converted})
 	}
 	return entries, nil
 }
@@ -171,61 +171,9 @@ func documentMapToWire(entries msgpack.Map, depth int) (msgpack.Map, error) {
 	return result, nil
 }
 
-func validateDocumentExtension(ext msgpack.Ext, depth int) error {
-	switch ext.Type {
-	case 1:
-		decoded, err := msgpack.Decode(ext.Data)
-		if err != nil {
-			return fmt.Errorf("value: invalid executable document extension: %w", err)
-		}
-		if err := readwire.Validate("FilterValue", decoded, func(name string, value any) error {
-			return validateDocumentNested(name, value, depth+1)
-		}); err != nil {
-			return fmt.Errorf("value: invalid executable document extension: %w", err)
-		}
-		return nil
-	case 2:
-		decoded, err := msgpack.Decode(ext.Data)
-		if err != nil {
-			return fmt.Errorf("value: invalid reflective-key document extension: %w", err)
-		}
-		items, ok := decoded.([]any)
-		if !ok || len(items) != 2 {
-			return errors.New("value: reflective-key extension must contain a two-item tuple")
-		}
-		if _, ok := items[0].(uint64); !ok {
-			return errors.New("value: reflective-key scope must be unsigned")
-		}
-		field, ok := items[1].(uint64)
-		if !ok || field == 0 {
-			return errors.New("value: reflective-key field id must be nonzero and unsigned")
-		}
-		return nil
-	default:
-		return fmt.Errorf("value: unknown document extension type %d", ext.Type)
+func validateDocumentExtension(ext msgpack.Ext) error {
+	if err := wire.Check("DVal", ext); err != nil {
+		return fmt.Errorf("value: invalid document extension: %w", err)
 	}
-}
-
-func validateDocumentNested(name string, input any, depth int) error {
-	if depth > maxConversionDepth {
-		return errors.New("value: document nesting limit exceeded")
-	}
-	switch name {
-	case "DVal":
-		_, err := documentFromWire(input, depth)
-		return err
-	case "FieldId":
-		id, ok := input.(uint64)
-		if !ok || id == 0 {
-			return errors.New("value: executable document field id must be nonzero and unsigned")
-		}
-		return nil
-	case "BindingSlot", "OutputSlot", "OpSlot":
-		if _, ok := input.(uint64); !ok {
-			return fmt.Errorf("value: executable document %s must be unsigned", name)
-		}
-		return nil
-	default:
-		return fmt.Errorf("value: unsupported executable document nested type %q", name)
-	}
+	return nil
 }

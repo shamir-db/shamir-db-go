@@ -1,13 +1,13 @@
 package value
 
 import (
-	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
 	"slices"
 
+	"github.com/shamir-db/shamir-db-go/internal/ids"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 )
 
@@ -62,20 +62,20 @@ func toWire(v any, depth int) (any, error) {
 		return toWireSlice(x, depth)
 	case FieldMap:
 		entries := make(msgpack.Map, 0, len(x))
-		ids := make([]uint64, 0, len(x))
+		fields := make([]uint64, 0, len(x))
 		for id := range x {
 			if id == 0 {
 				return nil, errors.New("value: field id must be nonzero")
 			}
-			ids = append(ids, uint64(id))
+			fields = append(fields, uint64(id))
 		}
-		slices.SortFunc(ids, cmp.Compare[uint64])
-		for _, id := range ids {
+		slices.Sort(fields)
+		for _, id := range fields {
 			value, err := toWire(x[FieldID(id)], depth+1)
 			if err != nil {
 				return nil, fmt.Errorf("field %d: %w", id, err)
 			}
-			entries = append(entries, msgpack.Entry{Key: fieldIDWireKey(id), Value: value})
+			entries = append(entries, msgpack.Entry{Key: ids.FieldKey(id), Value: value})
 		}
 		return entries, nil
 	case map[FieldID]any:
@@ -166,46 +166,13 @@ func mapKeyIdentity(key any) string {
 	}
 }
 
-// FieldMap is represented by a Rust storage map with minimal-width little-endian
-// binary InternerKey keys. The wire dictionary's numeric struct maps are not
-// database value maps.
-func fieldIDWireKey(id uint64) []byte {
-	switch {
-	case id <= math.MaxUint8:
-		return []byte{byte(id)}
-	case id <= math.MaxUint16:
-		return []byte{byte(id), byte(id >> 8)}
-	case id <= math.MaxUint32:
-		return []byte{byte(id), byte(id >> 8), byte(id >> 16), byte(id >> 24)}
-	default:
-		return []byte{byte(id), byte(id >> 8), byte(id >> 16), byte(id >> 24), byte(id >> 32), byte(id >> 40), byte(id >> 48), byte(id >> 56)}
-	}
-}
-
+// A FieldMap is a map of binary field ids, unlike the numeric maps of the wire's structs.
 func fieldIDFromWireKey(key []byte) (uint64, error) {
-	if len(key) != 1 && len(key) != 2 && len(key) != 4 && len(key) != 8 {
-		return 0, errors.New("value: field id bin key must have width 1, 2, 4, or 8")
-	}
-	var id uint64
-	for i := len(key) - 1; i >= 0; i-- {
-		id = id<<8 | uint64(key[i])
-	}
-	if id == 0 || !bytesEqual(key, fieldIDWireKey(id)) {
+	id, ok := ids.ParseFieldKey(key)
+	if !ok {
 		return 0, errors.New("value: field id bin key is zero or noncanonical")
 	}
 	return id, nil
-}
-
-func bytesEqual(left, right []byte) bool {
-	if len(left) != len(right) {
-		return false
-	}
-	for i := range left {
-		if left[i] != right[i] {
-			return false
-		}
-	}
-	return true
 }
 
 // ToWireWithSchema converts v to its MessagePack value and returns the schema
@@ -327,21 +294,21 @@ func schemaOf(v any, depth int) (WireSchema, error) {
 }
 
 func schemaOfFieldMap(values map[FieldID]any, kind WireKind, depth int) (WireSchema, error) {
-	ids := make([]uint64, 0, len(values))
+	fields := make([]uint64, 0, len(values))
 	for id := range values {
 		if id == 0 {
 			return WireSchema{}, errors.New("value: field id must be nonzero")
 		}
-		ids = append(ids, uint64(id))
+		fields = append(fields, uint64(id))
 	}
-	slices.SortFunc(ids, cmp.Compare[uint64])
-	entries := make([]WireSchemaEntry, 0, len(ids))
-	for _, id := range ids {
+	slices.Sort(fields)
+	entries := make([]WireSchemaEntry, 0, len(fields))
+	for _, id := range fields {
 		child, err := schemaOf(values[FieldID(id)], depth+1)
 		if err != nil {
 			return WireSchema{}, fmt.Errorf("field %d: %w", id, err)
 		}
-		entries = append(entries, WireSchemaEntry{Key: fieldIDWireKey(id), Value: child})
+		entries = append(entries, WireSchemaEntry{Key: ids.FieldKey(id), Value: child})
 	}
 	return WireSchema{Kind: kind, Entries: entries}, nil
 }

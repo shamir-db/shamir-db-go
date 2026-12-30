@@ -1,0 +1,520 @@
+# Named requests and the tree they become; cases_test.go says how to read them.
+
+=== operation [] | create_db
+{
+    "create_db": "archive",
+    "if_not_exists": true
+}
+---
+{5: {0: "archive", 1: true}}
+
+=== operation [] | drop_db
+{
+    "drop_db": "archive",
+    "hmac": "confirm",
+    "cascade": true,
+    "if_exists": false
+}
+---
+{6: {0: "archive", 1: "confirm", 2: true}}
+
+=== operation [] | rename_db
+{
+    "rename_db": "archive",
+    "to": "old"
+}
+---
+{11: {0: "archive", 1: "old"}}
+
+=== operation [] | create_repo
+{
+    "create_repo": "staging",
+    "engine": "mem",
+    "tables": ["users", "orders"],
+    "durability": {
+        "wal_commit": "synced",
+        "wal_retention_max_bytes": 4096
+    }
+}
+---
+{7: {0: "staging", 1: "mem", 3: ["users", "orders"], 5: {0: 1, 1: "4096"}}}
+
+=== operation [] | drop_repo
+{
+    "drop_repo": "staging",
+    "hmac": "aa",
+    "if_exists": true
+}
+---
+{8: {0: "staging", 1: "aa", 3: true}}
+
+=== operation [] | rename_repo
+{
+    "rename_repo": "staging",
+    "to": "preview"
+}
+---
+{9: {0: "staging", 1: "preview"}}
+
+=== operation [] | alter_repo
+{
+    "alter_repo": "main",
+    "durability": {
+        "wal_commit": "synced",
+        "wal_retention_max_bytes": {"$u64": "4096"}
+    }
+}
+---
+{10: {0: "main", 1: {0: 1, 1: "4096"}}}
+
+=== operation [] | describe_repo
+{
+    "describe_repo": "main"
+}
+---
+{57: {0: "main", 1: "main"}}
+
+=== operation [main] | create_table
+{
+    "create_table": "users",
+    "repo": "main",
+    "if_not_exists": true
+}
+---
+{12: {0: "users", 1: "main", 2: true}}
+
+=== operation [second] | drop_table
+{
+    "drop_table": "users",
+    "repo": "second",
+    "hmac": "aa",
+    "cascade": true
+}
+---
+{13: {0: "users", 1: "second", 2: "aa", 4: true}}
+
+=== operation [main] | rename_table
+{
+    "rename_table": "users",
+    "to": "people",
+    "repo": "main"
+}
+---
+{14: {0: "users", 1: "people", 2: "main"}}
+
+=== operation [main] | describe_table
+{
+    "describe_table": "users",
+    "repo": "main"
+}
+---
+{56: {0: "users", 1: "main"}}
+
+=== operation [main] | set_buffer_config
+{
+    "set_buffer_config": "users",
+    "repo": "main",
+    "config": {
+        "max_bytes": 4096,
+        "max_entries": 32
+    }
+}
+---
+{18: {0: "users", 1: "main", 2: {0: 4096, 1: 32}}}
+
+=== operation [] | get_buffer_config
+{
+    "get_buffer_config": "users"
+}
+---
+{19: {0: "users", 1: "main"}}
+
+=== operation [main] | alter_buffer_config
+{
+    "alter_buffer_config": "users",
+    "repo": "main",
+    "patch": {
+        "max_entries": 64,
+        "ttl_ms": null
+    }
+}
+---
+{20: {0: "users", 1: "main", 2: {1: 64, 2: nil}}}
+
+=== operation [main] | create_index
+{
+    "create_index": "by_city",
+    "table": "users",
+    "fields": [["address", "city"], ["email"]],
+    "unique": true,
+    "sorted": false,
+    "repo": "main"
+}
+---
+{15: {0: "by_city", 1: "users", 2: [[5, 300], [4]], 3: true, 4: false, 5: "main"}}
+
+=== operation [second] | create_index with every option
+{
+    "create_index": "by_total",
+    "table": "orders",
+    "fields": [["total"]],
+    "repo": "second",
+    "index_type": "functional",
+    "functional_op": "mod",
+    "functional_args": [7, {"$f64": "2"}],
+    "if_not_exists": true
+}
+---
+{
+  15: {
+    0: "by_total",
+    1: "orders",
+    2: [[8589934599]],
+    3: false,
+    4: false,
+    5: "second",
+    6: "functional",
+    9: "mod",
+    10: [7, f64(2)],
+    15: true
+  }
+}
+
+=== operation [main] | create_index for vectors
+{
+    "create_index": "by_body",
+    "table": "notes",
+    "fields": [["body"]],
+    "index_type": "vector",
+    "vector_dim": 3,
+    "vector_metric": "cosine",
+    "vector_quantization": "sq8"
+}
+---
+{
+  15: {
+    0: "by_body",
+    1: "notes",
+    2: [[8]],
+    3: false,
+    4: false,
+    5: "main",
+    6: "vector",
+    11: 3,
+    12: "cosine",
+    13: "sq8"
+  }
+}
+
+=== operation [main] | drop_index
+{
+    "drop_index": "by_city",
+    "table": "users",
+    "repo": "main",
+    "hmac": "aa",
+    "if_exists": true
+}
+---
+{16: {0: "by_city", 1: "users", 2: "main", 3: "aa", 4: true}}
+
+=== operation [main] | rename_index
+{
+    "rename_index": "by_city",
+    "to": "city",
+    "table": "users",
+    "repo": "main",
+    "request_id": "8DfbjXLth7APvt3qQPgtf"
+}
+---
+{17: {0: "by_city", 1: "city", 2: "users", 3: "main", 5: "8DfbjXLth7APvt3qQPgtf"}}
+
+=== operation [main] | create_table with a schema
+{
+    "create_table": "users",
+    "repo": "main",
+    "retention": {"max_count": 10},
+    "schema": [
+        {
+            "path": ["email"],
+            "type": "string",
+            "required": true,
+            "max_len": 255
+        }
+    ]
+}
+---
+{12: {0: "users", 1: "main", 3: {1: 10}, 4: [{0: [4], 1: "string", 3: true, 9: 255}]}}
+
+=== operation [main] | set_table_schema
+{
+    "set_table_schema": "users",
+    "repo": "main",
+    "schema": [
+        {
+            "path": ["email"],
+            "type": "string",
+            "required": true,
+            "max_len": 255
+        }
+    ],
+    "expected_version": 3
+}
+---
+{52: {0: "users", 1: "main", 2: [{0: [4], 1: "string", 3: true, 9: 255}], 3: 3}}
+
+=== operation [main] | add_schema_rule
+{
+    "add_schema_rule": "users",
+    "repo": "main",
+    "rule": {
+        "path": ["address", "zip"],
+        "type": "int",
+        "nullable": true,
+        "unsigned": true,
+        "min": 0,
+        "max": 99999.5,
+        "one_of": [1, "x"],
+        "default": 7,
+        "format": "email",
+        "compare": {
+            "other": ["total"],
+            "op": ">="
+        },
+        "foreign_key": {
+            "ref_table": "cities",
+            "ref_field": "id",
+            "on_delete": "cascade",
+            "on_update": "set_null"
+        },
+        "unique": true,
+        "auto_now_add": true
+    }
+}
+---
+{
+  53: {
+    0: "users",
+    1: "main",
+    2: {
+      0: [5, 70000],
+      1: "int",
+      4: true,
+      5: true,
+      6: {0: 0},
+      7: {1: f64(99999.5)},
+      11: [1, "x"],
+      12: {2: 7},
+      15: "email",
+      16: {0: [7], 1: ">="},
+      17: {0: "cities", 1: [1], 2: 2, 3: 3},
+      18: true,
+      20: true
+    }
+  }
+}
+
+=== operation [second] | remove_schema_rule
+{
+    "remove_schema_rule": "users",
+    "repo": "second",
+    "path": ["address", "city"]
+}
+---
+{54: {0: "users", 1: "second", 2: [8589934597, 8589934892]}}
+
+=== operation [main] | get_table_schema
+{
+    "get_table_schema": "users",
+    "repo": "main"
+}
+---
+{55: {0: "users", 1: "main"}}
+
+=== operation [] | create_function
+{
+    "create_function": "text/slug",
+    "source": "return 1",
+    "replace": true,
+    "secret_grants": ["key"],
+    "net_grants": ["example.com"],
+    "lang": "shamir",
+    "hmac": "aa"
+}
+---
+{39: {0: "text/slug", 1: "return 1", 3: true, 6: ["key"], 7: ["example.com"], 8: "shamir", 10: "aa"}}
+
+=== operation [] | drop_function
+{
+    "drop_function": "text/slug",
+    "if_exists": true,
+    "hmac": "aa"
+}
+---
+{40: {0: "text/slug", 1: true, 2: "aa"}}
+
+=== operation [] | rename_function
+{
+    "rename_function": "text/slug",
+    "to": "text/slug2"
+}
+---
+{41: {0: "text/slug", 1: "text/slug2"}}
+
+=== operation [] | describe_function
+{
+    "describe_function": "text/slug"
+}
+---
+{42: {0: "text/slug"}}
+
+=== operation [] | export_function
+{
+    "export_function": "text/slug"
+}
+---
+{43: {0: "text/slug"}}
+
+=== operation [] | check_function
+{
+    "check_function": {
+        "lang": "shamir",
+        "source": "return 1"
+    }
+}
+---
+{44: {0: {0: "shamir", 2: "return 1"}}}
+
+=== operation [] | alter_function
+{
+    "alter_function": "text/slug",
+    "optimize": "now"
+}
+---
+{45: {0: "text/slug", 1: "now"}}
+
+=== operation [] | create_function_folder
+{
+    "create_function_folder": ["reports", "daily"]
+}
+---
+{58: {0: ["reports", "daily"]}}
+
+=== operation [] | rename_function_folder
+{
+    "rename_function_folder": ["reports", "daily"],
+    "to": ["reports", "old"]
+}
+---
+{59: {0: ["reports", "daily"], 1: ["reports", "old"]}}
+
+=== operation [] | create_validator
+{
+    "create_validator": "check",
+    "source": "return true",
+    "replace": false,
+    "lang": "shamir"
+}
+---
+{46: {0: "check", 1: "return true", 3: false, 5: "shamir"}}
+
+=== operation [] | drop_validator
+{
+    "drop_validator": "check",
+    "if_exists": true,
+    "hmac": "aa"
+}
+---
+{47: {0: "check", 1: true, 2: "aa"}}
+
+=== operation [] | rename_validator
+{
+    "rename_validator": "check",
+    "to": "check2"
+}
+---
+{48: {0: "check", 1: "check2"}}
+
+=== operation [main] | bind_validator
+{
+    "bind_validator": "check",
+    "db": "app",
+    "repo": "main",
+    "table": "users",
+    "ops": ["insert", "update"],
+    "priority": 1600
+}
+---
+{49: {0: "check", 1: "app", 2: "main", 3: "users", 4: [0, 1], 5: 1600}}
+
+=== operation [] | unbind_validator
+{
+    "unbind_validator": "check",
+    "db": "app",
+    "table": "users"
+}
+---
+{50: {0: "check", 1: "app", 2: "main", 3: "users"}}
+
+=== operation [main] | list_validators
+{
+    "list_validators": "users",
+    "db": "app",
+    "repo": "main"
+}
+---
+{51: {0: "users", 1: "app", 2: "main"}}
+
+=== operation [] | interner_dump
+{
+    "interner_dump": "main",
+    "since": 2,
+    "incarnation": {"$bin": "BwcHBwcHBwcHBwcHBwcHBw"}
+}
+---
+{60: {0: "main", 1: 2, 2: h'07070707070707070707070707070707'}}
+
+=== operation [] | interner_touch
+{
+    "interner_touch": "main",
+    "names": ["email", "age"],
+    "incarnation": {"$bin": "BwcHBwcHBwcHBwcHBwcHBw"}
+}
+---
+{61: {0: "main", 1: ["email", "age"], 2: h'07070707070707070707070707070707'}}
+
+=== operation [main] | purge_history
+{
+    "purge_history": "users",
+    "repo": "main",
+    "scope": {
+        "older_than_age": {
+            "age_secs": 3600
+        }
+    },
+    "hmac": "aa"
+}
+---
+{62: {0: "users", 1: "main", 2: {1: {0: 3600}}, 3: "aa"}}
+
+=== operation [main] | set_retention
+{
+    "set_retention": "users",
+    "repo": "main",
+    "retention": {
+        "max_age_secs": {"$u64": "9007199254740993"},
+        "min_count": 1
+    },
+    "hmac": "aa"
+}
+---
+{63: {0: "users", 1: "main", 2: {0: 9007199254740993, 2: 1}, 3: "aa"}}
+
+=== operation [main] | changes_since
+{
+    "changes_since": 7,
+    "repo": "main",
+    "limit": 25,
+    "incarnations": true
+}
+---
+{64: {0: 7, 1: "main", 2: 25, 3: true}}

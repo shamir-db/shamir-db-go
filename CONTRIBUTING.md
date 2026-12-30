@@ -33,6 +33,16 @@ files; directories named `generated` and `testdata` are excluded from checking
 (their directory entry still counts in the parent). Run
 `python3 scripts/check_layout.py` to inspect the limits.
 
+## Wire tables
+
+`internal/schema/data/tables.txt` lists every type of the numeric wire with its
+members, numbers and defaults. `go generate ./...` makes it from the server's
+`wire-dictionary.json` and from `corrections.txt` beside it, which says with a
+reason where the codec of the server does something else. CI fails when the
+committed file is not the generated one; the artifact `generated-wire-tables`
+has the right one. The numeric codec (`internal/wire`) and the named requests
+(`internal/named`) read these tables, so neither has numbers of its own.
+
 ## Server contract drift
 
 The server repository at `https://github.com/shamir-db/shamir-db` is the source
