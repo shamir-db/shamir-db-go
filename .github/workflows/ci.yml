@@ -99,6 +99,8 @@ jobs:
       - name: Layout limits
         run: python -B scripts/check_layout.py
       - name: Contract check (remote default)
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: python -B scripts/contract.py check
       - name: Generated output is committed
         if: ${{ !cancelled() }}

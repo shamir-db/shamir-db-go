@@ -217,7 +217,11 @@ func TestOperationsOfARequest(t *testing.T) {
 		"both": {"batch": {"id": 1, "queries": {"in": {"insert_into": "t", "values": []}}}},
 		"each": {"over": [1], "bind_row": "r", "for_each": {"id": 1, "queries": {"call": {"call": "f", "repo": "third"}}}},
 		"live": {
-			"subscribe": [{"table": "t", "events": "all"}],
+			"subscribe": [
+				{"table": ["third", "t"], "events": "all"},
+				{"table": "t", "events": "all"},
+				{"table": ["third", "u"], "events": "all"}
+			],
 			"deliver": {"batch": {"batch": {"id": 1, "queries": {"now": {"from": "t"}}}}}
 		}
 	}`))
@@ -227,7 +231,10 @@ func TestOperationsOfARequest(t *testing.T) {
 		{Alias: "all", Name: "from", Repo: "main"},
 		{Alias: "both", Name: "batch", Repo: "main", Operations: []named.Operation{{Alias: "in", Name: "insert_into", Repo: "main"}}},
 		{Alias: "each", Name: "for_each", Repo: "main", Operations: []named.Operation{{Alias: "call", Name: "call", Repo: "third"}}},
-		{Alias: "live", Name: "subscribe", Repo: "main", Operations: []named.Operation{{Alias: "now", Name: "from", Repo: "main"}}},
+		{
+			Alias: "live", Name: "subscribe", Sources: []string{"third", "main", "third"},
+			Operations: []named.Operation{{Alias: "now", Name: "from", Repo: "main"}},
+		},
 	}
 	if got := request.Operations(); !reflect.DeepEqual(got, want) {
 		t.Errorf("got  %+v\nwant %+v", got, want)

@@ -19,8 +19,8 @@
 #
 # OWNER is a type or Enum::variant; MEMBER, LINE and FLAG are those of tables.txt.
 # The generator fails for a line that changes nothing, for a line whose target is
-# gone, for a hand-written type of the dictionary that no line names, and for a
-# `reserved` number or a `wire_shape` of the dictionary that no line decides about.
+# gone, for a hand-written type that no line names, and for what the dictionary says
+# and no line decides: a `reserved` number, a `wire_shape`, a place of `only_in`.
 
 : the codec has the scope table (wire/db_message.rs, ops/batch/req/batch_request.rs)
 add DbRequest::create_cursor 4 scopes Scopes

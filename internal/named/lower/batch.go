@@ -491,8 +491,11 @@ type Operation struct {
 	Alias string
 	// Name is what the operation does: `from`, `insert_into`, `batch`.
 	Name string
-	// Repo is the repository of its field names.
+	// Repo is the repository of its field names; a subscription has Sources instead.
 	Repo string
+	// Sources are the repositories of the sources of a subscription, by their place in
+	// it: a pushed record names its source by this ordinal.
+	Sources []string
 	// Columns are the labels of its output columns, by their slots. A query of whole
 	// records and every other operation has none.
 	Columns []string
@@ -524,7 +527,14 @@ func (w *walk) describeBody(body any) []Operation {
 
 func (w *walk) describe(alias string, entry any) Operation {
 	m, _ := tree.MembersOf(entry)
-	o := Operation{Alias: alias, Repo: repositoryOrMain(entry)}
+	o := Operation{Alias: alias}
+	if sources, ok := tree.ItemsOf(get(entry, "subscribe")); ok {
+		for _, source := range sources {
+			o.Sources = append(o.Sources, repoOfTable(get(source, "table")))
+		}
+	} else {
+		o.Repo = repositoryOrMain(entry)
+	}
 	if found, err := w.nameOfOperation(w.operationOf(m), nil); err == nil {
 		o.Name = found.Name
 	}

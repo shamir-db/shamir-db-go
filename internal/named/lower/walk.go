@@ -323,8 +323,6 @@ func (w *walk) member(entries msgpack.Map, member *schema.Member, m tree.Members
 		}
 	case given:
 		lowered, err = w.value(ref, node, at, in)
-	case member.Default != nil && member.Default.Struct != nil:
-		lowered, err = w.members(member.Default.Struct.Members.All(), tree.Members{}, at, in)
 	case member.Default != nil:
 		lowered = member.Default.Value
 	case ref.Op != schema.OpOption:

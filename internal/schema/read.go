@@ -4,6 +4,7 @@ import (
 	_ "embed" // the tables are part of the package
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,9 +55,12 @@ func parse(text string) (*Tables, error) {
 			return nil, fmt.Errorf("schema: tables.txt:%d: %w", index+1, err)
 		}
 	}
-	for _, typ := range tables.list {
-		if err := typ.resolve(tables.byName); err != nil {
-			return nil, fmt.Errorf("schema: type %s: %w", typ.Name, err)
+	// A default may be a value of another type, so all types are known before the first.
+	for _, resolve := range []func(*Type, map[string]*Type) error{(*Type).resolve, (*Type).resolveDefaults} {
+		for _, typ := range tables.list {
+			if err := resolve(typ, tables.byName); err != nil {
+				return nil, fmt.Errorf("schema: type %s: %w", typ.Name, err)
+			}
 		}
 	}
 	return tables, nil
@@ -286,6 +290,9 @@ func (member *Member) readFact(fact string) error {
 	case "default":
 		member.Optional = true
 		member.Default = &Default{Value: unresolved(value)}
+	case "value":
+		member.Optional = true
+		member.Default = &Default{Value: written(value)}
 	case "skip":
 		return member.readSkip(value)
 	case "optional":
@@ -300,25 +307,33 @@ func (member *Member) readFact(fact string) error {
 	return nil
 }
 
-func (typ *Type) resolve(types map[string]*Type) error {
-	all := []Members{typ.Members}
+// members are those of the type and of all its variants.
+func (typ *Type) members() []*Member {
+	members := slices.Clone(typ.Members.list)
 	for _, variant := range typ.variants {
-		all = append(all, variant.Members)
+		members = append(members, variant.Members.list...)
 	}
-	for _, members := range all {
-		for _, member := range members.list {
-			err := member.Type.resolve(types)
-			if err == nil {
-				err = member.resolveValues(types)
-			}
-			if err != nil {
-				return fmt.Errorf("member %s: %w", member.Name, err)
-			}
+	return members
+}
+
+func (typ *Type) resolve(types map[string]*Type) error {
+	for _, member := range typ.members() {
+		if err := member.Type.resolve(types); err != nil {
+			return fmt.Errorf("member %s: %w", member.Name, err)
 		}
 	}
 	for _, item := range typ.Items {
 		if err := item.resolve(types); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+func (typ *Type) resolveDefaults(types map[string]*Type) error {
+	for _, member := range typ.members() {
+		if err := member.resolveDefault(types); err != nil {
+			return fmt.Errorf("member %s: %w", member.Name, err)
 		}
 	}
 	return nil
