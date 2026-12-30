@@ -4,17 +4,25 @@ import (
 	"fmt"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func validateWriteType(name string, input any, nested func(string, any) error, depth int) error {
 	external := func(typ string) func(any) error { return checkExternal(typ, nested) }
 	optional := func(check func(any) error) func(any) error { return checkOptional(check) }
+	tableRef := external("TableRef")
+	writeDVal := func(v any) error {
+		if err := external("DVal")(v); err != nil {
+			return err
+		}
+		return rejectContextualExtensions(v, 0)
+	}
 	var rules map[uint64]fieldRule
 	var reserved map[uint64]bool
 	switch name {
 	case "InsertOp":
 		rules = map[uint64]fieldRule{
-			0: {name: "insert_into", required: true, check: func(v any) error { return validateTableRef(v) }},
+			0: {name: "insert_into", required: true, check: tableRef},
 			2: {name: "records_idmsgpack", check: func(v any) error {
 				items, err := checkArray(v)
 				if err != nil {
@@ -23,6 +31,16 @@ func validateWriteType(name string, input any, nested func(string, any) error, d
 				for i, item := range items {
 					if err := checkBin(item); err != nil {
 						return fmt.Errorf("record %d: %w", i, err)
+					}
+					decoded, err := msgpack.Decode(item.([]byte))
+					if err != nil {
+						return fmt.Errorf("record %d: invalid embedded MessagePack: %w", i, err)
+					}
+					if _, ok := decoded.(msgpack.Map); !ok {
+						return fmt.Errorf("record %d: embedded MessagePack must be a map", i)
+					}
+					if _, err := value.DocumentFromWire(decoded); err != nil {
+						return fmt.Errorf("record %d: invalid document map: %w", i, err)
 					}
 				}
 				return nil
@@ -33,21 +51,21 @@ func validateWriteType(name string, input any, nested func(string, any) error, d
 		reserved = map[uint64]bool{1: true}
 	case "UpdateOp":
 		rules = map[uint64]fieldRule{
-			0: {name: "update", required: true, check: func(v any) error { return validateTableRef(v) }},
+			0: {name: "update", required: true, check: tableRef},
 			1: {name: "where", check: optional(external("Filter"))},
-			2: {name: "set", required: true, check: external("DVal")},
+			2: {name: "set", required: true, check: writeDVal},
 			3: {name: "select", check: optional(func(v any) error { return validateWriteType("UpdateSelect", v, nested, depth+1) })},
 			4: {name: "expected_version", check: optional(checkUint)},
 		}
 	case "SetOp":
 		rules = map[uint64]fieldRule{
-			0: {name: "set", required: true, check: func(v any) error { return validateTableRef(v) }},
-			1: {name: "key", required: true, check: external("DVal")},
-			2: {name: "value", required: true, check: external("DVal")},
+			0: {name: "set", required: true, check: tableRef},
+			1: {name: "key", required: true, check: writeDVal},
+			2: {name: "value", required: true, check: writeDVal},
 		}
 	case "DeleteOp":
 		rules = map[uint64]fieldRule{
-			0: {name: "delete_from", required: true, check: func(v any) error { return validateTableRef(v) }},
+			0: {name: "delete_from", required: true, check: tableRef},
 			1: {name: "where", required: true, check: external("Filter")},
 			2: {name: "select", check: optional(func(v any) error { return validateWriteType("DeleteSelect", v, nested, depth+1) })},
 			3: {name: "expected_version", check: optional(checkUint)},
@@ -133,6 +151,34 @@ func validateWriteType(name string, input any, nested func(string, any) error, d
 	}
 	_, err := fields(input, name, rules, reserved)
 	return err
+}
+
+func rejectContextualExtensions(input any, depth int) error {
+	if depth > 256 {
+		return fmt.Errorf("writewire: DVal nesting limit exceeded")
+	}
+	switch value := input.(type) {
+	case msgpack.Ext:
+		if value.Type == 1 || value.Type == 2 {
+			return fmt.Errorf("writewire: contextual DVal extension type %d is not allowed in write operations", value.Type)
+		}
+	case []any:
+		for i, item := range value {
+			if err := rejectContextualExtensions(item, depth+1); err != nil {
+				return fmt.Errorf("array item %d: %w", i, err)
+			}
+		}
+	case msgpack.Map:
+		for i, entry := range value {
+			if err := rejectContextualExtensions(entry.Key, depth+1); err != nil {
+				return fmt.Errorf("map key %d: %w", i, err)
+			}
+			if err := rejectContextualExtensions(entry.Value, depth+1); err != nil {
+				return fmt.Errorf("map value %d: %w", i, err)
+			}
+		}
+	}
+	return nil
 }
 
 func validateForEach(input any, nested func(string, any) error, depth int) error {

@@ -24,6 +24,8 @@ const (
 	WireInt64 WireKind = "int64"
 	// WireUint64 describes a uint64 QueryValue.
 	WireUint64 WireKind = "uint64"
+	// WireFloat32 describes a float32 QueryValue.
+	WireFloat32 WireKind = "float32"
 	// WireFloat64 describes a float64 QueryValue.
 	WireFloat64 WireKind = "float64"
 	// WireString describes a string QueryValue.

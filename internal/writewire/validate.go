@@ -160,18 +160,6 @@ func checkOptional(check func(any) error) func(any) error {
 		return check(v)
 	}
 }
-func checkStringArray(v any) error {
-	items, err := checkArray(v)
-	if err != nil {
-		return err
-	}
-	for i, item := range items {
-		if err := checkString(item); err != nil {
-			return fmt.Errorf("item %d: %w", i, err)
-		}
-	}
-	return nil
-}
 func checkUintArray(v any) error {
 	items, err := checkArray(v)
 	if err != nil {

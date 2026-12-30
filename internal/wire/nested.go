@@ -4,15 +4,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 
-	"github.com/shamir-db/shamir-db-go/internal/adminwire"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
-	"github.com/shamir-db/shamir-db-go/internal/readwire"
-	"github.com/shamir-db/shamir-db-go/internal/receipt"
-	"github.com/shamir-db/shamir-db-go/internal/writewire"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -45,7 +41,7 @@ func normalizeInput(input any, depth int) (any, error) {
 	case int32:
 		return normalizeSigned(int64(x)), nil
 	case float32:
-		return float64(x), nil
+		return x, nil
 	case value.List:
 		return normalizeInput([]any(x), depth)
 	case value.Set:
@@ -95,7 +91,15 @@ func normalizeInput(input any, depth int) (any, error) {
 		for id := range x {
 			ids = append(ids, id)
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		slices.SortFunc(ids, func(a, b uint64) int {
+			if a < b {
+				return -1
+			}
+			if a > b {
+				return 1
+			}
+			return 0
+		})
 		out := make(msgpack.Map, 0, len(x))
 		for _, id := range ids {
 			item, err := normalizeInput(x[id], depth+1)
@@ -110,7 +114,7 @@ func normalizeInput(input any, depth int) (any, error) {
 		for key := range x {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys)
+		slices.SortFunc(keys, strings.Compare)
 		out := make(msgpack.Map, 0, len(x))
 		for _, key := range keys {
 			item, err := normalizeInput(x[key], depth+1)
@@ -225,12 +229,14 @@ func validateMember(m member, input any, path string, depth int) error {
 	}
 	typ := strings.TrimSpace(m.Type)
 	if strings.HasPrefix(typ, "Option<") && strings.HasSuffix(typ, ">") {
+		inner := strings.TrimSpace(typ[len("Option<") : len(typ)-1])
 		if input == nil {
 			return nil
 		}
-		typ = strings.TrimSpace(typ[len("Option<") : len(typ)-1])
-	} else if input == nil && m.Optional {
-		return nil
+		if isOption(inner) {
+			return validateMember(member{Type: inner}, input, path, depth+1)
+		}
+		typ = inner
 	}
 	if m.Kind == "unit" {
 		if input != nil {
@@ -372,6 +378,12 @@ func validateMember(m member, input any, path string, depth int) error {
 		}
 		return nil
 	}
+	if typ == "usize" {
+		if _, ok := input.(uint64); !ok {
+			return typeError(path, "usize (uint64)", input)
+		}
+		return nil
+	}
 	if strings.HasPrefix(typ, "u") && isIntegerType(typ) {
 		n, ok := input.(uint64)
 		if !ok {
@@ -404,10 +416,7 @@ func validateMember(m member, input any, path string, depth int) error {
 		return validateFixedArray(typ, input, path, depth+1)
 	}
 	if name := resolveSchemaName(typ); name != "" {
-		if adminwire.Handles(name) || readwire.Handles(name) || writewire.Handles(name) || receipt.Handles(name) || isSubscriptionType(name) || name == "WireFault" {
-			return validateNestedType(name, input, depth+1)
-		}
-		return validateNamed(name, input, depth+1)
+		return validateNestedType(name, input, depth+1)
 	}
 	if strings.HasPrefix(typ, "Vec<") || strings.HasPrefix(typ, "Option<") || strings.Contains(typ, "<") {
 		return fmt.Errorf("wire: no nested generic schema for %q at %s", typ, path)
@@ -422,16 +431,6 @@ func isSubscriptionType(name string) bool {
 	default:
 		return false
 	}
-}
-
-func validateDVal(input any, path string, depth int) error {
-	if depth > maxNestedDepth {
-		return errors.New("wire: nesting limit exceeded")
-	}
-	if _, err := value.DocumentFromWire(input); err != nil {
-		return fmt.Errorf("wire: invalid DVal at %s: %w", path, err)
-	}
-	return nil
 }
 
 func validateFields(fields map[uint64]member, reserved map[uint64]bool, input any, path string, depth int) error {
@@ -655,14 +654,4 @@ func validateFixedArray(typ string, input any, path string, depth int) error {
 
 func typeError(path, want string, got any) error {
 	return fmt.Errorf("wire: %s must be %s, got %T", path, want, got)
-}
-
-func lookupField(entries msgpack.Map, id uint64) (any, bool) {
-	for _, entry := range entries {
-		key, ok := entry.Key.(uint64)
-		if ok && key == id {
-			return entry.Value, true
-		}
-	}
-	return nil, false
 }

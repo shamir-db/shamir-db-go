@@ -4,26 +4,16 @@ import "fmt"
 
 var handled = map[string]struct{}{
 	"TypedReplyDto": {}, "ReplyTypeId": {},
-	"ExportStartReceipt": {}, "ExportStatusReceipt": {}, "ExportCancelReceipt": {},
-	"ChangesSinceResponse": {}, "SchemaMigrationApplyResult": {}, "SchemaMigrationPlanResult": {}, "SchemaMigrationStatusResult": {},
 	"ListSubscriptionsReceipt": {}, "SubscriptionCatalogueRow": {}, "BindingDestination": {}, "SeedReceiptRow": {}, "SeedIdentityRow": {},
 	"ListPublicationsReceipt": {}, "PublicationCatalogueRow": {}, "PublicationScope": {},
 	"RepoReceiptDto": {}, "DescribeRepoReceipt": {}, "AlterRepoDurabilityReceipt": {}, "RepoDurability": {},
 	"AccessReceiptDto": {}, "AccessAckReceipt": {}, "AccessTreeReceipt": {}, "AccessTreeNode": {}, "AccessPrincipals": {}, "AccessPrincipal": {}, "AccessGroup": {}, "ChmodAckReceipt": {}, "ChownAckReceipt": {}, "ChgrpAckReceipt": {},
 	"FunctionValidatorReceiptDto": {}, "DescribeFunctionReceipt": {}, "DescribeFunctionTier": {}, "DescribeFunctionState": {}, "ListValidatorsReceipt": {}, "ValidatorBindingRow": {},
 	"BufferConfigReceipt": {}, "SchemaReceiptDto": {}, "SchemaGetReceipt": {}, "SchemaMutationReceipt": {}, "DescribeTableReceipt": {}, "ListIndexesReceipt": {}, "SchemaIndexEntry": {}, "ValidatorBindingDto": {},
-	"SeedSubscriptionLiveStatus": {}, "SeedStatusRow": {}, "SeedRepositoryLiveStatus": {}, "SeedCatalogueLiveStatus": {},
+	"SeedSubscriptionLiveStatus": {}, "SeedStatusRow": {},
 	"ListDirectoryReceipt": {}, "UserDirectoryEntry": {}, "FunctionDirectoryEntry": {}, "ValidatorDirectoryEntry": {},
 	"BackupReceiptDto": {}, "StartBackupReceipt": {}, "StatusBackupReceipt": {}, "CancelBackupReceipt": {}, "BackupProgress": {}, "BackupRepoProgress": {}, "BackupSchedule": {}, "BackupScheduleLastRun": {}, "BackupScheduleRuns": {},
 	"DictionaryReceipt": {}, "DictionaryDumpReceipt": {}, "DictionaryTouchReceipt": {},
-	"FieldRuleDto": {}, "BufferConfigDto": {}, "Retention": {}, "ResourceRef": {},
-}
-
-var externalOnly = map[string]bool{
-	"ExportStartReceipt": true, "ExportStatusReceipt": true, "ExportCancelReceipt": true,
-	"ChangesSinceResponse": true, "SchemaMigrationApplyResult": true, "SchemaMigrationPlanResult": true, "SchemaMigrationStatusResult": true,
-	"SeedRepositoryLiveStatus": true, "SeedCatalogueLiveStatus": true,
-	"FieldRuleDto": true, "BufferConfigDto": true, "Retention": true, "ResourceRef": true,
 }
 
 // Handles reports whether name is a supported receipt-family type.
@@ -47,8 +37,6 @@ func validate(name string, input any, nested Nested) error {
 		return typedReply(input, nested)
 	case "ReplyTypeId":
 		return replyTypeID(input)
-	case "ExportStartReceipt", "ExportStatusReceipt", "ExportCancelReceipt", "ChangesSinceResponse", "SchemaMigrationApplyResult", "SchemaMigrationPlanResult", "SchemaMigrationStatusResult", "SeedRepositoryLiveStatus", "SeedCatalogueLiveStatus", "FieldRuleDto", "BufferConfigDto", "Retention", "ResourceRef":
-		return validateNested(name, input, nested)
 	case "SeedSubscriptionLiveStatus":
 		return check(input, object(req(0, array(external("SeedStatusRow")))), name, nested, 0)
 	case "SeedStatusRow":
@@ -161,7 +149,7 @@ func validate(name string, input any, nested Nested) error {
 }
 
 func validateNested(name string, input any, nested Nested) error {
-	if !externalOnly[name] {
+	if Handles(name) {
 		return validate(name, input, nested)
 	}
 	if nested == nil {
@@ -175,50 +163,11 @@ func typedReply(input any, nested Nested) error {
 	if err != nil {
 		return err
 	}
-	switch id {
-	case 0:
-		return validateNested("ExportStartReceipt", payload, nested)
-	case 1:
-		return validateNested("ExportStatusReceipt", payload, nested)
-	case 2:
-		return validateNested("ExportCancelReceipt", payload, nested)
-	case 4:
-		return validateNested("ChangesSinceResponse", payload, nested)
-	case 5:
-		return validateNested("SchemaMigrationApplyResult", payload, nested)
-	case 6:
-		return validateNested("SchemaMigrationPlanResult", payload, nested)
-	case 7:
-		return validateNested("SchemaMigrationStatusResult", payload, nested)
-	case 8:
-		return validate("SeedSubscriptionLiveStatus", payload, nested)
-	case 11:
-		return validate("ListSubscriptionsReceipt", payload, nested)
-	case 12:
-		return validate("ListPublicationsReceipt", payload, nested)
-	case 13:
-		return validate("ListIndexesReceipt", payload, nested)
-	case 15:
-		return validate("RepoReceiptDto", payload, nested)
-	case 16:
-		return validate("AccessReceiptDto", payload, nested)
-	case 17:
-		return validate("FunctionValidatorReceiptDto", payload, nested)
-	case 18:
-		return validate("SchemaReceiptDto", payload, nested)
-	case 20:
-		return validate("BufferConfigReceipt", payload, nested)
-	case 21:
-		return validate("DictionaryReceipt", payload, nested)
-	case 25:
-		return validate("DescribeTableReceipt", payload, nested)
-	case 26:
-		return validate("ListDirectoryReceipt", payload, nested)
-	case 27:
-		return validate("BackupReceiptDto", payload, nested)
-	default:
+	name, ok := typedPayloadName(id)
+	if !ok {
 		return fmt.Errorf("receipt: unsupported TypedReplyDto identifier %d", id)
 	}
+	return validateNested(name, payload, nested)
 }
 
 func replyTypeID(input any) error {
@@ -226,10 +175,8 @@ func replyTypeID(input any) error {
 	if !ok {
 		return invalid("ReplyTypeId", "an unsigned identifier", input)
 	}
-	switch id {
-	case 0, 1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 25, 26, 27:
-		return nil
-	default:
+	if _, ok := typedPayloadName(id); !ok {
 		return fmt.Errorf("receipt: invalid ReplyTypeId %d", id)
 	}
+	return nil
 }

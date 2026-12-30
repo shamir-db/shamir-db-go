@@ -15,18 +15,6 @@ import (
 func Validate(name string, input any, nested func(string, any) error) error {
 	var err error
 	switch name {
-	case "DbRequest":
-		err = external(nested, name, input)
-	case "DbResponse":
-		err = external(nested, name, input)
-	case "SubscriptionPush":
-		err = external(nested, name, input)
-	case "SubscriptionData":
-		err = external(nested, name, input)
-	case "SubscriptionResultValue":
-		err = external(nested, name, input)
-	case "ReplicatedEvent":
-		err = external(nested, name, input)
 	case "NumDto":
 		err = numDto(input)
 	case "FieldRuleDto":
@@ -41,6 +29,8 @@ func Validate(name string, input any, nested func(string, any) error) error {
 		err = createIndex(input, nested)
 	case "DurabilityOverride":
 		err = durability(input)
+	case "SeedRepositoryLiveStatus":
+		err = seedRepositoryStatus(input, nested)
 	case "SeedCatalogueLiveStatus":
 		err = seedStatus(input, nested)
 	case "ListActivityReq":
@@ -52,9 +42,7 @@ func Validate(name string, input any, nested func(string, any) error) error {
 	case "TransactionInfo":
 		err = transactionInfo(input, nested)
 	case "TransactionAbortReason":
-		err = faultCode(input)
-	case "WireFaultCode":
-		err = wireFaultCode(input)
+		err = external(nested, "WireFaultCode", input)
 	case "PushKind":
 		err = enumNumber(name, input, 4)
 	case "TransactionStatus":
@@ -89,11 +77,9 @@ func Validate(name string, input any, nested func(string, any) error) error {
 // Handles reports whether Validate implements the named DTO or associated enum.
 func Handles(name string) bool {
 	switch name {
-	case "DbRequest", "DbResponse", "SubscriptionPush", "SubscriptionData", "SubscriptionResultValue", "ReplicatedEvent":
-		return true
 	case "NumDto", "FieldRuleDto", "ConstraintsDto", "CompareDto", "ForeignKeyDto", "CreateIndexOp",
-		"DurabilityOverride", "SeedCatalogueLiveStatus", "ListActivityReq", "ListShapeStatsReq",
-		"ResetShapeStatsReq", "TransactionInfo", "TransactionAbortReason", "WireFaultCode", "TransactionStatus", "InternerDelta", "ActivityScope",
+		"DurabilityOverride", "SeedRepositoryLiveStatus", "SeedCatalogueLiveStatus", "ListActivityReq", "ListShapeStatsReq",
+		"ResetShapeStatsReq", "TransactionInfo", "TransactionAbortReason", "TransactionStatus", "InternerDelta", "ActivityScope",
 		"ActivityKind", "FkAction", "PushKind", "WalCommitTier", "RetentionOverflow", "ReplicationServe",
 		"RequestEnvelope", "ResponseEnvelope", "ErrorEnvelope", "PushEnvelope":
 		return true
@@ -213,26 +199,42 @@ func enumNumber(name string, input any, max uint64) error {
 	}
 	return nil
 }
-func faultCode(input any) error {
-	id, err := asUint(input, "TransactionAbortReason")
-	if err != nil {
-		return err
+func seedRepositoryStatus(input any, nested func(string, any) error) error {
+	return object(input, "SeedRepositoryLiveStatus", 22, []uint64{
+		0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+	}, func(id uint64, v any) error {
+		switch id {
+		case 0, 1, 2, 3, 4:
+			return stringValue(v, "repository status string")
+		case 5, 6, 14, 15, 16, 21:
+			return optional(v, func(x any) error { return stringValue(x, "repository status string") })
+		case 7, 8:
+			return optional(v, func(x any) error { return external(nested, "SeedLineageIdentity", x) })
+		case 9, 10, 11, 12, 13, 18, 19, 20:
+			return optional(v, func(x any) error { _, err := asUint(x, "repository status version"); return err })
+		case 17:
+			return optional(v, func(x any) error { return fixedBytes16(x, "source_lineage_id") })
+		case 22:
+			return enumNumber("SeedInstallationState", v, 2)
+		}
+		return nil
+	})
+}
+
+func fixedBytes16(input any, what string) error {
+	items, ok := input.([]any)
+	if !ok || len(items) != 16 {
+		return fmt.Errorf("%s must be a 16-item array", what)
 	}
-	if id > 111 {
-		return fmt.Errorf("unknown fault code %d", id)
+	for i, item := range items {
+		n, ok := item.(uint64)
+		if !ok || n > 255 {
+			return fmt.Errorf("%s item %d must be u8", what, i)
+		}
 	}
 	return nil
 }
-func wireFaultCode(input any) error {
-	id, err := asUint(input, "WireFaultCode")
-	if err != nil {
-		return err
-	}
-	if id > 113 {
-		return fmt.Errorf("unknown wire fault code %d", id)
-	}
-	return nil
-}
+
 func optional(input any, check func(any) error) error {
 	if input == nil {
 		return nil
@@ -270,7 +272,7 @@ func numDto(input any) error {
 		if v, ok := m[0].Value.(uint64); ok && v <= (uint64(1)<<63)-1 {
 			return nil
 		}
-		return fmt.Errorf("Int payload must be an i64")
+		return fmt.Errorf("int payload must be an i64")
 	case 1:
 		switch m[0].Value.(type) {
 		case float32, float64:

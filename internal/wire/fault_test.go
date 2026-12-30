@@ -7,6 +7,50 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 )
 
+func TestValidatorRegistryCoversGeneratedTables(t *testing.T) {
+	if validatorRegistryError != nil {
+		t.Fatalf("building validator registry: %v", validatorRegistryError)
+	}
+	for name := range tables {
+		if _, ok := validatorRegistry[name]; !ok {
+			t.Errorf("generated schema %q has no validator owner", name)
+		}
+		if validatorOwners[name] == "" {
+			t.Errorf("generated schema %q has no recorded owner", name)
+		}
+	}
+	for _, name := range []string{"RequestEnvelope", "ResponseEnvelope", "ErrorEnvelope", "PushEnvelope", "ReplyTypeId", "SubscriptionResultValue"} {
+		if _, ok := validatorRegistry[name]; !ok {
+			t.Errorf("supplemental validator %q is missing", name)
+		}
+	}
+}
+
+func TestBuildValidatorRegistryRejectsDuplicatesAndAddsMissingGenerated(t *testing.T) {
+	validate := func(any, func(string, any) error, int) error { return nil }
+	generated := map[string]schema{"GeneratedOnly": {}}
+	registry, owners, err := buildValidatorRegistry(generated, []validatorRegistration{{
+		name: "Supplemental", owner: "test", validate: validate,
+	}})
+	if err != nil {
+		t.Fatalf("buildValidatorRegistry() error = %v", err)
+	}
+	if _, ok := registry["GeneratedOnly"]; !ok || owners["GeneratedOnly"] != "generated" {
+		t.Fatalf("missing generated schema was not registered: registry=%v owners=%v", registry, owners)
+	}
+	if _, ok := registry["Supplemental"]; !ok || owners["Supplemental"] != "test" {
+		t.Fatalf("supplemental name was not registered: registry=%v owners=%v", registry, owners)
+	}
+
+	_, _, err = buildValidatorRegistry(generated, []validatorRegistration{
+		{name: "Duplicate", owner: "first", validate: validate},
+		{name: "Duplicate", owner: "second", validate: validate},
+	})
+	if err == nil {
+		t.Fatal("buildValidatorRegistry() accepted duplicate validator names")
+	}
+}
+
 func TestValidateFault(t *testing.T) {
 	known := msgpack.Map{{Key: uint64(0), Value: uint64(10)}}
 	unknownLeafMember := msgpack.Map{{Key: uint64(0), Value: uint64(6)}, {Key: uint64(11), Value: "later"}}

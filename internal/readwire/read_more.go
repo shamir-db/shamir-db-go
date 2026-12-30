@@ -290,6 +290,12 @@ func queryResultValueTree(input any, nested Nested, depth int) error {
 }
 
 func checkDValExtensions(input any, literalOnly bool, nested Nested) error {
+	return checkDValExtensionsAt(input, literalOnly, nested, 0)
+}
+
+const maxLiteralDocumentDepth = 64
+
+func checkDValExtensionsAt(input any, literalOnly bool, nested Nested, depth int) error {
 	switch v := input.(type) {
 	case msgpack.Ext:
 		if v.Type != 1 && v.Type != 2 {
@@ -308,17 +314,31 @@ func checkDValExtensions(input any, literalOnly bool, nested Nested) error {
 			return checkReflectiveExtension(v.Data, nested)
 		}
 	case []any:
+		if literalOnly && depth >= maxLiteralDocumentDepth {
+			return fmt.Errorf("readwire: FilterValue.LiteralDocument exceeds maximum depth %d", maxLiteralDocumentDepth)
+		}
+		childDepth := depth
+		if literalOnly {
+			childDepth++
+		}
 		for _, item := range v {
-			if err := checkDValExtensions(item, literalOnly, nested); err != nil {
+			if err := checkDValExtensionsAt(item, literalOnly, nested, childDepth); err != nil {
 				return err
 			}
 		}
 	case msgpack.Map:
+		if literalOnly && depth >= maxLiteralDocumentDepth {
+			return fmt.Errorf("readwire: FilterValue.LiteralDocument exceeds maximum depth %d", maxLiteralDocumentDepth)
+		}
+		childDepth := depth
+		if literalOnly {
+			childDepth++
+		}
 		for _, entry := range v {
 			if err := validateDValFieldKey(entry.Key, nested); err != nil {
 				return err
 			}
-			if err := checkDValExtensions(entry.Value, literalOnly, nested); err != nil {
+			if err := checkDValExtensionsAt(entry.Value, literalOnly, nested, childDepth); err != nil {
 				return err
 			}
 		}
@@ -415,7 +435,7 @@ func explainPlan(input any, nested Nested) error {
 func corruptRecord(input any, nested Nested) error {
 	return structMapCheck("CorruptRecordRef", input, []field{
 		{0, "table", false, func(v any) error { return text("table", v) }},
-		{1, "id", false, func(v any) error { return external(nested, "RecordId", v) }},
+		{1, "id", false, func(v any) error { return text("id", v) }},
 	})
 }
 

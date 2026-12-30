@@ -99,6 +99,39 @@ func TestDocumentWirePreservesTypesAndCanonicalFieldIDs(t *testing.T) {
 	}
 }
 
+func TestDocumentWirePreservesFloat32Bits(t *testing.T) {
+	values := []float32{
+		1.5,
+		float32(math.Copysign(0, -1)),
+		math.Float32frombits(0x00000001),
+		math.Float32frombits(0x7fc01234),
+	}
+	input := FieldMap{1: List{values[0], values[1], values[2], values[3]}}
+	wire, err := DocumentToWire(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := msgpack.Encode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := msgpack.Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := DocumentFromWire(decoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := public.(FieldMap)[1].(List)
+	for i, want := range values {
+		value, ok := got[i].(float32)
+		if !ok || math.Float32bits(value) != math.Float32bits(want) {
+			t.Errorf("document float32[%d] = %#v (%T), want bits %08x", i, got[i], got[i], math.Float32bits(want))
+		}
+	}
+}
+
 func TestDocumentWireRejectsInvalidMapsAndExtensions(t *testing.T) {
 	invalid := []any{
 		msgpack.Map{{Key: "field", Value: uint64(1)}},

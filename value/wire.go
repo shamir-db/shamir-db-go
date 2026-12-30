@@ -1,11 +1,12 @@
 package value
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
 	"math/big"
-	"sort"
+	"slices"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 )
@@ -26,7 +27,7 @@ func toWire(v any, depth int) (any, error) {
 		return nil, errors.New("value: nesting limit exceeded")
 	}
 	switch x := v.(type) {
-	case nil, bool, uint64, float64, string:
+	case nil, bool, uint64, float32, float64, string:
 		return x, nil
 	case int64:
 		if x >= 0 {
@@ -68,7 +69,7 @@ func toWire(v any, depth int) (any, error) {
 			}
 			ids = append(ids, uint64(id))
 		}
-		sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+		slices.SortFunc(ids, cmp.Compare[uint64])
 		for _, id := range ids {
 			value, err := toWire(x[FieldID(id)], depth+1)
 			if err != nil {
@@ -85,7 +86,7 @@ func toWire(v any, depth int) (any, error) {
 		for key := range x {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		for _, key := range keys {
 			value, err := toWire(x[key], depth+1)
 			if err != nil {
@@ -244,6 +245,8 @@ func schemaOf(v any, depth int) (WireSchema, error) {
 		return leaf(WireInt64)
 	case uint64:
 		return leaf(WireUint64)
+	case float32:
+		return leaf(WireFloat32)
 	case float64:
 		return leaf(WireFloat64)
 	case string:
@@ -279,7 +282,7 @@ func schemaOf(v any, depth int) (WireSchema, error) {
 		for key := range x {
 			keys = append(keys, key)
 		}
-		sort.Strings(keys)
+		slices.Sort(keys)
 		entries := make([]WireSchemaEntry, 0, len(keys))
 		for _, key := range keys {
 			child, err := schemaOf(x[key], depth+1)
@@ -331,7 +334,7 @@ func schemaOfFieldMap(values map[FieldID]any, kind WireKind, depth int) (WireSch
 		}
 		ids = append(ids, uint64(id))
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.SortFunc(ids, cmp.Compare[uint64])
 	entries := make([]WireSchemaEntry, 0, len(ids))
 	for _, id := range ids {
 		child, err := schemaOf(values[FieldID(id)], depth+1)
@@ -396,6 +399,12 @@ func fromWireWithSchema(wire any, schema WireSchema, depth int) (any, error) {
 		value, ok := wire.(uint64)
 		if !ok {
 			return mismatch("uint64")
+		}
+		return value, nil
+	case WireFloat32:
+		value, ok := wire.(float32)
+		if !ok {
+			return mismatch("float32")
 		}
 		return value, nil
 	case WireFloat64:
@@ -578,7 +587,7 @@ func fromWire(v any, depth int) (any, error) {
 		return nil, errors.New("value: nesting limit exceeded")
 	}
 	switch x := v.(type) {
-	case nil, bool, float64, string:
+	case nil, bool, float32, float64, string:
 		return x, nil
 	case int64:
 		return x, nil

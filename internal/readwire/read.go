@@ -13,9 +13,9 @@ func Handles(name string) bool {
 	case "Filter", "FilterValue", "FnCall", "ReadQuery", "QueryRecord",
 		"QueryResult", "QueryResultValue", "Select", "SelectItem", "SelectExpr",
 		"SelectExprValue", "GroupBy", "AggregateField", "AggFunc", "OrderBy",
-		"OrderByItem", "OrderDirection", "NullsOrder", "At", "Temporal",
+		"OrderByItem", "OrderDirection", "FieldTarget", "NullsOrder", "At", "Temporal",
 		"Pagination", "QueryStats", "ExplainPlan", "PlanType", "CorruptRecordRef",
-		"QueryValue", "DVal", "FieldId", "RecordId", "OutputSlot", "BindingSlot", "OpSlot", "TableRef", "PaginationInfo", "TransactionInfo", "DdlOpState", "TypedReplyDto", "SelectExprOp", "FilterExprOp", "ValueCompareOp":
+		"PaginationInfo", "FilterExprOp", "ValueCompareOp":
 		return true
 	default:
 		return false
@@ -40,8 +40,6 @@ func validate(name string, input any, nested Nested, depth int) error {
 	}
 	fv := func(v any) error { return filterValue(v, nested, depth+1) }
 	switch name {
-	case "QueryValue", "DVal", "FieldId", "RecordId", "OutputSlot", "BindingSlot", "OpSlot", "TableRef", "TransactionInfo", "DdlOpState", "TypedReplyDto":
-		return external(nested, name, input)
 	case "Filter":
 		return filterTree(input, nested, depth+1)
 	case "FilterValue":
@@ -64,6 +62,12 @@ func validate(name string, input any, nested Nested, depth int) error {
 		return groupBy(input, nested, depth+1)
 	case "OrderBy":
 		return orderBy(input, nested, depth+1)
+	case "OrderByItem":
+		return orderByItem(input, nested)
+	case "OrderDirection", "NullsOrder":
+		return numericRange(name, input, 1)
+	case "FieldTarget":
+		return fieldTarget(input, nested)
 	case "FilterExprOp":
 		return numericRange(name, input, 19)
 	case "ValueCompareOp":
@@ -98,11 +102,6 @@ func validate(name string, input any, nested Nested, depth int) error {
 	default:
 		return fmt.Errorf("readwire: unsupported type %q", name)
 	}
-}
-
-func validateWithDepth(fn func(any) error, v any, depth int) error {
-	_ = depth
-	return fn(v)
 }
 
 func nestedUnsigned(nested Nested, kind string, value any) error {
@@ -278,35 +277,6 @@ func singleWrapper(path string, input any) (any, error) {
 	return entries[0].Value, nil
 }
 
-func literalTree(input any) error {
-	switch v := input.(type) {
-	case msgpack.Ext:
-		return invalid("DVal literal", "a literal tree without an extension", v)
-	case []any:
-		for _, item := range v {
-			if err := literalTree(item); err != nil {
-				return err
-			}
-		}
-		return nil
-	case msgpack.Map:
-		for _, entry := range v {
-			if err := unsigned("DVal map field id", entry.Key); err != nil {
-				return err
-			}
-			if id, ok := entry.Key.(uint64); !ok || id == 0 {
-				return fmt.Errorf("readwire: DVal field id must be nonzero")
-			}
-			if err := literalTree(entry.Value); err != nil {
-				return err
-			}
-		}
-		return nil
-	default:
-		return invalid("DVal literal", "a scalar, array, or map", input)
-	}
-}
-
 func refStep(input any, nested Nested) error {
 	values, err := structMap("RefStep", input, []field{
 		{0, "op", false, func(v any) error { return external(nested, "OpSlot", v) }},
@@ -412,6 +382,12 @@ func isFilterVariant(input any, tag uint64) bool {
 }
 func literalKey(input any) bool { return isFilterVariant(input, 13) }
 func literalKeyArray(input any) bool {
+	if values, ok := input.(msgpack.Map); ok {
+		if len(values) != 1 || values[0].Key != uint64(6) {
+			return false
+		}
+		input = values[0].Value
+	}
 	a, ok := input.([]any)
 	if !ok {
 		return false
@@ -631,7 +607,7 @@ func orderBy(input any, nested Nested, depth int) error {
 func orderByItem(input any, nested Nested) error {
 	return structMapCheck("OrderByItem", input, []field{
 		{0, "field", false, func(v any) error { return fieldTarget(v, nested) }},
-		{1, "direction", false, func(v any) error { return numericRange("OrderDirection", v, 1) }},
+		{1, "direction", true, func(v any) error { return numericRange("OrderDirection", v, 1) }},
 		{2, "nulls", true, func(v any) error {
 			if v == nil {
 				return nil

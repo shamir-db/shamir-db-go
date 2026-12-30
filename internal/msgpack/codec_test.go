@@ -37,6 +37,8 @@ func TestEncodeCanonicalPrimitives(t *testing.T) {
 		{"int-minus-129", int64(-129), "d1ff7f"},
 		{"int-minus-32768", int64(-32768), "d18000"},
 		{"int-minus-32769", int64(-32769), "d2ffff7fff"},
+		{"int-minus-2147483648", int64(math.MinInt32), "d280000000"},
+		{"int-minus-2147483649", int64(math.MinInt32 - 1), "d3ffffffff7fffffff"},
 		{"int-min", int64(math.MinInt64), "d38000000000000000"},
 		{"float32", float32(1.5), "ca3fc00000"},
 		{"float64", float64(1.5), "cb3ff8000000000000"},
@@ -164,8 +166,8 @@ func TestDecodeRejectsMalformedAndNonCanonical(t *testing.T) {
 		{"uint64-too-small", []byte{0xcf, 0, 0, 0, 0, 0, 0, 0xff, 0xff}},
 		{"int8-fixint-range", []byte{0xd0, 0xe0}},
 		{"int16-int8-range", []byte{0xd1, 0xff, 0x80}},
-		{"int32-int16-range", []byte{0xd2, 0xff, 0xff, 0x7f, 0xff}},
-		{"int64-int32-range", []byte{0xd3, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff}},
+		{"int32-int16-range", []byte{0xd2, 0xff, 0xff, 0x80, 0x00}},
+		{"int64-int32-range", []byte{0xd3, 0xff, 0xff, 0xff, 0xff, 0x80, 0x00, 0x00, 0x00}},
 		{"str8-fixstr-range", []byte{0xd9, 0x1f}},
 		{"str16-str8-range", []byte{0xda, 0, 0xff}},
 		{"str32-str16-range", []byte{0xdb, 0, 0, 0xff, 0xff}},
@@ -183,6 +185,32 @@ func TestDecodeRejectsMalformedAndNonCanonical(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			if _, err := Decode(tc.data); err == nil {
 				t.Fatalf("Decode(%x) unexpectedly succeeded", tc.data)
+			}
+		})
+	}
+}
+
+func TestDecodeAcceptsCanonicalSignedWidthBoundaries(t *testing.T) {
+	cases := []struct {
+		name string
+		data []byte
+		want int64
+	}{
+		{"int32-below-int16-min", []byte{0xd2, 0xff, 0xff, 0x7f, 0xff}, -32769},
+		{"int64-below-int32-min", []byte{0xd3, 0xff, 0xff, 0xff, 0xff, 0x7f, 0xff, 0xff, 0xff}, int64(math.MinInt32) - 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := Decode(tc.data)
+			if err != nil {
+				t.Fatalf("Decode(%x): %v", tc.data, err)
+			}
+			if got != tc.want {
+				t.Fatalf("Decode(%x) = %#v, want int64(%d)", tc.data, got, tc.want)
+			}
+			reencoded, err := Encode(got)
+			if err != nil || !bytes.Equal(reencoded, tc.data) {
+				t.Fatalf("canonical re-encode = %x, %v; want %x", reencoded, err, tc.data)
 			}
 		})
 	}

@@ -24,13 +24,14 @@ const (
 )
 
 type numericVector struct {
-	Name    string `json:"name"`
-	Family  string `json:"family"`
-	Type    string `json:"type"`
-	Kind    string `json:"kind"`
-	Hex     string `json:"hex"`
-	Error   string `json:"error"`
-	NilForm bool   `json:"nilForm"`
+	Name         string `json:"name"`
+	Family       string `json:"family"`
+	Type         string `json:"type"`
+	Kind         string `json:"kind"`
+	Hex          string `json:"hex"`
+	CanonicalHex string `json:"canonicalHex"`
+	Error        string `json:"error"`
+	NilForm      bool   `json:"nilForm"`
 }
 
 type capturedBody struct {
@@ -90,12 +91,15 @@ func loadCapturedBodies(t *testing.T, path string) []capturedBody {
 	return bodies
 }
 
-func decodeRequest(body []byte) (any, error) {
-	return wire.DecodeFamily("root", "DbRequest", body)
-}
-
 func decodeResponse(body []byte) (any, error) {
 	return wire.DecodeFamily("root", "DbResponse", body)
+}
+
+func encodeVectorTree(family, typeName string, decoded any) ([]byte, error) {
+	if family == "root" && typeName == "DbRequest" {
+		return wire.EncodeRequest(decoded)
+	}
+	return msgpack.Encode(decoded)
 }
 
 func TestNumericVectorsByFamily(t *testing.T) {
@@ -115,33 +119,33 @@ func TestNumericVectorsByFamily(t *testing.T) {
 				accepted++
 				if err != nil {
 					if isUnhandledFamilyError(err) {
-						t.Fatalf("family=%q case=%q expected=handled family got=unhandled family: %v", vector.Family, vector.Name, err)
+						t.Fatalf("family=%q row=%q type=%q expected=handled family got=unhandled family: %v", vector.Family, vector.Name, vector.Type, err)
 					}
-					t.Fatalf("family=%q case=%q expected=accept got=reject: %v", vector.Family, vector.Name, err)
+					t.Fatalf("family=%q row=%q type=%q expected=accept got=reject: %v", vector.Family, vector.Name, vector.Type, err)
 				}
-				if vector.Family == "root" && vector.Type == "DbRequest" {
-					encoded, encodeErr := wire.EncodeRequest(decoded)
-					if encodeErr != nil {
-						t.Fatalf("family=%q case=%q expected=encodable request got=encode error: %v", vector.Family, vector.Name, encodeErr)
-					}
-					want := body
-					if vector.NilForm {
-						want = []byte{0}
-					}
-					if !bytes.Equal(encoded, want) {
-						t.Fatalf("family=%q case=%q expected=request bytes %x got=%x", vector.Family, vector.Name, want, encoded)
-					}
+				encoded, encodeErr := encodeVectorTree(vector.Family, vector.Type, decoded)
+				if encodeErr != nil {
+					t.Fatalf("family=%q row=%q type=%q expected=encodable tree got=encode error: %v", vector.Family, vector.Name, vector.Type, encodeErr)
+				}
+				expectedHex := vector.Hex
+				if vector.CanonicalHex != "" {
+					expectedHex = vector.CanonicalHex
+				}
+				want := decodeHex(t, vector.Name+" expected canonical", expectedHex)
+				if !bytes.Equal(encoded, want) {
+					t.Fatalf("family=%q row=%q type=%q expected=%s got=%x", vector.Family, vector.Name, vector.Type, expectedHex, encoded)
 				}
 			case "reject":
 				refused++
 				if err == nil {
-					t.Fatalf("family=%q case=%q expected=reject (%s) got=accept", vector.Family, vector.Name, vector.Error)
+					t.Fatalf("family=%q row=%q type=%q expected=reject class=%q got=accept", vector.Family, vector.Name, vector.Type, vector.Error)
 				}
-				if isUnhandledFamilyError(err) {
-					t.Fatalf("family=%q case=%q expected=reject (%s) got=unhandled family: %v", vector.Family, vector.Name, vector.Error, err)
+				gotClass := wire.ClassifyError(vector.Type, body, err)
+				if gotClass != vector.Error {
+					t.Fatalf("family=%q row=%q type=%q expected=reject class=%q got=%q: %v", vector.Family, vector.Name, vector.Type, vector.Error, gotClass, err)
 				}
 			default:
-				t.Fatalf("family=%q case=%q expected=accept or reject got=unknown kind %q", vector.Family, vector.Name, vector.Kind)
+				t.Fatalf("family=%q row=%q type=%q expected=accept or reject got=unknown kind %q", vector.Family, vector.Name, vector.Type, vector.Kind)
 			}
 		})
 	}
@@ -282,21 +286,18 @@ func FuzzReply(f *testing.F) {
 		}
 		encoded, err := msgpack.Encode(decoded)
 		if err != nil {
-			t.Fatalf("re-encode accepted reply tree: %v", err)
-		}
-		if !bytes.Equal(encoded, body) {
-			t.Fatalf("accepted reply is not canonical: got %x, input %x", encoded, body)
+			t.Fatalf("encode accepted reply tree: %v", err)
 		}
 		decodedAgain, err := decodeResponse(encoded)
 		if err != nil {
-			t.Fatalf("decode re-encoded reply: %v", err)
+			t.Fatalf("decode canonical reply encoding: %v", err)
 		}
 		encodedAgain, err := msgpack.Encode(decodedAgain)
 		if err != nil {
 			t.Fatalf("encode round-tripped reply tree: %v", err)
 		}
 		if !bytes.Equal(encodedAgain, encoded) {
-			t.Fatalf("reply tree changed after round trip: %x != %x", encodedAgain, encoded)
+			t.Fatalf("reply encoding is not stable: first=%x second=%x", encoded, encodedAgain)
 		}
 	})
 }
@@ -340,7 +341,7 @@ func TestNodeCapturedRequestsAndReplies(t *testing.T) {
 			if typeName == "DbRequest" {
 				encoded, err = wire.EncodeRequest(decoded)
 			} else {
-				encoded, err = wire.EncodeBatchRequest(decoded)
+				encoded, err = msgpack.Encode(decoded)
 			}
 			if err != nil {
 				t.Fatalf("family=%q case=%q type=%q expected=re-encodable got=encode error: %v", family, captured.Name, typeName, err)

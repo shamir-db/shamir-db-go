@@ -5,14 +5,15 @@ import (
 	"fmt"
 	"math"
 
-	"github.com/shamir-db/shamir-db-go/internal/adminwire"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
-	"github.com/shamir-db/shamir-db-go/internal/readwire"
-	"github.com/shamir-db/shamir-db-go/internal/receipt"
-	"github.com/shamir-db/shamir-db-go/internal/subscription"
-	"github.com/shamir-db/shamir-db-go/internal/writewire"
+	"github.com/shamir-db/shamir-db-go/internal/wire/gen/wireclass"
 	"github.com/shamir-db/shamir-db-go/value"
 )
+
+// ClassifyError returns the stable protocol classification of a decode failure.
+func ClassifyError(typeName string, body []byte, err error) string {
+	return wireclass.ClassifyError(typeName, body, err)
+}
 
 // ErrNoFamilyRunner indicates that no decoder is registered for a family/type pair.
 var ErrNoFamilyRunner = errors.New("wire: no decoder for family/type")
@@ -23,11 +24,11 @@ func EncodeRequest(v any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	normalized, err := validateRoot("DbRequest", wireValue, true)
+	validated, err := validateRoot("DbRequest", wireValue, false)
 	if err != nil {
 		return nil, err
 	}
-	return msgpack.Encode(normalized)
+	return msgpack.Encode(validated)
 }
 
 // EncodeBatchRequest validates and canonically encodes an independent BatchRequest tree.
@@ -36,26 +37,16 @@ func EncodeBatchRequest(v any) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := writewire.Validate("BatchRequest", wireValue, validateNested); err != nil {
+	if err := validateRegistered("BatchRequest", wireValue, 0); err != nil {
 		return nil, err
 	}
 	return msgpack.Encode(wireValue)
 }
 
-// DecodeRequest decodes one strict numeric DbRequest. Unit variants represented
-// by the tolerated {id:nil} form are returned as their canonical bare id.
-func DecodeRequest(body []byte) (any, error) {
-	return DecodeFamily("root", "DbRequest", body)
-}
+func DecodeRequest(body []byte) (any, error)  { return DecodeFamily("root", "DbRequest", body) }
+func DecodeResponse(body []byte) (any, error) { return DecodeFamily("root", "DbResponse", body) }
 
-// DecodeResponse decodes one strict numeric DbResponse. DbResponse::Error uses
-// its forward-compatible fault validation; standalone and nested WireFaults are strict.
-func DecodeResponse(body []byte) (any, error) {
-	return DecodeFamily("root", "DbResponse", body)
-}
-
-// DecodeFamily strictly decodes a numeric wire value selected by its family and
-// exact Rust type name. No reflection or generic unknown-type fallback is used.
+// DecodeFamily validates a numeric wire value and returns its canonical tree.
 func DecodeFamily(family, typeName string, body []byte) (any, error) {
 	if family == "" || typeName == "" {
 		return nil, fmt.Errorf("wire: family and type name are required")
@@ -67,66 +58,57 @@ func DecodeFamily(family, typeName string, body []byte) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isReplyType(typeName) {
+		decoded, err = canonicalReply(typeName, decoded)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return decodeFamilyValue(family, typeName, decoded)
 }
 
-func decodeSubscriptionValue(typeName string, input any) (any, error) {
-	if err := subscription.Validate(typeName, input); err != nil {
-		return nil, err
-	}
-	return input, nil
-}
-
 func validateFamilyDispatch(family, typeName string) error {
-	handled := false
+	owner := registeredOwner(typeName)
+	hasOwner := owner != ""
+	accepted := false
 	switch family {
 	case "root":
-		handled = typeName == "DbRequest" || typeName == "DbResponse"
+		accepted = typeName == "DbRequest" || typeName == "DbResponse"
 	case "admin":
-		handled = adminwire.Handles(typeName) || hasGeneratedType(typeName)
+		accepted = owner == "adminwire" || owner == "generated"
 	case "write":
-		handled = writewire.Handles(typeName) || hasGeneratedType(typeName)
+		accepted = owner == "writewire" || owner == "generated"
 	case "batch":
-		handled = writewire.Handles(typeName) || receipt.Handles(typeName) || typeName == "DVal" || hasGeneratedType(typeName)
+		accepted = owner == "writewire" || owner == "receipt" || owner == "generated" || typeName == "DVal"
 	case "Select":
-		handled = typeName == "Select" || typeName == "SelectItem"
+		accepted = typeName == "Select" || typeName == "SelectItem"
 	case "read":
-		handled = readwire.Handles(typeName) || hasGeneratedType(typeName)
+		accepted = owner == "readwire" || owner == "generated" || typeName == "AlterSubscriptionOp" || typeName == "DdlOpKind"
 	case "replication":
-		handled = typeName == "ReplicatedEvent" && hasGeneratedType(typeName)
+		accepted = typeName == "ReplicatedEvent" && owner == "generated"
 	case "reject":
-		handled = isSubscriptionType(typeName) || adminwire.Handles(typeName) || writewire.Handles(typeName) || receipt.Handles(typeName) || readwire.Handles(typeName) || hasGeneratedType(typeName) || typeName == "WireFault"
+		accepted = hasOwner
 	case "subscription":
-		handled = isSubscriptionType(typeName)
+		accepted = owner == "subscription"
 	case "session-envelope":
-		handled = typeName == "RequestEnvelope" || typeName == "ResponseEnvelope" || typeName == "ErrorEnvelope" || typeName == "PushEnvelope"
+		accepted = typeName == "RequestEnvelope" || typeName == "ResponseEnvelope" || typeName == "ErrorEnvelope" || typeName == "PushEnvelope"
 	case "scalar":
-		handled = typeName == "RecordId" || typeName == "FieldId" || typeName == "QueryValue" || typeName == "DVal" || isScalarType(typeName)
+		accepted = typeName == "RecordId" || typeName == "FieldId" || typeName == "QueryValue" || typeName == "DVal" || isScalarType(typeName)
 	case "RecordId", "FieldId":
-		handled = family == typeName
+		accepted = family == typeName
 	case "ByteBuf":
-		handled = typeName == "serde_bytes::ByteBuf"
+		accepted = typeName == "serde_bytes::ByteBuf"
 	case "QueryValue", "DVal":
-		handled = family == typeName || family == "batch" && typeName == "DVal"
+		accepted = family == typeName || family == "batch" && typeName == "DVal"
 	case "errors", "WireFault":
-		handled = typeName == "WireFault"
+		accepted = typeName == "WireFault"
+	default:
+		accepted = family == typeName && (hasOwner || isScalarType(typeName))
 	}
-	if !handled && family == typeName {
-		handled = knownTypeRunner(typeName)
-	}
-	if !handled {
+	if !accepted {
 		return fmt.Errorf("%w: family %q type %q", ErrNoFamilyRunner, family, typeName)
 	}
 	return nil
-}
-
-func knownTypeRunner(name string) bool {
-	return isSubscriptionType(name) || adminwire.Handles(name) || writewire.Handles(name) || receipt.Handles(name) || readwire.Handles(name) || hasGeneratedType(name) || name == "WireFault" || name == "RecordId" || name == "FieldId" || name == "QueryValue" || name == "DVal" || isScalarType(name)
-}
-
-func hasGeneratedType(name string) bool {
-	_, ok := tables[name]
-	return ok
 }
 
 func isScalarType(name string) bool {
@@ -140,24 +122,22 @@ func isScalarType(name string) bool {
 
 func decodeFamilyValue(family, typeName string, input any) (any, error) {
 	if (family == "reject" && isSubscriptionType(typeName)) || family == "subscription" {
-		return decodeSubscriptionValue(typeName, input)
+		if err := validateRegistered(typeName, input, 0); err != nil {
+			return nil, err
+		}
+		return input, nil
 	}
 	switch typeName {
 	case "DbRequest", "DbResponse":
 		if family != "root" {
 			return nil, wrongFamily(family, typeName)
 		}
-		return validateRoot(typeName, input, true)
-	case "SubscriptionPush", "SubscriptionData", "SubscriptionResultValue", "SubscriptionRecord", "SubscriptionKeyRecord":
-		if family != typeName {
-			return nil, wrongFamily(family, typeName)
-		}
-		return decodeSubscriptionValue(typeName, input)
+		return validateRoot(typeName, input, typeName != "DbRequest")
 	case "RequestEnvelope", "ResponseEnvelope", "ErrorEnvelope", "PushEnvelope":
 		if family != "session-envelope" {
 			return nil, wrongFamily(family, typeName)
 		}
-		if err := validateSessionEnvelope(typeName, input); err != nil {
+		if err := validateRegistered(typeName, input, 0); err != nil {
 			return nil, err
 		}
 		return input, nil
@@ -165,40 +145,34 @@ func decodeFamilyValue(family, typeName string, input any) (any, error) {
 		if family != "RecordId" && family != "scalar" {
 			return nil, wrongFamily(family, typeName)
 		}
-		bytes, ok := input.([]byte)
-		if !ok || len(bytes) != 16 {
-			return nil, fmt.Errorf("wire: RecordId must be a 16-byte MessagePack bin")
+		if err := validateNestedType(typeName, input, 0); err != nil {
+			return nil, err
 		}
-		var id value.RecordID
-		copy(id[:], bytes)
-		return id, nil
+		return input, nil
 	case "FieldId":
 		if family != "FieldId" && family != "scalar" {
 			return nil, wrongFamily(family, typeName)
 		}
-		id, ok := input.(uint64)
-		if !ok || id == 0 {
-			return nil, fmt.Errorf("wire: FieldId must be a nonzero unsigned integer")
+		if err := validateNestedType(typeName, input, 0); err != nil {
+			return nil, err
 		}
-		return value.FieldID(id), nil
+		return input, nil
 	case "QueryValue":
 		if family != "QueryValue" && family != "scalar" {
 			return nil, wrongFamily(family, typeName)
 		}
-		decoded, err := value.FromWire(input)
-		if err != nil {
+		if _, err := value.FromWire(input); err != nil {
 			return nil, fmt.Errorf("wire: invalid QueryValue: %w", err)
 		}
-		return decoded, nil
+		return input, nil
 	case "DVal":
-		if family != "DVal" && family != "batch" {
+		if family != "DVal" && family != "batch" && family != "scalar" {
 			return nil, wrongFamily(family, typeName)
 		}
-		decoded, err := value.DocumentFromWire(input)
-		if err != nil {
+		if _, err := value.DocumentFromWire(input); err != nil {
 			return nil, fmt.Errorf("wire: invalid DVal: %w", err)
 		}
-		return decoded, nil
+		return input, nil
 	case "u64", "i64", "f32", "f64", "String", "serde_bytes::ByteBuf":
 		if family != "scalar" && !(family == "ByteBuf" && typeName == "serde_bytes::ByteBuf") {
 			return nil, wrongFamily(family, typeName)
@@ -216,131 +190,72 @@ func decodeFamilyValue(family, typeName string, input any) (any, error) {
 		}
 		return input, nil
 	}
-
-	if family == "admin" {
-		if adminwire.Handles(typeName) {
-			if err := adminwire.Validate(typeName, input, validateNested); err != nil {
-				return nil, err
-			}
-			return input, nil
-		}
-		return validateNamedResult(typeName, input)
-	}
-	if family == "write" {
-		if writewire.Handles(typeName) {
-			if err := writewire.Validate(typeName, input, validateNested); err != nil {
-				return nil, err
-			}
-			return input, nil
-		}
-		return validateNamedResult(typeName, input)
-	}
-	if family == "batch" {
-		if writewire.Handles(typeName) {
-			if err := writewire.Validate(typeName, input, validateNested); err != nil {
-				return nil, err
-			}
-			return input, nil
-		}
-		if receipt.Handles(typeName) {
-			if err := receipt.Validate(typeName, input, validateNested); err != nil {
-				return nil, err
-			}
-			return input, nil
-		}
-		return validateNamedResult(typeName, input)
-	}
-	if family == "Select" {
-		if typeName != "Select" && typeName != "SelectItem" {
-			return nil, wrongFamily(family, typeName)
-		}
-		if err := readwire.Validate(typeName, input, validateNested); err != nil {
-			return nil, err
-		}
-		return input, nil
-	}
-	if family == "read" {
-		if readwire.Handles(typeName) {
-			if err := readwire.Validate(typeName, input, validateNested); err != nil {
-				return nil, err
-			}
-			return input, nil
-		}
-		return validateNamedResult(typeName, input)
-	}
-	if family == "replication" {
-		if typeName != "ReplicatedEvent" {
-			return nil, wrongFamily(family, typeName)
-		}
-		return validateNamedResult(typeName, input)
-	}
-	if family == "reject" {
-		return validateKnownType(typeName, input)
-	}
-	if family != typeName {
+	if family == "Select" && typeName != "Select" && typeName != "SelectItem" {
 		return nil, wrongFamily(family, typeName)
 	}
-	return validateKnownType(typeName, input)
-}
-
-func validateKnownType(typeName string, input any) (any, error) {
-	if isSubscriptionType(typeName) {
-		return decodeSubscriptionValue(typeName, input)
+	if family == "replication" && typeName != "ReplicatedEvent" {
+		return nil, wrongFamily(family, typeName)
 	}
-	if adminwire.Handles(typeName) {
-		if err := adminwire.Validate(typeName, input, validateNested); err != nil {
-			return nil, err
-		}
-		return input, nil
+	if family != "reject" && family != "Select" && family != "replication" && family != typeName && !familyAllowsOwner(family, registeredOwner(typeName), typeName) {
+		return nil, wrongFamily(family, typeName)
 	}
-	if writewire.Handles(typeName) {
-		if err := writewire.Validate(typeName, input, validateNested); err != nil {
-			return nil, err
-		}
-		return input, nil
-	}
-	if receipt.Handles(typeName) {
-		if err := receipt.Validate(typeName, input, validateNested); err != nil {
-			return nil, err
-		}
-		return input, nil
-	}
-	if readwire.Handles(typeName) {
-		if err := readwire.Validate(typeName, input, validateNested); err != nil {
-			return nil, err
-		}
-		return input, nil
-	}
-	return validateNamedResult(typeName, input)
-}
-
-func validateNamedResult(typeName string, input any) (any, error) {
-	if _, exists := tables[typeName]; !exists {
-		return nil, fmt.Errorf("wire: unsupported generated type %q", typeName)
-	}
-	if err := validateNestedType(typeName, input, 0); err != nil {
+	if err := validateRegistered(typeName, input, 0); err != nil {
 		return nil, err
 	}
 	return input, nil
 }
 
+func familyAllowsOwner(family, owner, typeName string) bool {
+	switch family {
+	case "admin":
+		return owner == "adminwire" || owner == "generated"
+	case "write":
+		return owner == "writewire" || owner == "generated"
+	case "batch":
+		return owner == "writewire" || owner == "receipt" || owner == "generated"
+	case "read":
+		return owner == "readwire" || owner == "generated" || typeName == "AlterSubscriptionOp" || typeName == "DdlOpKind"
+	case "subscription":
+		return owner == "subscription"
+	}
+	return false
+}
+
+func validateRegistered(typeName string, input any, depth int) error {
+	if depth > maxNestedDepth {
+		return errors.New("wire: nesting limit exceeded")
+	}
+	if typeName == "DbRequest" || typeName == "DbResponse" {
+		_, err := validateRootDepth(typeName, input, false, depth)
+		return err
+	}
+	if owner := registeredOwner(typeName); owner == "generated" {
+		return validateNamed(typeName, input, depth)
+	}
+	validate, ok := registeredValidator(typeName)
+	if !ok {
+		return fmt.Errorf("wire: unsupported type %q", typeName)
+	}
+	return validate(input, func(name string, nested any) error {
+		return validateNestedType(name, nested, depth+1)
+	}, depth)
+}
+
 func wrongFamily(family, typeName string) error {
 	return fmt.Errorf("wire: type %q is not in family %q", typeName, family)
 }
-
-func validateNested(name string, input any) error {
-	return validateNestedType(name, input, 1)
-}
-
 func validateNestedType(name string, input any, depth int) error {
 	if depth > maxNestedDepth {
 		return fmt.Errorf("wire: nesting limit exceeded")
 	}
-	nested := func(child string, value any) error {
-		return validateNestedType(child, value, depth+1)
+	if name == "bool" {
+		if _, ok := input.(bool); !ok {
+			return typeError(name, "bool", input)
+		}
+		return nil
 	}
-	if name == "WireFault" {
-		return validateStrictFault(input)
+	if isScalarType(name) {
+		return validateScalar(name, input)
 	}
 	if name == "QueryValue" {
 		_, err := value.FromWire(input)
@@ -350,6 +265,12 @@ func validateNestedType(name string, input any, depth int) error {
 		_, err := value.DocumentFromWire(input)
 		return err
 	}
+	if name == "RecordId" {
+		if b, ok := input.([]byte); ok && len(b) == 16 {
+			return nil
+		}
+		return fmt.Errorf("wire: RecordId must be a 16-byte MessagePack bin")
+	}
 	if name == "FieldId" {
 		id, ok := input.(uint64)
 		if !ok || id == 0 {
@@ -357,38 +278,11 @@ func validateNestedType(name string, input any, depth int) error {
 		}
 		return nil
 	}
-	if name == "RecordId" {
-		if text, ok := input.(string); ok {
-			_, err := value.RecordIDFromWire(text)
-			return err
-		}
-		if bytes, ok := input.([]byte); ok && len(bytes) == 16 {
-			return nil
-		}
-		return fmt.Errorf("wire: RecordId must be a canonical string or 16-byte bin")
-	}
-	if err := validateScalar(name, input); name == "u64" || name == "i64" || name == "f32" || name == "f64" || name == "String" || name == "serde_bytes::ByteBuf" {
+	if name == "DbRequest" || name == "DbResponse" {
+		_, err := validateRootDepth(name, input, false, depth)
 		return err
 	}
-	if name == "bool" {
-		if _, ok := input.(bool); !ok {
-			return typeError(name, "bool", input)
-		}
-		return nil
-	}
-	if adminwire.Handles(name) {
-		return adminwire.Validate(name, input, nested)
-	}
-	if readwire.Handles(name) {
-		return readwire.Validate(name, input, nested)
-	}
-	if writewire.Handles(name) {
-		return writewire.Validate(name, input, nested)
-	}
-	if receipt.Handles(name) {
-		return receipt.Validate(name, input, nested)
-	}
-	return validateNamed(name, input, depth)
+	return validateRegistered(name, input, depth)
 }
 
 func validateScalar(typeName string, input any) error {
@@ -423,72 +317,14 @@ func validateScalar(typeName string, input any) error {
 	return nil
 }
 
-func validateSessionEnvelope(typeName string, input any) error {
-	items, ok := input.([]any)
-	if !ok {
-		return fmt.Errorf("wire: %s must be a positional array", typeName)
-	}
-	wantLength, wantRole := 0, uint64(0)
-	switch typeName {
-	case "RequestEnvelope":
-		wantLength, wantRole = 4, 0
-	case "ResponseEnvelope":
-		wantLength, wantRole = 3, 1
-	case "ErrorEnvelope":
-		wantLength, wantRole = 3, 2
-	case "PushEnvelope":
-		wantLength, wantRole = 2, 3
-	}
-	if len(items) != wantLength {
-		return fmt.Errorf("wire: %s has %d array items, want %d", typeName, len(items), wantLength)
-	}
-	role, ok := items[0].(uint64)
-	if !ok || role != wantRole {
-		return fmt.Errorf("wire: %s has invalid role", typeName)
-	}
-	if typeName == "PushEnvelope" {
-		return subscription.Validate("SubscriptionPush", items[1])
-	}
-	if typeName == "RequestEnvelope" {
-		id, ok := items[1].([]byte)
-		if !ok || len(id) != 32 {
-			return fmt.Errorf("wire: RequestEnvelope session id must be a 32-byte bin")
-		}
-		if err := validateRequestID(items[2]); err != nil {
-			return err
-		}
-		if _, ok := items[3].([]byte); !ok {
-			return fmt.Errorf("wire: RequestEnvelope request body must be a bin")
-		}
-		return nil
-	}
-	if err := validateRequestID(items[1]); err != nil {
-		return err
-	}
-	if typeName == "ResponseEnvelope" {
-		if _, ok := items[2].([]byte); !ok {
-			return fmt.Errorf("wire: ResponseEnvelope response body must be a bin")
-		}
-		return nil
-	}
-	if _, ok := items[2].(string); !ok {
-		return fmt.Errorf("wire: ErrorEnvelope error code must be a string")
-	}
-	return nil
-}
-
-func validateRequestID(input any) error {
-	if input == nil {
-		return nil
-	}
-	id, ok := input.(uint64)
-	if !ok || id > math.MaxUint32 {
-		return fmt.Errorf("wire: request id must be nil or a u32")
-	}
-	return nil
-}
-
 func validateRoot(name string, input any, normalizeUnit bool) (any, error) {
+	return validateRootDepth(name, input, normalizeUnit, 0)
+}
+
+func validateRootDepth(name string, input any, normalizeUnit bool, depth int) (any, error) {
+	if depth > maxNestedDepth {
+		return nil, errors.New("wire: nesting limit exceeded")
+	}
 	table, ok := tables[name]
 	if !ok {
 		return nil, fmt.Errorf("wire: generated schema %q is missing", name)
@@ -524,7 +360,7 @@ func validateRoot(name string, input any, normalizeUnit bool) (any, error) {
 		}
 		return root, nil
 	}
-	if err := validateMember(variant, root[0].Value, name+"."+variant.Name, 0); err != nil {
+	if err := validateMember(variant, root[0].Value, name+"."+variant.Name, depth); err != nil {
 		return nil, err
 	}
 	if normalizeUnit && variant.Kind == "unit" && root[0].Value == nil {
@@ -540,30 +376,43 @@ func invalidVariant(name string, id uint64, table schema) error {
 	return fmt.Errorf("wire: unknown %s variant id %d", name, id)
 }
 
-// DecodePush decodes one numeric subscription push.
-func DecodePush(body []byte) (any, error) {
-	return decodeSubscriptionBody("SubscriptionPush", body)
+func isReplyType(name string) bool { return name == "DbResponse" || replyTypes[name] }
+
+var replyTypes = map[string]bool{
+	"BatchResponse": true, "QueryRecord": true, "QueryResult": true, "QueryResultValue": true, "QueryStats": true,
+	"PaginationInfo": true, "ExplainPlan": true, "ActivityPage": true, "ShapeStatsPage": true, "TypedReplyDto": true,
+	"SeedSubscriptionLiveStatus": true, "SeedStatusRow": true, "SubscriptionCatalogueRow": true, "ListSubscriptionsReceipt": true,
+	"ListPublicationsReceipt": true, "PublicationCatalogueRow": true, "RepoReceiptDto": true, "DescribeRepoReceipt": true,
+	"AlterRepoDurabilityReceipt": true, "RepoDurability": true, "AccessReceiptDto": true, "AccessAckReceipt": true,
+	"AccessTreeReceipt": true, "AccessTreeNode": true, "AccessPrincipals": true, "AccessPrincipal": true, "AccessGroup": true,
+	"ChmodAckReceipt": true, "ChownAckReceipt": true, "ChgrpAckReceipt": true, "FunctionValidatorReceiptDto": true,
+	"DescribeFunctionReceipt": true, "DescribeFunctionTier": true, "DescribeFunctionState": true, "ListValidatorsReceipt": true,
+	"ValidatorBindingRow": true, "ValidatorBindingDto": true, "BufferConfigReceipt": true, "SchemaReceiptDto": true,
+	"SchemaGetReceipt": true, "SchemaMutationReceipt": true, "DescribeTableReceipt": true, "ListIndexesReceipt": true,
+	"SchemaIndexEntry": true, "ListDirectoryReceipt": true, "UserDirectoryEntry": true, "FunctionDirectoryEntry": true,
+	"ValidatorDirectoryEntry": true, "BackupReceiptDto": true, "StartBackupReceipt": true, "StatusBackupReceipt": true,
+	"CancelBackupReceipt": true, "BackupProgress": true, "BackupRepoProgress": true, "BackupSchedule": true,
+	"BackupScheduleLastRun": true, "BackupScheduleRuns": true, "DictionaryReceipt": true, "DictionaryDumpReceipt": true,
+	"DictionaryTouchReceipt": true, "ExportStartReceipt": true, "ExportStatusReceipt": true, "ExportCancelReceipt": true,
+	"ChangesSinceResponse": true, "SchemaMigrationApplyResult": true, "SchemaMigrationPlanResult": true,
+	"SchemaMigrationStatusResult": true, "SeedRepositoryLiveStatus": true, "SeedCatalogueLiveStatus": true,
 }
 
-// DecodeSubscriptionPush decodes the independent outer subscription push root.
+// DecodePush decodes one numeric subscription push.
+func DecodePush(body []byte) (any, error)             { return decodeSubscriptionBody("SubscriptionPush", body) }
 func DecodeSubscriptionPush(body []byte) (any, error) { return DecodePush(body) }
-
-// DecodeSubscriptionData decodes an independent SubscriptionData MessagePack root.
 func DecodeSubscriptionData(body []byte) (any, error) {
 	return decodeSubscriptionBody("SubscriptionData", body)
 }
-
-// DecodeSubscriptionResultValue decodes an independent SubscriptionResultValue root.
 func DecodeSubscriptionResultValue(body []byte) (any, error) {
 	return decodeSubscriptionBody("SubscriptionResultValue", body)
 }
-
 func decodeSubscriptionBody(typeName string, body []byte) (any, error) {
 	input, err := msgpack.Decode(body)
 	if err != nil {
 		return nil, err
 	}
-	if err := subscription.Validate(typeName, input); err != nil {
+	if err := validateRegistered(typeName, input, 0); err != nil {
 		return nil, err
 	}
 	return input, nil

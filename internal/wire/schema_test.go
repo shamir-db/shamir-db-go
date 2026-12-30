@@ -1,11 +1,12 @@
 package wire
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -163,32 +164,28 @@ func TestOperationCodecs(t *testing.T) {
 			t.Run(rootName+"/"+variant.Name, func(t *testing.T) {
 				valid, err := validOperationTree(rootName, id, variant)
 				if err != nil {
-					if variant.Kind == "unit" {
-						t.Fatalf("unit operation %q has no valid codec case: %v", variant.Name, err)
-					}
-					t.Logf("no valid sample for payload; refusal cases still exercised: %v", err)
+					t.Fatalf("no valid sample for operation %q: %v", variant.Name, err)
+				}
+				var encoded []byte
+				if rootName == "DbRequest" {
+					encoded, err = EncodeRequest(valid)
 				} else {
-					var encoded []byte
-					if rootName == "DbRequest" {
-						encoded, err = EncodeRequest(valid)
-					} else {
-						encoded, err = msgpack.Encode(valid)
-					}
-					if err != nil {
-						t.Fatalf("encode valid operation: %v", err)
-					}
-					var decoded any
-					if rootName == "DbRequest" {
-						decoded, err = DecodeRequest(encoded)
-					} else {
-						decoded, err = DecodeResponse(encoded)
-					}
-					if err != nil {
-						t.Fatalf("decode valid operation: %v", err)
-					}
-					if !reflect.DeepEqual(decoded, valid) {
-						t.Fatalf("codec round trip changed tree: got %#v, want %#v", decoded, valid)
-					}
+					encoded, err = msgpack.Encode(valid)
+				}
+				if err != nil {
+					t.Fatalf("encode valid operation: %v", err)
+				}
+				var decoded any
+				if rootName == "DbRequest" {
+					decoded, err = DecodeRequest(encoded)
+				} else {
+					decoded, err = DecodeResponse(encoded)
+				}
+				if err != nil {
+					t.Fatalf("decode valid operation: %v", err)
+				}
+				if !reflect.DeepEqual(decoded, valid) {
+					t.Fatalf("codec round trip changed tree: got %#v, want %#v", decoded, valid)
 				}
 
 				malformedCases := []struct {
@@ -232,11 +229,34 @@ func validOperationTree(rootName string, id uint64, variant member) (any, error)
 		fault := tables["WireFault"]
 		return msgpack.Map{{Key: id, Value: faultValue(fault)}}, nil
 	}
+	if rootName == "DbResponse" && id == 27 {
+		record, err := validTypedQueryRecord()
+		if err != nil {
+			return nil, err
+		}
+		return msgpack.Map{{Key: id, Value: msgpack.Map{{Key: uint64(0), Value: record}}}}, nil
+	}
 	payload, err := validMemberValue(variant, rootName+"."+variant.Name, make(map[string]bool), 0)
 	if err != nil {
 		return nil, err
 	}
 	return msgpack.Map{{Key: id, Value: payload}}, nil
+}
+
+func validTypedQueryRecord() (any, error) {
+	encoded, err := hex.DecodeString("810587000101a16d020303dc0020000000000000000000000000000000000000000000000000000000000000000004a76170706c69656405050609")
+	if err != nil {
+		return nil, err
+	}
+	return msgpack.Decode(encoded)
+}
+
+func validReadQuery() (any, error) {
+	encoded, err := hex.DecodeString("8300a57573657273018200910001c2")
+	if err != nil {
+		return nil, err
+	}
+	return msgpack.Decode(encoded)
 }
 
 func firstUnitVariant(s schema) (uint64, bool) {
@@ -275,6 +295,9 @@ func validMemberValue(field member, path string, active map[string]bool, depth i
 	}
 	if strings.HasSuffix(path, "DbRequest.CreateCursor.query") {
 		return validNamedValue("ReadQuery", path, active, depth+1)
+	}
+	if strings.HasSuffix(path, ".batch.id") || strings.HasSuffix(path, ".response.id") {
+		return uint64(0), nil
 	}
 	typ := strings.TrimSpace(field.Type)
 	if isOption(typ) || field.Optional {
@@ -381,6 +404,22 @@ func validMemberValue(field member, path string, active map[string]bool, depth i
 }
 
 func validNamedValue(name, path string, active map[string]bool, depth int) (any, error) {
+	if name == "TransactionInfo" {
+		return msgpack.Map{
+			{Key: uint64(0), Value: uint64(1)},
+			{Key: uint64(1), Value: uint64(0)},
+			{Key: uint64(5), Value: uint64(41)},
+			{Key: uint64(6), Value: uint64(42)},
+			{Key: uint64(7), Value: true},
+			{Key: uint64(8), Value: uint64(0)},
+		}, nil
+	}
+	if name == "QueryRecord" {
+		return validTypedQueryRecord()
+	}
+	if name == "ReadQuery" {
+		return validReadQuery()
+	}
 	if name == "VisibilityWait" || name == "VisibilityState" || name == "AuthKeyAlgorithm" {
 		if unit, ok := firstUnitVariant(tables[name]); ok {
 			return unit, nil
@@ -452,7 +491,15 @@ func sortedMemberIDs(fields map[uint64]member) []uint64 {
 	for id := range fields {
 		ids = append(ids, id)
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.SortFunc(ids, func(left, right uint64) int {
+		if left < right {
+			return -1
+		}
+		if left > right {
+			return 1
+		}
+		return 0
+	})
 	return ids
 }
 

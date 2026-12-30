@@ -73,10 +73,12 @@ func text(path string, input any) error {
 }
 
 func number(path string, input any) error {
-	if _, ok := input.(float64); !ok {
+	switch input.(type) {
+	case float32, float64:
+		return nil
+	default:
 		return invalid(path, "a float", input)
 	}
-	return nil
 }
 
 func external(nested Nested, name string, input any) error {
@@ -161,10 +163,6 @@ func enum(path string, input any, variants map[uint64]func(any) error) error {
 		return fmt.Errorf("readwire: %s variant %d: %w", path, id, err)
 	}
 	return nil
-}
-
-func unitOrPayload(path string, input any, id uint64, payload func(any) error) error {
-	return enum(path, input, map[uint64]func(any) error{id: payload})
 }
 
 func arrayOf(path string, input any, check func(any) error) error {

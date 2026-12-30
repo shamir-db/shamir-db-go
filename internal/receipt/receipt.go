@@ -126,7 +126,7 @@ func check(input any, r rule, path string, nested Nested, depth int) error {
 	case "object":
 		return structValue(input, r.fields, path, nested, depth+1)
 	case "external":
-		if Handles(r.name) && !externalOnly[r.name] {
+		if Handles(r.name) {
 			return validate(r.name, input, nested)
 		}
 		if nested == nil {

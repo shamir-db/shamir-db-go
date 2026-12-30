@@ -8,6 +8,14 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
+var knownFaultCodeCheck func(uint64) bool
+
+// SetKnownFaultCode installs the generated WireFaultCode membership check.
+// Call it during package initialization before validating subscription data.
+func SetKnownFaultCode(check func(uint64) bool) {
+	knownFaultCodeCheck = check
+}
+
 // Validate strictly checks one decoded numeric wire tree for a subscription type.
 // The input is normally the tree returned by msgpack.Decode; map entries remain
 // ordered so duplicate member identifiers can be rejected rather than collapsed.
@@ -135,14 +143,14 @@ func validatePush(input any) error {
 	switch kind {
 	case 0:
 		if !hasData || hasGap {
-			return fmt.Errorf("Event requires data and forbids gap_at")
+			return fmt.Errorf("event requires data and forbids gap_at")
 		}
 		if _, ok := data.([]byte); !ok {
-			return fmt.Errorf("Event data must be a MessagePack bin")
+			return fmt.Errorf("event data must be a MessagePack bin")
 		}
 	case 1:
 		if hasData {
-			return fmt.Errorf("Gap forbids data")
+			return fmt.Errorf("gap forbids data")
 		}
 	case 2, 3, 4:
 		if hasData || hasGap {
@@ -237,7 +245,7 @@ func validateRecord(input any, keyOnly bool) error {
 		}
 		if f[1].(uint64) == 1 {
 			if _, hasValue := f[3]; hasValue {
-				return fmt.Errorf("Delete record change must omit value")
+				return fmt.Errorf("delete record change must omit value")
 			}
 		}
 	}
@@ -381,7 +389,7 @@ func validateWireFault(input any, nested bool) error {
 	if err := unsigned(code, "WireFault code"); err != nil {
 		return err
 	}
-	if code.(uint64) > 111 {
+	if knownFaultCodeCheck == nil || !knownFaultCodeCheck(code.(uint64)) {
 		return fmt.Errorf("WireFault code is unknown")
 	}
 	for _, id := range []uint64{2, 5, 6, 7, 8, 9} {

@@ -1,9 +1,10 @@
 package value
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/readwire"
@@ -22,7 +23,7 @@ func documentFromWire(input any, depth int) (any, error) {
 		return nil, errors.New("value: document nesting limit exceeded")
 	}
 	switch v := input.(type) {
-	case nil, bool, int64, uint64, float64, string:
+	case nil, bool, int64, uint64, float32, float64, string:
 		return v, nil
 	case []byte:
 		return append([]byte(nil), v...), nil
@@ -84,7 +85,7 @@ func documentToWire(input any, depth int) (any, error) {
 		return nil, errors.New("value: document nesting limit exceeded")
 	}
 	switch v := input.(type) {
-	case nil, bool, uint64, float64, string:
+	case nil, bool, uint64, float32, float64, string:
 		return v, nil
 	case int64:
 		if v >= 0 {
@@ -133,7 +134,7 @@ func documentFieldMapToWire(fields FieldMap, depth int) (msgpack.Map, error) {
 		}
 		ids = append(ids, uint64(id))
 	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+	slices.SortFunc(ids, cmp.Compare[uint64])
 	entries := make(msgpack.Map, 0, len(ids))
 	for _, id := range ids {
 		converted, err := documentToWire(fields[FieldID(id)], depth+1)

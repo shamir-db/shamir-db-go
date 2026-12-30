@@ -366,8 +366,57 @@ func TestRecordIDWidthVector(t *testing.T) {
 	}
 }
 
+func TestFloat32ValueWireRoundTrip(t *testing.T) {
+	values := []float32{
+		1.5,
+		float32(math.Copysign(0, -1)),
+		math.Float32frombits(0x00000001),
+		math.Float32frombits(0x7fc01234),
+	}
+	input := map[string]any{"values": List{values[0], values[1], values[2], values[3]}}
+	wire, schema, err := ToWireWithSchema(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if schema.Entries[0].Value.Elements[0].Kind != WireFloat32 {
+		t.Fatalf("float32 schema kind = %q, want %q", schema.Entries[0].Value.Elements[0].Kind, WireFloat32)
+	}
+	encoded, err := msgpack.Encode(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := msgpack.Decode(encoded)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, public := range map[string]any{
+		"schema": func() any {
+			value, err := FromWireWithSchema(decoded, schema)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return value
+		}(),
+		"generic": func() any {
+			value, err := FromWire(decoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return value
+		}(),
+	} {
+		list := public.(map[string]any)["values"].(List)
+		for i, want := range values {
+			got, ok := list[i].(float32)
+			if !ok || math.Float32bits(got) != math.Float32bits(want) {
+				t.Errorf("%s float32[%d] = %#v (%T), want bits %08x", name, i, list[i], list[i], math.Float32bits(want))
+			}
+		}
+	}
+}
+
 func TestRefusesInexactOrUnsupportedValues(t *testing.T) {
-	for _, value := range []any{int(1), uint(1), float32(1), struct{}{}, func() {}} {
+	for _, value := range []any{int(1), uint(1), struct{}{}, func() {}} {
 		if _, err := ToWire(value); err == nil {
 			t.Errorf("ToWire(%T) unexpectedly succeeded", value)
 		}
