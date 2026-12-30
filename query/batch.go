@@ -384,6 +384,7 @@ func (b Batch) body() form.Part {
 	var o form.Object
 	o.Fail(b.first.Err)
 	o.Fail(form.CheckOrder(b.entries))
+	o.Fail(form.CheckCompared(b.entries))
 	if b.indexes != "" && !b.transactional {
 		o.Fail(form.In(form.Refuse("only a transaction has it: add Transactional or Isolation"), "IndexVisibility"))
 	}

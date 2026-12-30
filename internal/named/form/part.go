@@ -27,7 +27,8 @@ type Part struct {
 type Mistake struct {
 	// Steps lead to it from the outermost call. A word with a capital letter is the call
 	// of that name, one without is a parameter; names of the caller are quoted.
-	Steps  []string
+	Steps []string
+	// Reason may show a name of the caller and never a value.
 	Reason string
 }
 
@@ -56,23 +57,27 @@ func In(err error, steps ...string) error {
 	return &Mistake{Steps: append(slices.Clip(steps), inner.Steps...), Reason: inner.Reason}
 }
 
-// Quote gives a name of the caller for a step of a mistake: `operation "adults"`.
+// Quote gives a name of the caller for a step of a mistake: `operation "adults"`. Only
+// names are quoted, never values.
 func Quote(what, name string) string { return what + " " + tree.Quote(name) }
 
-// Text checks a text of the caller.
+// Text checks a text of the caller. It is not shown: it may be a secret.
 func Text(text string) error {
 	if !utf8.ValidString(text) {
-		return Refuse("the text %s is not valid UTF-8", tree.Quote(text))
+		return Refuse("the text is not valid UTF-8")
 	}
 	return nil
 }
 
 // Name checks the name that a caller gives to something.
 func Name(name, what string) error {
-	if name == "" {
+	switch {
+	case name == "":
 		return Refuse("%s has no name", what)
+	case !utf8.ValidString(name):
+		return Refuse("the name %s is not valid UTF-8", tree.Quote(name))
 	}
-	return Text(name)
+	return nil
 }
 
 // Object gathers the members of a part, in their order, and the first mistake in them.

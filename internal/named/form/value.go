@@ -2,7 +2,6 @@ package form
 
 import (
 	"encoding/json"
-	"errors"
 	"math"
 	"math/big"
 	"reflect"
@@ -57,6 +56,27 @@ func Value(given any, place Place) Part {
 		return Part{Err: err}
 	}
 	return Part{Tree: node}
+}
+
+// IdentityName is the name under which replies carry the record id.
+const IdentityName = "_id"
+
+// Record is Value for the fields of a record, or for an expression that gives one. The
+// record id is no field of it: the server would store one of this name beside the id, and
+// find no record by it.
+func Record(given any) Part {
+	part := Value(given, Stored)
+	fields, _ := part.Tree.(value.Object)
+	if data, isMarked := Single(fields, "$map"); isMarked {
+		fields, _ = data.(value.Object)
+	}
+	for _, field := range fields {
+		if field.Name == IdentityName {
+			err := Refuse("the record id is given by the server and cannot be written or used as a key")
+			return Part{Err: In(err, tree.Quote(field.Name))}
+		}
+	}
+	return part
 }
 
 // Values does the same for the arguments of a call; what names one of them in a mistake.
@@ -251,23 +271,28 @@ func copiesField(node any, isArgument bool, depth int) bool {
 	return false
 }
 
-// ReadsRecord reports whether an operand reads a field of the record around it, by itself
-// or in the condition of a choice.
-func ReadsRecord(node any) bool { return readsRecord(node, 0) }
+// Fields finds the fields of the record around that an operand reads, by itself or in the
+// condition of a choice. found gets the address of each, as FieldPath.Target gives it.
+func Fields(node any, found func(target any)) { fields(node, found, 0) }
 
-func readsRecord(node any, depth int) bool {
+func fields(node any, found func(target any), depth int) {
 	if depth > maxDepth {
-		return false
+		return
 	}
 	switch node := node.(type) {
 	case []any:
-		return slices.ContainsFunc(node, func(item any) bool { return readsRecord(item, depth+1) })
+		for _, item := range node {
+			fields(item, found, depth+1)
+		}
 	case value.Object:
-		return slices.ContainsFunc(node, func(member value.Member) bool {
-			return member.Name == "$ref" || member.Name == "field" || readsRecord(member.Value, depth+1)
-		})
+		for _, member := range node {
+			if member.Name == "$ref" || member.Name == "field" {
+				found(member.Value)
+				continue
+			}
+			fields(member.Value, found, depth+1)
+		}
 	}
-	return false
 }
 
 // Comparable refuses what the server compares in another way than anybody would think.
@@ -278,7 +303,7 @@ func Comparable(node any, ordered bool) error {
 		return Refuse("a list is equal to nothing on the server: ask with In, ContainsAny or ContainsAll for its items")
 	case value.Decimal:
 		if ordered {
-			return Refuse(`a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64`)
+			return Refuse(`a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64 if the field holds numbers`)
 		}
 	case uint64, *big.Int:
 		if ordered && isWide(node) {
@@ -332,14 +357,14 @@ func finite(number float64) (any, error) {
 func parsed(given json.Number) (any, error) {
 	text := given.String()
 	if !json.Valid([]byte(text)) {
-		return nil, Refuse("%s is no number of JSON", tree.Quote(text))
+		return nil, Refuse("the text of the json.Number is no number of JSON")
 	}
 	if whole, isInteger := new(big.Int).SetString(text, 10); isInteger {
 		return integer(whole), nil
 	}
 	number, err := strconv.ParseFloat(text, 64)
 	if err != nil {
-		return nil, Refuse("%s is no number of 64 bits", tree.Quote(text))
+		return nil, Refuse("the json.Number does not fit into 64 bits")
 	}
 	return number, nil
 }
@@ -347,11 +372,7 @@ func parsed(given json.Number) (any, error) {
 // decimal takes the decimals that a request can carry: no exponent, no `+`.
 func decimal(given value.Decimal) (any, error) {
 	if _, err := tree.Look(given, nil); err != nil {
-		var refused *tree.Error
-		if errors.As(err, &refused) {
-			err = Refuse("%s: write its digits without an exponent", refused.Message)
-		}
-		return nil, err
+		return nil, Refuse("the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`")
 	}
 	return given, nil
 }

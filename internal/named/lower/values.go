@@ -120,7 +120,7 @@ func (w *walk) recordID(node any, at *tree.Place, _ scope) (any, error) {
 		return nil, err
 	}
 	if _, ok := ids.ParseRecord(text); !ok {
-		return nil, at.Refuse("%s is not a record id", tree.Quote(text))
+		return nil, at.Refuse("the text is not a record id")
 	}
 	return text, nil
 }

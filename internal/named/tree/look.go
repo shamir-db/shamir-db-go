@@ -135,14 +135,14 @@ func lookTag(tag, text string, at *Place) (View, error) {
 		return View{Kind: Bytes, Bytes: data}, nil
 	}
 	if formOf(text) != integerForm || text == "-0" {
-		return View{}, at.Refuse("%s is not a decimal integer", Quote(text))
+		return View{}, at.Refuse("the text of %s is not a decimal integer", tag)
 	}
 	view := lookInteger(text)
 	switch {
 	case tag == "$i64" && view.Kind != Int:
-		return View{}, at.Refuse("%s is out of range for i64", Clip(text))
+		return View{}, at.Refuse("the integer is out of range for i64")
 	case tag == "$u64" && (view.Kind == Big || view.Int < 0):
-		return View{}, at.Refuse("%s is out of range for u64", Clip(text))
+		return View{}, at.Refuse("the integer is out of range for u64")
 	}
 	return view, nil
 }
@@ -168,7 +168,7 @@ func lookInteger(text string) View {
 // lookDecimal reads an exact decimal: digits, a fraction, no exponent.
 func lookDecimal(text string, at *Place) (View, error) {
 	if formOf(text) == noNumber || strings.ContainsAny(text, "eE") {
-		return View{}, at.Refuse("%s is not a decimal number", Quote(text))
+		return View{}, at.Refuse("the text is not a decimal number: digits, a fraction behind a point, no exponent")
 	}
 	return View{Kind: Decimal, Text: text}, nil
 }
@@ -184,7 +184,7 @@ func lookFloat(text string, at *Place) (View, error) {
 	}
 	number, err := strconv.ParseFloat(text, 64)
 	if formOf(text) == noNumber || err != nil {
-		return View{}, at.Refuse("%s is not a 64-bit float", Quote(text))
+		return View{}, at.Refuse("the text is not a 64-bit float")
 	}
 	return View{Kind: Float, Float: number}, nil
 }

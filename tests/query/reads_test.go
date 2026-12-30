@@ -236,20 +236,34 @@ func referenceCases() []testCase {
 		reference("of the number of records", users, source.Count(), `{"from": "users"}`, `{"$query": "@source", "path": "count"}`),
 		reference("of records by their long name", users, source.Path("records[1].score"),
 			`{"from": "users"}`, `{"$query": "@source", "path": "records[1].score"}`),
-		reference("of everything", users, source, `{"from": "users"}`, `{"$query": "@source"}`),
 		reference("of another repository", users.Repo("second"), source.First().Field(age),
 			`{"from": ["second", "users"]}`, `{"$query": "@source", "path": "[0].age"}`),
 		queries("go: $query of a whole row and of a nested field", query.NewBatch().
-			Add("reader", users.Where(tags.In(query.Result("source").Row(2), query.Result("source").Row(0).Field(city)))).
+			Add("reader", users.Where(tags.In(
+				query.Fn("f", query.Result("source"), query.Result("source").Row(2)), query.Result("source").Row(0).Field(city),
+			))).
 			Add("source", users), `{
 				"reader": {
 					"from": "users",
 					"where": {"op": "in", "field": ["tags"], "values": [
-						{"$query": "source", "path": "[2]"},
+						{"$fn": {"name": "f", "args": [{"$query": "source"}, {"$query": "source", "path": "[2]"}]}},
 						{"$query": "source", "path": "[0].address.city"}
 					]}
 				},
 				"source": {"from": "users"}
+			}`),
+		queries("go: $query of what a call gives", query.NewBatch().
+			Add("one", query.Call("f")).
+			Add("all", query.SubBatch(query.NewBatch().Add("inner", query.Call("g")))).
+			Add("reader", users.Where(age.In(query.Result("one"), query.Result("one").Row(0), query.Result("all").Path("@inner")))), `{
+				"one": {"call": "f", "repo": "main"},
+				"all": {"batch": {"id": 1, "queries": {"inner": {"call": "g", "repo": "main"}}}},
+				"reader": {
+					"from": "users",
+					"where": {"op": "in", "field": ["age"], "values": [
+						{"$query": "one"}, {"$query": "one", "path": "[0]"}, {"$query": "all", "path": "@inner"}
+					]}
+				}
 			}`),
 		queries("read $query into a nested batch", query.NewBatch().
 			Add("nested", query.SubBatch(least()).Bind("least", 18)).
@@ -385,6 +399,33 @@ func clauseCases() []testCase {
 				"having": {"op": "and", "filters": [
 					{"op": "gt", "field": ["age"], "value": 1},
 					{"op": "lt", "field": ["age"], "value": 9}
+				]}
+			}`),
+		clause("go: groups compared with their fields", users.
+			Select(name.As("who"), query.Path("home", "zip"), query.Sum(age).As("years")).
+			GroupBy(city, score).
+			Having(query.Field("years").Gt(score), query.Field("years").Ne(query.Field("city")), query.Field("years").Lt(query.Field("zip"))).
+			Having(query.Apply(query.OpLength, name).Gt(3)), `
+			"select": {
+				"items": [
+					{"type": "field", "path": ["name"], "alias": "who"},
+					{"type": "field", "path": ["home", "zip"]},
+					{"type": "aggregate", "func": "sum", "field": ["age"], "distinct": false, "alias": "years"}
+				],
+				"distinct": false
+			},
+			"group_by": {
+				"fields": [["address", "city"], ["score"]],
+				"having": {"op": "and", "filters": [
+					{"op": "gt", "field": ["years"], "value": {"$ref": ["score"]}},
+					{"op": "ne", "field": ["years"], "value": {"$ref": ["city"]}},
+					{"op": "lt", "field": ["years"], "value": {"$ref": ["zip"]}},
+					{
+						"op": "value_compare",
+						"left": {"$expr": {"op": "length", "args": [{"$ref": ["name"]}]}},
+						"cmp": "gt",
+						"right": 3
+					}
 				]}
 			}`),
 		clause("read ordered", users.

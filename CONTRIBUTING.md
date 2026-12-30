@@ -51,9 +51,11 @@ about it. CI fails when the committed file is not the generated one; the artifac
 Package `query` makes requests, and `internal/named/form` turns the values of a caller
 into parts of one; a package with more operations implements `query.Operation` and uses
 both. In the place of a mistake a word with a capital letter is the call of that name, one
-without is a parameter, and a name of the caller is quoted. `words.go` of that package
-says the refusals of `internal/named` in the same words, so a new operation adds its own
-there. `%v` of a builder never shows a value: each type has a `Format`.
+without is a parameter, and a name of the caller is quoted. `form.Speak` gives the words of
+an operation, so that a refusal of `internal/named` is placed in them too. A public type of
+request wraps `form.Request` and is made known to the client by `form.Register`. Neither a
+refusal nor `%v` of a builder shows a value: refusals quote names only, and each type has a
+`Format`.
 
 A case of `tests/query` has the name that the same request has in
 `named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and

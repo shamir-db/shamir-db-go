@@ -191,6 +191,7 @@ func TestPrintedBuilders(t *testing.T) {
 		`query.UnsubscribeOp{7}`:                  query.Unsubscribe(7),
 		`query.Source{"users"}`:                   query.Watch("users").Where(filter),
 		`query.Filter{eq}`:                        filter,
+		`query.Choice{eq}`:                        query.Choice{If: filter, Then: secret},
 		`query.Expr{$fn}`:                         expression,
 		`query.Expr{}`:                            query.Literal(secret),
 		`query.Column{"x"}`:                       expression.As("x"),

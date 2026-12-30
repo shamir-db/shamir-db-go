@@ -31,8 +31,51 @@ var members = map[string]string{
 	"index_visibility": "IndexVisibility", "visibility_wait": "WaitVisibleFor", "return_only": "ReturnOnly",
 	"limits": "Limits", "after": "DependsOn", "from": "From", "insert_into": "Insert", "update": "Update",
 	"delete_from": "Delete", "repo": "Repo", "bind_row": "row", "order_by": "OrderBy", "on_conflict": "OnConflictSelect",
-	"events": "On", "table": "Watch",
+	"events": "On",
 }
+
+// Vocabulary are the words of one operation of a batch, or of one whole request that is no
+// batch. The operations of package query have theirs in this file.
+type Vocabulary struct {
+	// Call is said first: `CreateIndex`. With Named the value of the first member, which
+	// is the name of the operation in the request, stands behind it: `CreateIndex "age"`.
+	// It is empty when the builder says nothing.
+	Call  string
+	Named bool
+	// Members are the words for the other members. One without a word is left as it is.
+	Members map[string]Word
+}
+
+// Word is what a builder says for a member: a call or a parameter.
+type Word struct {
+	Step string
+	// Inside says how a place goes on behind the word.
+	Inside Inside
+}
+
+// Inside says what a member holds.
+type Inside uint8
+
+const (
+	// InsideNothing: nothing further is said.
+	InsideNothing Inside = iota
+	// InsideNames: the members are left as the request has them, `rule.path[0]`.
+	InsideNames
+	// InsideRecord is data, and expressions in it: `"address": item 0`.
+	InsideRecord
+	// InsideValue is a value or an expression: `Fn "f": argument 0`.
+	InsideValue
+	// InsideFilter is a filter: `field "age": Gte`.
+	InsideFilter
+)
+
+// vocabularies are registered while the program starts and only read afterwards.
+var vocabularies = map[string]Vocabulary{}
+
+// Speak gives the words of an operation or a request, by the name that the wire has for
+// it. A package calls it in its init for each of its own. The member that names an
+// operation has to be the first one of the part.
+func Speak(op string, words Vocabulary) { vocabularies[op] = words }
 
 // step is one step of a path of the named form: a name, or an index when it is not -1.
 type step struct {
@@ -83,6 +126,11 @@ type speaker struct {
 // words are the steps of a mistake for the place of a refusal.
 func words(request any, path string) []string {
 	s := speaker{path: stepsOf(path)}
+	op, _ := memberOf(request, "op").(string)
+	if own, known := vocabularies[op]; known {
+		s.own(own, "", request)
+		return append(s.words, s.rest()...)
+	}
 	switch name, inner := s.member(request); name {
 	case "":
 	case "batch":
@@ -166,11 +214,56 @@ func (s *speaker) body(node any) {
 func (s *speaker) word(name string) {
 	word, known := members[name]
 	if !known {
-		s.path = append([]step{{name: name, index: -1}}, s.path...)
+		s.unsaid(name)
 		return
 	}
 	s.say(word)
 	s.stop()
+}
+
+// unsaid puts a member back for which there is no word.
+func (s *speaker) unsaid(name string) {
+	s.path = append([]step{{name: name, index: -1}}, s.path...)
+}
+
+// at reports whether the path goes on with this member.
+func (s *speaker) at(name string) bool {
+	return len(s.path) > 0 && s.path[0].index < 0 && s.path[0].name == name
+}
+
+// own follows a path by the words that a package has given; first is the name that the
+// call has behind it.
+func (s *speaker) own(own Vocabulary, first string, node any) {
+	switch {
+	case own.Call != "" && own.Named:
+		s.say(Quote(own.Call, first))
+	case own.Call != "":
+		s.say(own.Call)
+	}
+	name, inner := s.member(node)
+	if name == "" && len(s.path) > 0 && s.path[0].index < 0 {
+		// The member is missing, and that is the mistake.
+		name, s.path = s.path[0].name, s.path[1:]
+	}
+	word, known := own.Members[name]
+	switch {
+	case name == "":
+		return
+	case !known:
+		s.unsaid(name)
+		return
+	}
+	s.say(word.Step)
+	switch word.Inside {
+	case InsideNothing:
+		s.stop()
+	case InsideRecord:
+		s.data(inner)
+	case InsideValue:
+		s.value(inner)
+	case InsideFilter:
+		s.filter(inner)
+	}
 }
 
 func (s *speaker) entry(node any) {
@@ -178,6 +271,11 @@ func (s *speaker) entry(node any) {
 	op := ""
 	if len(object) > 0 {
 		op = object[0].Name
+	}
+	if own, known := vocabularies[op]; known && !s.at("when") && !s.at("after") {
+		first, _ := object[0].Value.(string)
+		s.own(own, first, node)
+		return
 	}
 	if op == "call" {
 		name, _ := object[0].Value.(string)
@@ -445,7 +543,11 @@ func (s *speaker) data(node any) {
 	switch name {
 	case "":
 	case "$map":
-		s.data(inner)
+		// Its names are data, also one that would make an expression elsewhere.
+		if name, inner = s.member(inner); name != "" {
+			s.say(tree.Quote(name))
+			s.data(inner)
+		}
 	default:
 		s.say(tree.Quote(name))
 		s.data(inner)

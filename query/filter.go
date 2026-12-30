@@ -14,15 +14,12 @@ import (
 //
 // Where a value is given, in a filter or as an argument of a function, a FieldPath is
 // the field of the same record. In OrderBy, and on the left side of Having, a single name
-// is first looked up among the output columns of the query.
+// is first looked up among the output columns of the query; see Having for its values.
 type FieldPath struct {
 	names    []string
 	identity bool
 	err      error
 }
-
-// identityName is the name under which replies carry the record id.
-const identityName = "_id"
 
 // Field names a field of a record. The name is taken as it is: `address.city` is a field
 // with a dot in its name, see Path for a field inside of another one.
@@ -37,7 +34,7 @@ func Path(names ...string) FieldPath {
 	}
 	for i, name := range names {
 		err := form.Name(name, "a field")
-		if i == 0 && name == identityName {
+		if i == 0 && name == form.IdentityName {
 			err = form.Refuse("no field has this name: the record id is Identity()")
 		}
 		if f.err == nil {
@@ -48,8 +45,8 @@ func Path(names ...string) FieldPath {
 }
 
 // Identity is the record id, which replies carry as `_id`. It can be selected, returned
-// by a write, used for the order and taken from a Result. The server has no filter on it
-// and no value of it for a function.
+// by an Insert, used for the order and taken from a Result. The server has no filter on it,
+// no value of it for a function, and does not return it from an Update or a Delete.
 func Identity() FieldPath { return FieldPath{identity: true} }
 
 func (f FieldPath) check() error {
@@ -97,7 +94,7 @@ func (f FieldPath) step() string { return form.FieldStep(f.tree()) }
 
 // Expression is for the packages of this module: the field as a value.
 func (f FieldPath) Expression() (form.Part, form.Kind) {
-	err := f.field("the record id is no value: the server gives it only to Select, OrderBy and Returning, and a Result has it")
+	err := f.field("the record id is no value: the server gives it only to Select, OrderBy and the Returning of an Insert, and a Result has it")
 	return form.Part{Tree: value.Object{{Name: "$ref", Value: f.tree()}}, Err: err}, form.Field
 }
 
@@ -128,14 +125,27 @@ func (f Filter) Condition() form.Part {
 
 // Format shows which condition it is, and none of its values.
 func (f Filter) Format(state fmt.State, _ rune) {
-	about := ""
-	if len(f.members) > 0 {
-		about, _ = f.members[0].Value.(string)
-	}
-	form.Show(state, "query.Filter", about)
+	form.Show(state, "query.Filter", f.name())
 }
 
-func (f FieldPath) filtered() error { return f.field("the server has no filter on the record id") }
+// name is the operator of the filter.
+func (f Filter) name() string {
+	if len(f.members) == 0 {
+		return ""
+	}
+	name, _ := f.members[0].Value.(string)
+	return name
+}
+
+// filtered is the check of a filter. The name `_id` gets the last word at once, because
+// Identity is no way out here.
+func (f FieldPath) filtered() error {
+	const why = "the server has no filter on the record id"
+	if len(f.names) > 0 && f.names[0] == form.IdentityName {
+		return form.Refuse(why)
+	}
+	return f.field(why)
+}
 
 // begin starts a filter on this field.
 func (f FieldPath) begin(op string) form.Object {
@@ -232,11 +242,16 @@ func (f FieldPath) Between(from, to any) Filter {
 
 // In asks for a field that is one of the values, in the sense of Eq; without values it
 // finds nothing. A slice is spread: In(ids...) for a []any, In(query.List(ids)...) for any
-// other one.
+// other one. Of a Result it takes a Column, not the whole.
+//
+// A list inside of the values is equal to nothing. One that is given here is refused, but
+// what a Param or a function stands for is not known before the server runs it: In(Param("ids"))
+// with a list in `ids` finds nothing.
 func (f FieldPath) In(values ...any) Filter { return f.among("in", values) }
 
 // NotIn asks for a field that is none of the values, or missing; without values it finds
-// every record. A slice is spread as in In.
+// every record. A slice is spread as in In. Beware of a Param with a list: it is equal to
+// nothing, so NotIn(Param("ids")) finds every record, in a Delete too.
 func (f FieldPath) NotIn(values ...any) Filter { return f.among("not_in", values) }
 
 // Contains asks for a list that holds the value, or for a text that has it as a part.
@@ -486,29 +501,25 @@ func (f Filter) listOf(op string) (list []any, ok bool) {
 	return list, ok
 }
 
-// readsRecord reports whether a value of the filter, and not only its left side, reads a
-// field.
-func readsRecord(filter any, depth int) bool {
+// fieldsAside finds the fields that the values of a filter read; what its operators ask
+// about is not among them.
+func fieldsAside(filter any, depth int, found func(target any)) {
+	if depth > maxDepth {
+		return
+	}
 	members, _ := filter.(value.Object)
 	for _, member := range members {
 		switch member.Name {
 		case "op", "field":
 		case "filter":
-			if depth > 0 && readsRecord(member.Value, depth-1) {
-				return true
-			}
+			fieldsAside(member.Value, depth+1, found)
 		case "filters":
 			list, _ := member.Value.([]any)
 			for _, inner := range list {
-				if depth > 0 && readsRecord(inner, depth-1) {
-					return true
-				}
+				fieldsAside(inner, depth+1, found)
 			}
 		default:
-			if form.ReadsRecord(member.Value) {
-				return true
-			}
+			form.Fields(member.Value, found)
 		}
 	}
-	return false
 }

@@ -42,6 +42,7 @@ var notBuilt = map[string]string{
 	"read literal list":                  "a list is equal to nothing on the server, so the builder refuses it",
 	"batch with sync indexes":            "without a transaction the option has no effect, so the builder refuses it",
 	"batch with async indexes":           "without a transaction the option has no effect, so the builder refuses it",
+	"read $query of everything":          "a whole result is equal to no value, so the builder refuses to compare with it",
 	"operation as it is written by hand": "it is no form of a builder",
 }
 

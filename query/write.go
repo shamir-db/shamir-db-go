@@ -33,7 +33,8 @@ type InsertOp struct {
 // records in a slice are given as Insert("users", records...).
 //
 // A FieldPath in a record can stand only in the arguments of a function, Fn: it reads a
-// field of the same new record.
+// field of the same new record. The record id, `_id`, is given by the server and refused as
+// a field here, in Update and in Upsert: leave it out of a record that came from a reply.
 func Insert[R Record](into string, records ...R) InsertOp {
 	op := InsertOp{records: make([]any, len(records))}
 	op.table = op.first.Table(into, "Insert")
@@ -41,7 +42,7 @@ func Insert[R Record](into string, records ...R) InsertOp {
 		op.first.Note(form.Refuse("there is no record to insert"), "Insert")
 	}
 	for i, record := range records {
-		part := form.Value(record, form.Stored)
+		part := form.Record(record)
 		op.first.Note(part.Err, form.Item("record", i))
 		op.records[i] = part.Tree
 	}
@@ -57,7 +58,7 @@ func (op InsertOp) Repo(name string) InsertOp {
 // Returning gives back only these fields of each new record. Without it, and without
 // fields, a record comes back whole.
 func (op InsertOp) Returning(fields ...FieldPath) InsertOp {
-	op.fields, op.returns = returned(&op.first, fields), true
+	op.fields, op.returns = returned(&op.first, fields, true), true
 	return op
 }
 
@@ -107,11 +108,14 @@ func (op InsertOp) Operation() form.Part {
 	return o.Part()
 }
 
-// returned are the fields that a write gives back.
-func returned(first *form.First, fields []FieldPath) []any {
+// returned are the fields that a write gives back. Only an insert has the record id.
+func returned(first *form.First, fields []FieldPath, isInsert bool) []any {
 	names := make([]any, len(fields))
 	for i, field := range fields {
 		name, err := field.single()
+		if field.identity && !isInsert {
+			err = form.Refuse("only Insert gives the record id back; here the server would leave it out: read it before")
+		}
 		first.Note(err, "Returning", field.step())
 		names[i] = name
 	}
@@ -170,7 +174,7 @@ func Update[C Change](name string, changes C, where Filter) UpdateOp {
 func UpdateAll[C Change](name string, changes C) UpdateOp {
 	var op UpdateOp
 	op.table = op.first.Table(name, "Update")
-	part := form.Value(changes, form.Stored)
+	part := form.Record(changes)
 	op.first.Note(part.Err, "changes")
 	op.changes = part.Tree
 	return op
@@ -183,12 +187,12 @@ func (op UpdateOp) Repo(name string) UpdateOp {
 }
 
 // Returning gives records back: which ones, and which of their fields. Without fields a
-// record comes back whole.
+// record comes back whole. The record id is not among them.
 func (op UpdateOp) Returning(mode ReturnMode, fields ...FieldPath) UpdateOp {
 	if mode == "" {
 		op.first.Note(form.Refuse("the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"), "Returning")
 	}
-	op.mode, op.fields = mode, returned(&op.first, fields)
+	op.mode, op.fields = mode, returned(&op.first, fields, false)
 	return op
 }
 
@@ -236,10 +240,10 @@ type UpsertOp struct {
 func Upsert[K, V Change](name string, key K, record V) UpsertOp {
 	var op UpsertOp
 	op.table = op.first.Table(name, "Upsert")
-	part := form.Value(key, form.Stored)
+	part := form.Record(key)
 	op.first.Note(part.Err, "key")
 	op.key = part.Tree
-	part = form.Value(record, form.Stored)
+	part = form.Record(record)
 	op.first.Note(part.Err, "record")
 	op.record = part.Tree
 	return op
@@ -294,9 +298,10 @@ func (op DeleteOp) Repo(name string) DeleteOp {
 	return op
 }
 
-// Returning gives the removed records back, whole or only these fields of them.
+// Returning gives the removed records back, whole or only these fields of them. The record
+// id is not among them.
 func (op DeleteOp) Returning(fields ...FieldPath) DeleteOp {
-	op.fields, op.returns = returned(&op.first, fields), true
+	op.fields, op.returns = returned(&op.first, fields, false), true
 	return op
 }
 

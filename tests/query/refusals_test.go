@@ -61,11 +61,14 @@ const (
 	noMap       = "a map is no value here: only a record that is written holds maps"
 	noCopy      = "a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result"
 	noIdentity  = "the server has no filter on the record id"
-	noDecimal   = `a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64`
+	noDecimal   = `a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64 if the field holds numbers`
 	noWide      = "an integer outside of int64 has no order here, because it is compared as text and finds no smaller number: compare with an int64 or a float64"
 	noList      = "a list is equal to nothing on the server: ask with In, ContainsAny or ContainsAll for its items"
 	ofRecordID  = "no field has this name: the record id is Identity()"
-	readsNoCol  = "a field is found only on the left side here, so a comparison with one finds nothing: compare the columns with values"
+	noPlain     = "the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`"
+	noReturn    = "only Insert gives the record id back; here the server would leave it out: read it before"
+	noID        = "the record id is given by the server and cannot be written or used as a key"
+	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
 	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
 	cursorTime  = "a cursor reads the moment in which it was opened, and the server refuses this"
 )
@@ -99,12 +102,12 @@ func TestRefusedValues(t *testing.T) {
 		{"stored infinity", inserted(float32(math.Inf(1))), body, notFinite},
 		{"stored set", inserted(value.Set{1}), body, "a request carries no sets: give a list"},
 		{"nil big integer", inserted((*big.Int)(nil)), body, "a nil *big.Int is no number"},
-		{"text that is not UTF-8", inserted("a\xff"), body, `the text "a\xff" is not valid UTF-8`},
-		{"decimal with an exponent", inserted(value.Decimal("1e5")), body, `"1e5" is not a decimal number: write its digits without an exponent`},
-		{"decimal of something else", inserted(value.Decimal("five")), body, `"five" is not a decimal number: write its digits without an exponent`},
-		{"json.Number that is none", inserted(json.Number("05")), body, `"05" is no number of JSON`},
-		{"json.Number of a word", inserted(json.Number("true")), body, `"true" is no number of 64 bits`},
-		{"json.Number that is too large", inserted(json.Number("1e999")), body, `"1e999" is no number of 64 bits`},
+		{"text that is not UTF-8", inserted("a\xff"), body, "the text is not valid UTF-8"},
+		{"decimal with an exponent", inserted(value.Decimal("1e5")), body, noPlain},
+		{"decimal of something else", inserted(value.Decimal("five")), body, noPlain},
+		{"json.Number that is none", inserted(json.Number("05")), body, "the text of the json.Number is no number of JSON"},
+		{"json.Number of a word", inserted(json.Number("true")), body, "the json.Number does not fit into 64 bits"},
+		{"json.Number that is too large", inserted(json.Number("1e999")), body, "the json.Number does not fit into 64 bits"},
 		{"mistake deep inside", inserted([]any{1, map[string]any{"at": struct{}{}}}), body + `: item 1: "at"`, noForm},
 		{"value deeper than any request", filtered(age.Eq(deep)), compared + strings.Repeat(": item 0", 257), "values are nested deeper than 256 levels"},
 		{"map that contains itself", inserted(own), body + strings.Repeat(`: "own"`, 256), "values are nested deeper than 256 levels"},
@@ -113,7 +116,7 @@ func TestRefusedValues(t *testing.T) {
 		{"field of the record in a list of a function", inserted(query.Fn("f", []any{age})), body, noCopy},
 		{"field of the record in a choice that is stored", inserted([]any{query.Cond(query.Literal(1).Eq(1), age, 1)}), body + ": item 0", noCopy},
 		{"record id as a value", filtered(age.Eq(query.Identity())), compared,
-			"the record id is no value: the server gives it only to Select, OrderBy and Returning, and a Result has it"},
+			"the record id is no value: the server gives it only to Select, OrderBy and the Returning of an Insert, and a Result has it"},
 		{"expression in the key of a page", in(users.After(query.Param("p"))), `operation "a": After: item 0`, "only data may stand here, not an expression"},
 		{"expression that nobody made", filtered(age.Eq(query.Expr{})), compared, "the expression is empty: a variable of the Go type query.Expr was never set"},
 		{"stored integer beyond 64 bits", inserted(power(64)), body, "an integer beyond 64 bits has no form on the wire"},
@@ -129,6 +132,18 @@ func TestRefusedComparisons(t *testing.T) {
 	spread := func(call string) string {
 		return "a list is equal to nothing: give its items, " + call + "(values...), or " + call + "(query.List(values)...) for a slice of another type"
 	}
+	notInGroup := func(field string) string {
+		return "a group has no " + field + " for a value: only a single name of GroupBy, or of a field that Select has as it is, is found there, no computed column"
+	}
+	keep := query.Result("keep")
+	kept := func(filter query.Filter, options ...query.AddOption) query.Request {
+		return of(query.NewBatch().
+			Add("keep", users.Select(name)).
+			Add("all", query.SubBatch(query.NewBatch().Add("inner", users))).
+			Add("turns", query.ForEach([]any{1}, "x", query.NewBatch().Add("inner", users))).
+			Add("a", query.Delete("sessions", filter), options...))
+	}
+	whole := func(call string) string { return `operation "a": where: field "age": ` + call }
 	decimal, wide, negative := value.Decimal("10"), uint64(math.MaxInt64)+1, new(big.Int).Neg(power(80))
 	rows := []refused{
 		{"In of a list", filtered(age.In([]any{1, 2})), at("In: value 0"), spread("In")},
@@ -148,13 +163,19 @@ func TestRefusedComparisons(t *testing.T) {
 		{"condition on a decimal", filtered(query.Param("x").Lt(decimal)), `operation "a": Where: Lt: right`, noDecimal},
 		{"filter on the record id", filtered(query.Identity().Ne("x")), `operation "a": Where: record id: Ne`, noIdentity},
 		{"computed record id", filtered(query.Identity().Computed("lower").Eq("x")), `operation "a": Where: record id: Computed`, noIdentity},
-		{"record id by its name", in(query.Delete("sessions", query.Field("_id").Ne("x"))), `operation "a": where: field "_id": Ne`, ofRecordID},
-		{"field inside of the record id", filtered(query.Path("_id", "x").Exists()), `operation "a": Where: field "_id"."x": Exists`, ofRecordID},
+		{"record id by its name", in(query.Delete("sessions", query.Field("_id").Ne("x"))), `operation "a": where: field "_id": Ne`, noIdentity},
+		{"field inside of the record id", filtered(query.Path("_id", "x").Exists()), `operation "a": Where: field "_id"."x": Exists`, noIdentity},
 		{"column of the record id by its name", in(users.Select(query.Field("_id"))), `operation "a": Select: column 0`, ofRecordID},
-		{"group compared with a column", in(users.GroupBy(age).Having(query.Field("spent").Gt(query.Field("cap")))), `operation "a": Having`, readsNoCol},
+		{"group compared with a computed column",
+			in(users.Select(query.Sum(age).As("spent"), query.Max(score).As("cap")).GroupBy(name).Having(query.Field("spent").Gt(query.Field("cap")))),
+			`operation "a": Having`, notInGroup(`field "cap"`)},
+		{"group compared with a renamed column", in(users.Select(name.As("who")).GroupBy(age).Having(age.Gt(query.Field("who")))), `operation "a": Having`, notInGroup(`field "who"`)},
+		{"group compared with a name that two have",
+			in(users.Select(name.As("who"), query.Sum(age).As("name")).GroupBy(age).Having(age.Gt(name))), `operation "a": Having`, notInGroup(`field "name"`)},
+		{"group compared with a field inside of another", in(users.GroupBy(city).Having(score.Gt(city))), `operation "a": Having`, notInGroup(`field "address"."city"`)},
 		{"group compared with a function of a field",
-			in(users.GroupBy(age).Having(query.Or(score.Eq(1), query.Not(score.In(1, query.Fn("f", name)))))), `operation "a": Having`, readsNoCol},
-		{"group compared with a choice by a field", in(users.GroupBy(age).Having(score.Eq(query.Cond(name.Exists(), 1, 2)))), `operation "a": Having`, readsNoCol},
+			in(users.GroupBy(age).Having(query.Or(score.Eq(1), query.Not(score.In(1, query.Fn("f", name)))))), `operation "a": Having`, notInGroup(`field "name"`)},
+		{"group compared with a choice by a field", in(users.GroupBy(age).Having(score.Eq(query.Cond(name.Exists(), 1, 2)))), `operation "a": Having`, notInGroup(`field "name"`)},
 		{"three numbers to add", filtered(age.Gt(query.Apply(query.OpAdd, 1, 2, 3))), at(`Gt: Apply "add"`), "the operator takes two arguments, not 3"},
 		{"two texts to trim", filtered(age.Ne(query.Apply(query.OpTrim, "a", "b"))), at(`Ne: Apply "trim"`), "the operator takes one argument, not 2"},
 		{"nothing to compare", filtered(age.Ne(query.Apply(query.OpLte))), at(`Ne: Apply "lte"`), "the operator takes two arguments, not 0"},
@@ -164,6 +185,30 @@ func TestRefusedComparisons(t *testing.T) {
 			"an integer outside of int64 is a text for the server, which cannot calculate with it: give a float64"},
 		{"decimal in an operator for an order", filtered(age.Eq(query.Apply(query.OpGt, age, decimal))), at(`Eq: Apply "gt": argument 1`), noDecimal},
 		{"list in an operator", filtered(age.Ne(query.Apply(query.OpConcat, "a", []any{"b"}))), at(`Ne: Apply "concat": argument 1`), "no operator takes a list"},
+		{"NotIn of a whole result", kept(age.NotIn(1, keep)), whole(`NotIn: value 1: Result "keep"`), noRows},
+		{"NotIn of a whole row", kept(age.NotIn(keep.First())), whole(`NotIn: value 0: Result "keep"`), noRows},
+		{"Ne of a whole result", kept(age.Ne(query.Result("@keep"))), whole(`Ne: Result "@keep"`), noRows},
+		{"Eq of all rows", kept(age.Eq(keep.Path("records[]"))), whole(`Eq: Result "keep"`), noRows},
+		{"Between of rows", kept(age.Between(1, keep)), whole(`Between: to: Result "keep"`), noRows},
+		{"computed rows", kept(age.Computed("lower").Ne(keep)), whole(`Computed: Result "keep"`), noRows},
+		{"condition on rows", kept(age.Eq(1), query.When(query.Not(keep.Column(name).Eq(keep)))), `operation "a": When: Eq: right: Result "keep"`, noRows},
+		{"operator on rows", kept(age.Ne(query.Apply(query.OpAdd, 1, keep))), whole(`Ne: Apply "add": argument 1: Result "keep"`), noRows},
+		{"rows in the condition of a choice", kept(age.Ne(query.Cond(query.Literal(1).Ne(keep), 1, 2))), whole(`Ne: Cond: condition: Ne: right: Result "keep"`), noRows},
+		{"rows of a nested batch", kept(age.Ne(query.Result("all").Path("inner"))), whole(`Ne: Result "all"`), noRows},
+		{"result of a nested batch", kept(age.Ne(query.Result("all"))), whole(`Ne: Result "all"`), noRows},
+		{"rows of a turn", kept(age.Ne(query.Result("turns").Path("[0].inner[2]"))), whole(`Ne: Result "turns"`), noRows},
+		{"rows in a condition on groups",
+			of(query.NewBatch().Add("keep", users).Add("a", users.GroupBy(age).Having(age.Ne(keep)))), `operation "a": Having: field "age": Ne: Result "keep"`, noRows},
+		{"rows in a stored choice",
+			of(query.NewBatch().Add("keep", users).Add("a", query.Insert("users", map[string]any{"$fn": 1, "x": []any{query.Cond(query.Literal(1).Eq(keep), 1, 2)}}))),
+			`operation "a": record 0: "x": item 0: Cond: condition: Eq: right: Result "keep"`, noRows},
+		{"rows in a column", of(query.NewBatch().Add("keep", users).Add("a", users.Select(query.Fn("f", query.Apply(query.OpEq, keep, 1))))),
+			`operation "a": Select: column 0: Fn "f": argument 0: Apply "eq": argument 0: Result "keep"`, noRows},
+		{"insert with a record id", in(query.Insert("users", ada, ordered("_id", "x"))), `operation "a": record 1: "_id"`, noID},
+		{"insert with a record id beside a word of the server", in(query.Insert("users", map[string]any{"_id": "x", "$fn": 1})), `operation "a": record 0: "_id"`, noID},
+		{"update of the record id", in(query.UpdateAll("users", ordered("_id", 1))), `operation "a": changes: "_id"`, noID},
+		{"upsert by the record id", in(query.Upsert("users", map[string]any{"_id": "x"}, ada)), `operation "a": key: "_id"`, noID},
+		{"upsert with a record id", in(query.Upsert("users", ada, map[string]any{"_id": "x"})), `operation "a": record: "_id"`, noID},
 		{"update without a condition", in(query.Update("users", ada, query.Filter{})), `operation "a": where`, noFilter},
 		{"subscription without its condition", in(query.Subscribe(query.Watch("t").Where())), `operation "a": Watch "t": Where`,
 			"there is no filter: leave the call out to watch every change"},
@@ -202,6 +247,7 @@ func TestRefusedReads(t *testing.T) {
 		{"query without a table", in(query.Query{}), from, "no table is named"},
 		{"repository without a name", in(users.Repo("")), `operation "a": Repo`, "a repository has no name"},
 		{"field without a name", filtered(query.Field("").Eq(1)), where + `field "": Eq`, "a field has no name"},
+		{"field whose name is not UTF-8", filtered(query.Field("\xff").Eq(1)), where + `field "\xff": Eq`, `the name "\xff" is not valid UTF-8`},
 		{"path of nothing", filtered(query.Path().Exists()), where + "field: Exists", "a path names at least one field"},
 		{"path with a gap", filtered(query.Path("address", "").Exists()), where + `field "address"."": Exists`, "a field has no name"},
 		{"field that nobody made", filtered(query.FieldPath{}.Exists()), where + "field: Exists", "the field is empty: a FieldPath is made by Field, Path or Identity"},
@@ -279,6 +325,8 @@ func TestRefusedWrites(t *testing.T) {
 		{"conflict of one field twice", in(insert.OnConflictSelect(name, name)), `operation "a": OnConflictSelect: field "name"`, "the field is given twice"},
 		{"path in the returned fields", in(insert.Returning(age, city)), `operation "a": Returning: field "address"."city"`,
 			"only a field of the record itself can stand here, not one inside of it"},
+		{"record id from an update", in(all.Returning(query.ReturnAll, name, query.Identity())), `operation "a": Returning: record id`, noReturn},
+		{"record id from a delete", in(query.DeleteAll("users").Returning(query.Identity())), `operation "a": Returning: record id`, noReturn},
 		{"field given twice", in(query.Insert("users", ordered("name", 1, "name", 2))), `operation "a": record 0: "name"`, "the member is given twice"},
 		{"update of nothing", in(query.UpdateAll("", record)), `operation "a": Update`, "a table has no name"},
 		{"update that nobody made", in(query.UpdateOp{}), `operation "a": Update`, "no table is named"},
@@ -349,7 +397,7 @@ func TestRefusedBatches(t *testing.T) {
 		{"result without an alias", of(two.Add("c", waitsFor(""))), compared + `: Result ""`, "the operation has no name"},
 		{"path that is broken off", of(two.Add("c", result(a.Path("[0")))), compared + `: Result "a"`, `the path is malformed at "[0"`},
 		{"path of nothing", of(two.Add("c", result(a.Path("")))), compared + `: Result "a"`, "the path is empty"},
-		{"path that is not UTF-8", of(two.Add("c", result(a.Path("\xff")))), compared + `: Result "a"`, `the text "\xff" is not valid UTF-8`},
+		{"path that is not UTF-8", of(two.Add("c", result(a.Path("\xff")))), compared + `: Result "a"`, "the text is not valid UTF-8"},
 		{"column that nobody made", of(two.Add("c", result(a.Column(query.FieldPath{})))), compared + `: Result "a"`,
 			"the field is empty: a FieldPath is made by Field, Path or Identity"},
 		{"column with a dot", of(two.Add("c", result(a.First().Field(query.Field("x.y"))))), compared + `: Result "a"`,
@@ -387,7 +435,7 @@ func TestRefusedBatches(t *testing.T) {
 		{"last branch with a condition", of(two.Switch([]query.Branch{{Alias: "c", If: age.Eq(1), Op: users}}, query.Branch{Alias: "d", If: age.Eq(2), Op: users})),
 			`Switch: operation "d"`, "the last branch has no condition"},
 		{"name that is empty", of(two.Name("")), "Name", "the batch has no name"},
-		{"id that is not UTF-8", of(two.TextID("\xff")), "TextID", `the text "\xff" is not valid UTF-8`},
+		{"id that is not UTF-8", of(two.TextID("\xff")), "TextID", "the text is not valid UTF-8"},
 		{"isolation of nothing", of(two.Isolation("")), "Isolation", "the level is empty"},
 		{"isolation nobody knows", of(two.Isolation("none")), "Isolation", `"none" is not one of snapshot, serializable, pessimistic`},
 		{"durability of nothing", of(two.Durability("")), "Durability", "the level is empty"},
@@ -410,8 +458,31 @@ func TestRefusedRequests(t *testing.T) {
 			`there is no binding "x" here`},
 		{"request that nobody made", query.Request{}, "", "the request is empty: a variable of the type Request was never set"},
 	})
-	if lowered, err := form.Lower(5); lowered != nil || err == nil || err.Error() != "query: a value of the Go type int is no request" {
+	if lowered, err := form.Lower(5); lowered != nil || err == nil || err.Error() != "a value of the Go type int is no request" {
 		t.Errorf("a number as a request: got %v, %v", lowered, err)
+	}
+}
+
+// A value may be a secret, so no mistake shows it.
+func TestMistakesShowNoValue(t *testing.T) {
+	const secret = "hunter2"
+	field := query.Field("password")
+	for name, request := range map[string]query.Request{
+		"text":            in(query.Insert("users", map[string]any{"password": secret + "\xff"})),
+		"decimal":         in(query.Insert("users", map[string]any{"password": value.Decimal(secret)})),
+		"json.Number":     in(query.Insert("users", map[string]any{"password": json.Number(secret)})),
+		"compared":        filtered(field.Eq(secret + "\xff")),
+		"pattern":         filtered(field.Like(secret + "\xff")),
+		"list":            filtered(field.NotIn([]string{secret})),
+		"order":           filtered(field.Gt(value.Decimal("1234567"))),
+		"argument":        in(query.Call("login", secret, value.Decimal(secret))),
+		"nothing here":    in(query.Call("login", secret, query.Param("nobody"))),
+		"stored too long": in(query.Insert("users", map[string]any{"password": []any{secret, power(80)}})),
+	} {
+		_, err := request.Named()
+		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "1234567") {
+			t.Errorf("%s: got %v", name, err)
+		}
 	}
 }
 

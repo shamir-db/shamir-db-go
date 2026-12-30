@@ -278,7 +278,7 @@ func TestTagsThatAreWrong(t *testing.T) {
 	for text, words := range map[string]string{
 		`{"$i64": 5}`:                      "$i64 takes a text, not a number",
 		`{"$bin": null}`:                   "$bin takes a text, not null",
-		`{"$i64": "05"}`:                   `"05" is not a decimal integer`,
+		`{"$i64": "05"}`:                   `the text of $i64 is not a decimal integer`,
 		`{"$i64": "-0"}`:                   "decimal integer",
 		`{"$i64": "+5"}`:                   "decimal integer",
 		`{"$i64": "5.0"}`:                  "decimal integer",

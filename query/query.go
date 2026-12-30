@@ -26,8 +26,11 @@
 //
 //	query: operation "adults": Where: field "age": Gte: a value of the Go type time.Time has no form in a request
 //
-// A word with a capital letter is the call of that name, one without is a parameter. How
-// a value is printed with %v shows what it is and never the values in it.
+// A word with a capital letter is the call of that name, one without is a parameter.
+//
+// Neither an error nor a printed builder shows a value of the caller, because it may be a
+// secret. Printing has one limit, which is that of package fmt: a struct of the program that
+// has a builder in a field without a capital letter is printed with everything in it.
 //
 // # Values and expressions
 //
@@ -172,16 +175,47 @@ func (q Query) GroupBy(fields ...FieldPath) Query {
 }
 
 // Having adds conditions on the groups. A single name is a column of Select: its alias,
-// or `sum_total` for Sum(Field("total")) and `count` for CountAll. A column is compared
-// with values, not with another column or field.
+// or `sum_total` for Sum(Field("total")) and `count` for CountAll.
+//
+// In a value, on the right side or in a function, a field is one of the group: a single name
+// that GroupBy has, or that Select has as a plain field. The server does not find a computed
+// column there, so one is refused.
 func (q Query) Having(filters ...Filter) Query {
 	q.having = joinedAll(&q.first, q.having, filters, "Having")
-	for _, filter := range filters {
-		if readsRecord(filter.members, maxDepth) {
-			q.first.Note(form.Refuse("a field is found only on the left side here, so a comparison with one finds nothing: compare the columns with values"), "Having")
+	return q
+}
+
+// checkHaving refuses a field in the values of Having that no group has.
+func (q Query) checkHaving() error {
+	// A group has its keys and the plainly selected fields under their last names. A column
+	// that has such a name and is something else would be taken for the wrong one.
+	inGroup, taken := map[any]bool{}, map[any]bool{}
+	last := func(path any) any {
+		names, _ := path.([]any)
+		if len(names) == 0 {
+			return nil
+		}
+		return names[len(names)-1]
+	}
+	for _, key := range q.groups {
+		inGroup[last(key)] = true
+	}
+	for _, column := range q.columns {
+		path, _ := tree.Get(column, "path")
+		name := last(path)
+		inGroup[name] = true
+		if alias, renamed := tree.Get(column, "alias"); renamed && alias != name {
+			taken[alias] = true
 		}
 	}
-	return q
+	var err error
+	fieldsAside(q.having.members, 0, func(target any) {
+		names, _ := target.([]any)
+		if err == nil && (len(names) != 1 || !inGroup[names[0]] || taken[names[0]]) {
+			err = form.Refuse("a group has no %s for a value: only a single name of GroupBy, or of a field that Select has as it is, is found there, no computed column", form.FieldStep(target))
+		}
+	})
+	return err
 }
 
 // maxDepth ends a walk into a tree that is refused for its depth anyway.
@@ -474,6 +508,7 @@ func (q Query) Operation() form.Part {
 		group.Set("fields", q.groups)
 		if q.having != nil {
 			group.Put("having", q.having.Condition())
+			o.Fail(form.In(q.checkHaving(), "Having"))
 		}
 		o.Put("group_by", group.Part())
 	case q.having != nil:

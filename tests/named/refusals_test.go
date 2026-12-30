@@ -180,7 +180,7 @@ func TestRefusedOperations(t *testing.T) {
 		// An operand: it runs, so the operation it names has to exist.
 		{`{"update": "t", "set": {"x": {"$query": "adults", "path": "[0].name"}}}`, ".set.x.$query", `no operation "adults"`},
 		{`{"update": "t", "set": {"x": {"$fn": "x", "note": 1}}}`, ".set.x.note", `takes no such member; stored data with this key is written {"$map": ...}`},
-		{`{"from": "t", "pagination": {"mode": "After", "key": [1], "after_id": ""}}`, ".pagination.after_id", `"" is not a record id`},
+		{`{"from": "t", "pagination": {"mode": "After", "key": [1], "after_id": ""}}`, ".pagination.after_id", "the text is not a record id"},
 		{`{"from": "t", "pagination": {"mode": "After", "key": [1], "after_id": "8DfbjXLth7APvt3qQPgt0"}}`, ".pagination.after_id", "is not a record id"},
 		{`{"drop_index": "i", "table": "t", "request_id": "8Dfb"}`, ".request_id", "is not a record id"},
 		{`{"from": "t", "group_by": {"fields": [["a"]], "output_slots": [1]}}`, ".group_by.output_slots", "does not carry"},

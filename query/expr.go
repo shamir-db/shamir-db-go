@@ -150,6 +150,9 @@ type Choice struct {
 	Then any
 }
 
+// Format shows which condition it is, and not the value.
+func (c Choice) Format(state fmt.State, _ rune) { form.Show(state, "query.Choice", c.If.name()) }
+
 // Choose is the value of the first choice whose filter holds, or the last value when
 // none does.
 func Choose(choices []Choice, otherwise any) Expr {
@@ -248,7 +251,8 @@ func (e Expr) Lt(other any) Filter { return e.compare("lt", other) }
 func (e Expr) Lte(other any) Filter { return e.compare("lte", other) }
 
 // ResultRef is the result of another operation of the same batch. Where a value is given
-// it stands for the whole result.
+// it stands for the whole result, as ForEach, Bind, Call and Fn take it. A comparison takes
+// a part of it, a Column, the Count or a Field of a row, because rows are equal to no value.
 type ResultRef struct {
 	alias string
 }
@@ -310,7 +314,7 @@ func (r ResultRef) inside(path string, field FieldPath) Expr {
 		return r.refuse(err)
 	}
 	if field.identity {
-		return r.at(path + "." + identityName)
+		return r.at(path + "." + form.IdentityName)
 	}
 	for _, name := range field.names {
 		if strings.ContainsAny(name, ".[]") {
@@ -322,7 +326,7 @@ func (r ResultRef) inside(path string, field FieldPath) Expr {
 }
 
 // RowRef is one row of the result of another operation. Where a value is given it stands
-// for the whole row.
+// for the whole row, see ResultRef.
 type RowRef struct {
 	result ResultRef
 	index  uint64
