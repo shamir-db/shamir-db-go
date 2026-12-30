@@ -191,6 +191,22 @@ func (o *Opened) Refusal() *Refusal {
 	return &Refusal{Fault: fault, Message: messageOf(fault), Outcome: o.refused.outcome, Retryable: o.refused.retryable}
 }
 
+// Page tells the number of the cursor of a page, and whether the server has more pages. It needs
+// no names, and is false for every other reply.
+func (o *Opened) Page() (cursor uint64, more bool) {
+	t, err := load()
+	if err != nil {
+		return 0, false
+	}
+	number, payload := variantOf(o.tree)
+	if number != t.num.cursorPage {
+		return 0, false
+	}
+	cursor, _ = memberOf(payload, t.num.pageCursor).(uint64)
+	more, _ = memberOf(payload, t.num.pageMore).(bool)
+	return cursor, more
+}
+
 // CursorClosed is the body of the reply to `cancel_cursor`. The server gives it also for a
 // cursor that it does not know.
 func CursorClosed(id uint64) ([]byte, error) {

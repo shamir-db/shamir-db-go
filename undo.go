@@ -72,6 +72,16 @@ func (c *Client) undo(ctx context.Context, l *link.Link, request *named.Request,
 	return nil
 }
 
+// late names a reply that nobody waits for any more. It asks the server for no names: whoever
+// calls it may keep Close waiting.
+func (s sent) late(reply []byte) (*naming.Reply, error) {
+	opened, err := s.plan.Open(reply)
+	if err != nil {
+		return nil, err
+	}
+	return opened.Named(s.scope, naming.Values, true)
+}
+
 // isUnanswered reports whether the server may still work on a request.
 func isUnanswered(err error) bool {
 	var request *link.RequestError

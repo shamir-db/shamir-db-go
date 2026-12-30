@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -83,7 +85,8 @@ type Commit struct {
 	Repo string
 	// Version is that of the repository after it. Each is greater than the one before.
 	Version uint64
-	// Transaction is its number, see Tx.ID.
+	// Transaction is its number, see Tx.ID. It is 0 for a write that belongs to no
+	// transaction.
 	Transaction uint64
 	// Actor has written it.
 	Actor Actor
@@ -106,8 +109,10 @@ type Gap struct {
 	// At is a version in the gap, nil when the server does not name one. For a subscription
 	// that has met purged history it is the last one that is missing.
 	At *uint64
-	// VisibleThrough is the version that new readers saw when the gap was met, nil when the
-	// server does not say it. A program that reads its tables anew goes on after it.
+	// VisibleThrough is the version that new readers saw when the gap was met: a program that
+	// reads its tables anew after that goes on from it. It may be nil, for a subscription always:
+	// then ask Client.ChangesSince once more, and before the tables are read, because what is
+	// written between would be missing.
 	VisibleThrough *uint64
 }
 
@@ -140,18 +145,27 @@ type Journal struct {
 	settings changesSettings
 	// reading: a loop is at work. The rest is for it.
 	reading atomic.Bool
-	// waiting are commits of the last page that no loop has finished with.
+	// waiting are commits of the last page that no loop has got yet.
 	waiting []Commit
-	// asked is the version of the last commit that was read from the server.
+	// asked is the version of the last commit that was read from the server. read says that
+	// there was one.
 	asked uint64
+	read  bool
+	// instance is the repository that has answered before, by its incarnation.
+	instance [16]byte
 
-	// position is the version of the last commit that a loop has finished with.
+	// position is the version of the last commit that a loop has got.
 	position atomic.Uint64
 }
 
 // ChangesSince reads the journal of a repository after a version: 0 is the beginning, and
 // Journal.Position or Commit.Version what a program has remembered. The user has to be an
 // administrator, or have the right to it.
+//
+// A version belongs to one instance of the repository. When that is dropped and made again, its
+// versions begin anew, and a version that a program has stored before leads to nothing, or into
+// the middle of the new one. While a Journal lives it notices that, see Commits; a stored version
+// it can not check. Whoever drops a repository tells those who follow it.
 //
 //	journal := client.ChangesSince("app", position)
 //	for commit, err := range journal.Commits(ctx) {
@@ -162,7 +176,7 @@ type Journal struct {
 //		position = commit.Version
 //	}
 func (c *Client) ChangesSince(db string, version uint64, options ...ChangesOption) *Journal {
-	j := &Journal{client: c, db: db, asked: version}
+	j := &Journal{client: c, db: db, asked: version, settings: changesSettings{repo: "main"}}
 	for _, option := range options {
 		if option != nil {
 			option(&j.settings)
@@ -172,19 +186,27 @@ func (c *Client) ChangesSince(db string, version uint64, options ...ChangesOptio
 	return j
 }
 
-// Position is the version to go on from: that of the last commit after which the loop asked
-// for the next one. A commit at which the loop was left is given again.
+// Position is the version to go on from: that of the last commit that a loop has got. A commit
+// at which the loop was left counts as handled, like in Subscription.Events, and is not given
+// again; a program that has failed with it goes on from its own memory of the one before.
 func (j *Journal) Position() uint64 { return j.position.Load() }
 
-// Commits gives the commits up to the present end of the journal. A later loop goes on from
-// Position; so a program that follows the journal asks again after a while, or uses
-// Client.Subscribe with query.SubscribeOp.FromVersion(Position()+1).
+// Commits gives the commits up to the present end of the journal, each of them whole and once.
+// A later loop goes on after Position, also when this one was left; so a program that follows
+// the journal asks again after a while, or uses Client.Subscribe with
+// query.SubscribeOp.FromVersion(Position()+1).
 //
 // The end is where the journal has no more commit now. One that was just acknowledged may come
 // a moment later.
 //
-// An error ends the loop. ErrJournalGap says that the journal does not have all changes after
-// the position: read the tables anew and go on from Error.Gap.VisibleThrough.
+// An error ends the loop:
+//
+//	ErrJournalGap          the journal does not have all changes after the position: read the
+//	                       tables anew and go on from Error.Gap.VisibleThrough
+//	ErrRepositoryReplaced  the repository is another one now, and the position means nothing
+//	                       there: read the tables anew, and the journal from its beginning
+//
+// After another one, such as ErrConnection, a later loop goes on.
 func (j *Journal) Commits(ctx context.Context) iter.Seq2[Commit, error] {
 	return func(yield func(Commit, error) bool) {
 		if !j.reading.CompareAndSwap(false, true) {
@@ -195,52 +217,52 @@ func (j *Journal) Commits(ctx context.Context) iter.Seq2[Commit, error] {
 		for {
 			if len(j.waiting) == 0 {
 				var err error
-				if j.waiting, err = j.read(ctx); err != nil {
+				if j.waiting, err = j.next(ctx); err != nil {
 					yield(Commit{}, err)
 					return
 				}
 				if len(j.waiting) == 0 {
 					return
 				}
-				j.asked = j.waiting[len(j.waiting)-1].Version
+				j.asked, j.read = j.waiting[len(j.waiting)-1].Version, true
 			}
-			if !yield(j.waiting[0], nil) {
-				return
-			}
-			j.position.Store(j.waiting[0].Version)
+			commit := j.waiting[0]
 			j.waiting[0] = Commit{}
 			j.waiting = j.waiting[1:]
+			j.position.Store(commit.Version)
+			if !yield(commit, nil) {
+				return
+			}
 		}
 	}
 }
 
-// read gets the page after the last one. A page that is not full may still have others behind
+// next gets the page after the last one. A page that is not full may still have others behind
 // it; only an empty one is the end.
-func (j *Journal) read(ctx context.Context) ([]Commit, error) {
-	op := ddl.ChangesSince(j.asked)
-	if j.settings.repo != "" {
-		op = op.Repo(j.settings.repo)
-	}
-	if j.settings.page != 0 {
-		op = op.Limit(j.settings.page)
-	}
-	if j.settings.incarnations {
-		op = op.Incarnations()
-	}
-	result, err := j.client.Run(ctx, j.db, op)
+func (j *Journal) next(ctx context.Context) ([]Commit, error) {
+	page, err := j.page(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if result.Receipt == nil {
-		return nil, &Error{Code: ErrProtocol, Message: "the server has answered without a page of the journal", Outcome: NotApplied}
+	at, through := page["gap_at"], page["visible_through"]
+	if at != nil && through == nil {
+		// The server has only just begun to work with the repository, and knows it now.
+		if page, err = j.page(ctx); err != nil {
+			return nil, err
+		}
+		at, through = page["gap_at"], page["visible_through"]
 	}
-	if at := result.Receipt["gap_at"]; at != nil {
+	if j.read && through != nil && unsigned(through) < j.asked {
+		// It never goes back in the same repository.
+		return nil, j.replaced("its server has lost the last commits")
+	}
+	if at != nil {
 		// Commits may stand beside it, from before and behind the gap. They would hide it.
-		gap := &Gap{At: optional(at), VisibleThrough: optional(result.Receipt["visible_through"])}
+		gap := &Gap{At: optional(at), VisibleThrough: optional(through)}
 		return nil, &Error{Code: ErrJournalGap, Outcome: NotApplied, Gap: gap, Message: fmt.Sprintf("the journal does not have all changes after the version %d, "+
 			"changes at %d are missing: read the tables anew", j.asked, *gap.At)}
 	}
-	events, _ := result.Receipt["events"].([]any)
+	events, _ := page["events"].([]any)
 	commits := make([]Commit, len(events))
 	last := j.asked
 	for i, event := range events {
@@ -252,6 +274,45 @@ func (j *Journal) read(ctx context.Context) ([]Commit, error) {
 		last = commits[i].Version
 	}
 	return commits, nil
+}
+
+func (j *Journal) replaced(or string) *Error {
+	return &Error{Code: ErrRepositoryReplaced, Outcome: NotApplied, Message: fmt.Sprintf("the repository is another one than that in which this journal has come to the version %d: "+
+		"it was dropped and made again, or %s", j.asked, or)}
+}
+
+// page asks for the commits after the last one.
+func (j *Journal) page(ctx context.Context) (map[string]any, error) {
+	repo := j.settings.repo
+	op := ddl.ChangesSince(j.asked).Repo(repo)
+	if j.settings.page != 0 {
+		op = op.Limit(j.settings.page)
+	}
+	if j.settings.incarnations {
+		op = op.Incarnations()
+	}
+	lowered, err := lower(query.ExecuteRequest(j.db, query.NewBatch().Add(alone, op)))
+	if err != nil {
+		return nil, err
+	}
+	got, err := j.client.run(ctx, lowered, naming.Values)
+	if err != nil {
+		return nil, err
+	}
+	result := replyOf(got.reply, lowered, got.scope).Results.Get(alone)
+	if result == nil || result.Receipt == nil {
+		return nil, &Error{Code: ErrProtocol, Message: "the server has answered without a page of the journal", Outcome: NotApplied}
+	}
+	// The server reads the journal of the instance that the request has declared, or refuses.
+	switch instance := got.scope.Names()[repo].Incarnation; {
+	case instance == [16]byte{}:
+		// The client may not read its names, and the server has answered all the same.
+	case j.instance == [16]byte{}:
+		j.instance = instance
+	case instance != j.instance:
+		return nil, j.replaced("its field names were made anew")
+	}
+	return result.Receipt, nil
 }
 
 func commitOf(members map[string]any) Commit {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
@@ -76,15 +77,15 @@ func txSettingsOf(options []TxOption) (txSettings, error) {
 }
 
 // Tx is an open transaction: its batches see what the ones before have written, others see
-// nothing of it until Commit, and then all of it. Its requests run one after another, so
-// several goroutines may use it.
+// nothing of it until Commit, and then all of it. Its batches and the commit run one after
+// another, so several goroutines may use it.
 //
 // It lives on the connection it was opened on. When that breaks, every call says that the
-// transaction is gone, and nothing of it is in effect. The server ends it too when it gets no
-// request for 30 seconds or when it is 5 minutes old, and after a batch that takes too long.
+// transaction is gone. The server ends it too when it gets no request for 30 seconds or when it
+// is 5 minutes old, and after a batch that is cancelled or goes beyond a limit.
 //
 // Administrative operations of its batches, such as ddl.CreateTable, take effect at once and
-// are not undone.
+// are not undone. Where it says here that nothing is in effect, they are left out.
 type Tx struct {
 	client *Client
 	db     string
@@ -93,11 +94,13 @@ type Tx struct {
 	id, snapshot uint64
 	link         *link.Link
 	session      uint64
-	// release lets the next transaction of the session begin.
-	release func()
+	// at is its place among the transactions of the session.
+	at *place
 
-	// turn has room for one, who works with the transaction and may use the rest.
+	// turn has room for one: whoever has a batch or the commit at work.
 	turn chan struct{}
+
+	mu sync.Mutex
 	// state says what is still possible, and why the reason for less than all.
 	state txState
 	why   string
@@ -107,9 +110,10 @@ type Tx struct {
 	administers bool
 	// conflict is the error after which all of it can be done again.
 	conflict *Error
-	// unanswered: the server may still open the transaction, although nobody waits for it.
-	// missed: the link has ended before it was asked.
-	unanswered, missed bool
+	// begun is zero until the server has opened it, used is when the last request was over, and
+	// working counts those that are not.
+	begun, used time.Time
+	working     int
 }
 
 type txState uint8
@@ -118,21 +122,27 @@ const (
 	txOpen txState = iota
 	// txBroken: only a rollback is left.
 	txBroken
+	// txCommitting: the commit decides, whatever else is asked for.
+	txCommitting
 	txOver
 )
 
+// Reasons why a transaction is over or broken. What is left of it stands behind them, see
+// Tx.reason.
 const (
-	whyGone = "the connection is lost on which the transaction was opened, and the transaction with it: " +
-		"nothing of it is in effect, begin again"
+	whyGone  = "the connection is lost on which the transaction was opened, and the transaction with it"
 	whyEnded = "the server has ended the transaction before its commit: it had no request for too long, was too old, " +
-		"or an earlier batch was cancelled or went beyond a limit; nothing of it is in effect, begin again"
-	whyElsewhere = "a batch has used another repository than that of the transaction, so the server has ended it: " +
-		"nothing of it is in effect, and TxRepo chooses the repository"
+		"or an earlier batch was cancelled or went beyond a limit"
+	whyForgotten = "the transaction had no request for 30 seconds or was 5 minutes old, which is when the server ends it, " +
+		"and another one of this client has taken its place"
+	whyElsewhere = "a batch has used another repository than that of the transaction, which TxRepo chooses, " +
+		"so the server has ended it"
+	whyRolledBack = "the transaction was rolled back before"
+	whyAborted    = "the transaction was not committed, and it is over"
 	whyUnanswered = "a batch of the transaction has no answer, so nobody knows what the transaction has written: " +
 		"only a rollback is left"
 	whyUnknown   = "the commit of the transaction has no answer: nobody knows whether it is in effect"
 	whyCommitted = "the transaction was committed before"
-	whyAborted   = "the transaction was not committed, and it is over"
 )
 
 // Begin opens a transaction. Every one ends with Commit or Rollback:
@@ -144,8 +154,10 @@ const (
 //	defer tx.Rollback(ctx) // does nothing after Commit
 //
 // The server allows one open transaction for each session, which is one Client. Begin waits
-// until the one before has ended, at most as long as ctx or Limits.Request allows. For
-// transactions at the same time open several clients, and never begin one inside another.
+// until the one before has ended, at most as long as ctx or Limits.Request allows. One that
+// nobody has used for 30 seconds, or that is 5 minutes old, is given up for it: the server ends
+// those. For transactions at the same time open several clients, and never begin one inside
+// another.
 func (c *Client) Begin(ctx context.Context, db string, options ...TxOption) (*Tx, error) {
 	settings, err := txSettingsOf(options)
 	if err != nil {
@@ -171,50 +183,75 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 	}
 	ctx, cancel := c.bounded(ctx, lowered)
 	defer cancel()
-	for {
-		tx := &Tx{client: c, db: db, wait: settings.wait, turn: make(chan struct{}, 1), release: func() {}}
-		got, err := c.runBy(ctx, lowered, naming.Values, tx.open)
-		if tx.missed {
-			// The link has ended while the transaction of somebody else was on it.
-			continue
-		}
+	tx := &Tx{client: c, db: db, wait: settings.wait, turn: make(chan struct{}, 1)}
+	o := &opening{tx: tx}
+	for try := 0; ; {
+		o.missed, o.unanswered = false, false
+		got, err := c.runBy(ctx, lowered, naming.Values, o.send)
 		if err == nil && got.reply.Kind != "tx_opened" {
 			err = &Error{Code: ErrProtocol, Message: "the server has answered with a " + got.reply.Kind + " and no transaction", Outcome: NotApplied}
 		}
-		if err != nil {
-			if !tx.unanswered {
-				tx.release()
-			}
-			return nil, storesNothing(err)
+		if err == nil {
+			tx.opened(unsigned(got.reply.Get("tx_handle")), unsigned(got.reply.Get("snapshot_version")))
+			return tx, nil
 		}
-		tx.id, tx.snapshot = unsigned(got.reply.Get("tx_handle")), unsigned(got.reply.Get("snapshot_version"))
-		c.transactions.begun(tx)
-		return tx, nil
+		if o.missed {
+			// The link has ended while the transaction of somebody else was on it.
+			continue
+		}
+		if errors.Is(err, codeAlreadyOpen) && c.transactions.isUnheard(tx.session) {
+			// The server has opened one, and nobody has heard of it. It ends that by itself.
+			ended := pause(ctx, try)
+			if ended == nil {
+				try++
+				continue
+			}
+			err = &Error{Code: ErrCanceled, Outcome: NotApplied, Err: ended, Message: "the server still has a transaction of this session " +
+				"whose opening had no answer: it ends it after 30 seconds"}
+		}
+		if !o.unanswered {
+			tx.at.give(tx)
+		}
+		return nil, storesNothing(err)
 	}
 }
 
-// open asks for the transaction as soon as the session has no other one.
-func (tx *Tx) open(ctx context.Context, s sent, body []byte) ([]byte, error) {
-	c := tx.client
-	// After another try.
-	tx.release()
-	tx.missed = false
-	place := c.transactions.place(s.link)
-	select {
-	case place <- struct{}{}:
-	case <-s.link.Over():
+// codeAlreadyOpen: the session has an open transaction.
+const codeAlreadyOpen Code = "tx_already_open"
+
+// opening asks the server for a transaction.
+type opening struct {
+	tx *Tx
+	// missed: the link has ended before the server was asked.
+	missed bool
+	// unanswered: the server may still open it, although nobody waits for it.
+	unanswered bool
+}
+
+// send asks as soon as the session has no other transaction.
+func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error) {
+	tx, c := o.tx, o.tx.client
+	o.missed = false
+	if tx.link != s.link {
+		tx.at.give(tx)
+		tx.at, tx.link, tx.session = c.transactions.place(s.link), s.link, s.session
+	}
+	forgotten, err := tx.at.take(ctx, s.link.Over(), tx)
+	switch {
+	case errors.Is(err, errOver):
 		clear(body)
-		tx.missed = true
+		o.missed = true
 		return nil, &link.RequestError{Outcome: link.NotApplied, Err: s.link.Err()}
-	case <-ctx.Done():
+	case err != nil:
 		clear(body)
 		return nil, &Error{Code: ErrCanceled, Message: "another transaction of this client is still open, and the server allows one at a time: " +
-			"end it with Commit or Rollback, or open a second client", Outcome: NotApplied, Err: ctx.Err()}
+			"end it with Commit or Rollback, or open a second client", Outcome: NotApplied, Err: err}
 	}
-	release := sync.OnceFunc(func() { <-place })
-	tx.link, tx.session, tx.release = s.link, s.session, release
+	if forgotten != nil {
+		c.transactions.abandon(forgotten)
+	}
 	if lost := c.transactions.lost(s); lost != nil {
-		// An earlier one is still open there, and nobody has it any more.
+		// An earlier one may still be open there, and nobody has it any more.
 		var failure *Error
 		if err := c.undo(ctx, s.link, lost.rollback(), nil); errors.As(err, &failure) && failure.Fault == nil {
 			clear(body)
@@ -222,16 +259,35 @@ func (tx *Tx) open(ctx context.Context, s sent, body []byte) ([]byte, error) {
 		}
 		c.transactions.ended(lost)
 	}
+	var answered atomic.Bool
 	reply, err := c.exchange.DoLate(ctx, s.link, body, func(reply []byte) {
 		// Nobody waits for the transaction any more.
-		defer release()
-		if opened, err := c.name(context.Background(), reply, s, naming.Values); err == nil && opened.Refusal == nil {
-			late := &Tx{db: tx.db, id: unsigned(opened.Get("tx_handle"))}
-			_ = c.undo(context.Background(), s.link, late.rollback(), nil)
+		defer tx.at.give(tx)
+		if opened, err := s.late(reply); err == nil && opened.Refusal == nil {
+			unwanted := &Tx{db: tx.db, id: unsigned(opened.Get("tx_handle"))}
+			_ = c.undo(context.Background(), s.link, unwanted.rollback(), nil)
 		}
+		answered.Store(true)
+		c.transactions.heard(s.session)
 	})
-	tx.unanswered = isUnanswered(err)
+	if o.unanswered = isUnanswered(err); o.unanswered {
+		c.transactions.unheardIn(s.session)
+		if answered.Load() {
+			// The answer was faster.
+			c.transactions.heard(s.session)
+		}
+	}
 	return reply, err
+}
+
+// opened: the server has opened the transaction.
+func (tx *Tx) opened(id, snapshot uint64) {
+	tx.id, tx.snapshot = id, snapshot
+	tx.mu.Lock()
+	tx.begun = time.Now()
+	tx.used = tx.begun
+	tx.mu.Unlock()
+	tx.client.transactions.begun(tx)
 }
 
 // ID is the number that the server has given the transaction. Commit.Transaction of the
@@ -245,9 +301,13 @@ func (tx *Tx) SnapshotVersion() uint64 { return tx.snapshot }
 // is not Transactional by itself; what is said for the whole is an option of Begin.
 //
 // A batch that the server refuses leaves the transaction open when it had written nothing
-// yet; else every later call is ErrTransactionRollbackOnly. The same holds for a batch without
-// an answer, because its ctx has ended. Its outcome is NotApplied all the same: the client
-// does not commit such a transaction.
+// yet; else every later call is ErrTransactionRollbackOnly, and ErrTransactionNotFound when the
+// server has ended the transaction for it: after a timeout, a cancelled batch, or a limit that
+// was passed.
+//
+// A batch without an answer, because its ctx has ended, leaves ErrTransactionRollbackOnly too,
+// unless it only reads. Its outcome is NotApplied all the same: the client does not commit such
+// a transaction.
 func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) {
 	lowered, err := tx.batch(batch)
 	if err != nil {
@@ -257,7 +317,7 @@ func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) 
 		return nil, err
 	}
 	defer tx.leave()
-	if failure := tx.refusal(); failure != nil {
+	if failure := tx.start(txOpen); failure != nil {
 		return nil, failure
 	}
 	effects := outcome.Of(lowered)
@@ -271,7 +331,7 @@ func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) 
 	if err != nil {
 		return nil, tx.failed(err, effects)
 	}
-	tx.administers = tx.administers || effects.Administers()
+	tx.succeeded(effects)
 	reply := replyOf(got.reply, lowered, got.scope)
 	if reply.Results == nil {
 		return nil, &Error{Code: ErrProtocol, Message: "the reply is a " + reply.Kind + " and no batch", Outcome: Applied}
@@ -346,10 +406,7 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 		return nil, err
 	}
 	defer tx.leave()
-	if failure := tx.refusal(); failure != nil {
-		if tx.state == txOver {
-			failure.Outcome = tx.left
-		}
+	if failure := tx.start(txCommitting); failure != nil {
 		return nil, failure
 	}
 	got, err := tx.client.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
@@ -364,10 +421,13 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 	}
 	members, isCommit := got.reply.Get("transaction").(map[string]any)
 	if !isCommit {
-		tx.finish(OutcomeUnknown, whyUnknown)
-		return nil, &Error{Code: ErrProtocol, Message: "the server has answered the commit with a " + got.reply.Kind, Outcome: OutcomeUnknown}
+		err = &Error{Code: ErrProtocol, Message: "the server has answered the commit with a " + got.reply.Kind, Outcome: OutcomeUnknown}
+		return tx.uncommitted(err)
 	}
+	tx.mu.Lock()
+	tx.done()
 	tx.finish(Applied, whyCommitted)
+	tx.mu.Unlock()
 	tx.confirmed()
 	return transactionOf(members), nil
 }
@@ -382,53 +442,74 @@ func (tx *Tx) uncommitted(err error) (*Transaction, error) {
 	if !errors.As(err, &failure) {
 		return nil, err
 	}
+	done, confirmed := tx.judgeCommit(failure)
+	if confirmed {
+		tx.confirmed()
+	}
+	if done != nil {
+		return done, nil
+	}
+	return nil, err
+}
+
+// judgeCommit says what became of the transaction: it is committed all the same, or confirmed
+// tells whether the server has it no more.
+func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.done()
 	switch isRefusal := failure.Fault != nil; {
 	case isRefusal && failure.Code == codePending && failure.Outcome == Applied:
 		tx.finish(Applied, whyCommitted)
-		tx.confirmed()
-		return &Transaction{ID: tx.id, Status: "committed", SnapshotVersion: tx.snapshot, Pending: true, PendingReason: "reopen_required"}, nil
+		return &Transaction{ID: tx.id, Status: "committed", SnapshotVersion: tx.snapshot, Pending: true, PendingReason: "reopen_required"}, true
 	case isRefusal && failure.Transaction == nil && slices.Contains(neverCommitted, failure.Code):
 		// Each of these may be the answer to a second commit too, but this one was the first.
 		failure.Outcome = NotApplied
-		if slices.Contains(endings, failure.Code) {
-			failure.Message = whyEnded
-		}
 		tx.finish(NotApplied, whyAborted)
-		tx.confirmed()
+		if slices.Contains(endings, failure.Code) {
+			tx.why = whyEnded
+			failure.Message = tx.reason()
+		}
+		confirmed = true
 	case isRefusal && failure.Transaction == nil && failure.Outcome == NotApplied:
 		// The server has refused it before it took the transaction.
 		tx.state, tx.why = txBroken, "the server has refused to commit the transaction ("+string(failure.Code)+"): only a rollback is left"
 	case isRefusal, failure.Outcome == Applied:
 		tx.finish(failure.Outcome, map[Outcome]string{NotApplied: whyAborted, Applied: whyCommitted, OutcomeUnknown: whyUnknown}[failure.Outcome])
-		tx.confirmed()
+		confirmed = true
 	case failure.Outcome == OutcomeUnknown:
 		tx.finish(OutcomeUnknown, whyUnknown)
 		failure.Message = whyUnknown + "; " + failure.Message
-		if failure.Code == ErrProtocol {
-			tx.confirmed()
-		}
+		confirmed = failure.Code == ErrProtocol
+	default:
+		// It was not sent.
+		tx.state = txOpen
+		tx.lookAfter(failure)
 	}
 	tx.judge(failure)
-	return nil, err
+	return nil, confirmed
 }
 
-// Rollback undoes everything. After a Commit, a Rollback or the loss of the connection it does
-// nothing and gives no error, so that `defer tx.Rollback(ctx)` is always right. It has 2
+// Rollback undoes everything, also beside a batch that is at work. After a Commit, a Rollback
+// or the loss of the connection it does nothing and gives no error, so that
+// `defer tx.Rollback(ctx)` is always right; a Commit that is at work decides alone. It has 2
 // seconds of its own when ctx has ended.
 //
 // An error says that the server did not confirm the end. Nothing of the transaction is in
-// effect all the same, but the server may keep it for half a minute.
+// effect all the same, and it is over for this client.
 func (tx *Tx) Rollback(ctx context.Context) error {
-	ctx, cancel := forEnding(ctx)
-	defer cancel()
-	if err := tx.enter(ctx); err != nil {
-		return err
-	}
-	defer tx.leave()
-	if _ = tx.refusal(); tx.state == txOver {
+	tx.mu.Lock()
+	tx.look()
+	if tx.state == txCommitting || tx.state == txOver {
+		tx.mu.Unlock()
 		return nil
 	}
-	tx.finish(NotApplied, "the transaction was rolled back before")
+	tx.finish(NotApplied, whyRolledBack)
+	tx.used = time.Now()
+	tx.mu.Unlock()
+
+	ctx, cancel := forEnding(ctx)
+	defer cancel()
 	err := tx.client.undo(ctx, tx.link, tx.rollback(), tx.confirmed)
 	var failure *Error
 	switch {
@@ -440,8 +521,9 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 	case !isUnanswered(err):
 		// It was not sent, and the next transaction has to begin with it.
 		tx.client.transactions.abandon(tx)
-		tx.release()
+		tx.at.give(tx)
 	}
+	failure.Retryable = false
 	return storesNothing(err)
 }
 
@@ -455,7 +537,7 @@ func (tx *Tx) rollback() *named.Request {
 	return request
 }
 
-// enter waits until nobody works with the transaction. leave ends that.
+// enter waits until no batch of the transaction is at work. leave ends that.
 func (tx *Tx) enter(ctx context.Context) error {
 	select {
 	case tx.turn <- struct{}{}:
@@ -472,18 +554,92 @@ func (tx *Tx) enter(ctx context.Context) error {
 
 func (tx *Tx) leave() { <-tx.turn }
 
-// refusal is why the transaction takes no more requests, or nil.
-func (tx *Tx) refusal() *Error {
-	if tx.state != txOver && isOver(tx.link) {
+// start begins a request, or says why the transaction takes no more. During it the transaction
+// is in this state.
+func (tx *Tx) start(state txState) *Error {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.look()
+	switch {
+	case tx.state == txBroken:
+		return &Error{Code: ErrTransactionRollbackOnly, Message: tx.why, Outcome: NotApplied}
+	case tx.state == txOver:
+		failure := &Error{Code: ErrTransactionNotFound, Message: tx.reason(), Outcome: NotApplied}
+		if state == txCommitting {
+			failure.Outcome = tx.left
+		}
+		return failure
+	}
+	tx.state = state
+	tx.working++
+	return nil
+}
+
+// The methods from here to judge need the mutex.
+
+// done ends what start has begun.
+func (tx *Tx) done() { tx.working, tx.used = tx.working-1, time.Now() }
+
+// look notes that the connection of the transaction is lost.
+func (tx *Tx) look() {
+	if (tx.state == txOpen || tx.state == txBroken) && isOver(tx.link) {
 		tx.finish(NotApplied, whyGone)
 	}
-	switch tx.state {
-	case txBroken:
-		return &Error{Code: ErrTransactionRollbackOnly, Message: tx.why, Outcome: NotApplied}
-	case txOver:
-		return &Error{Code: ErrTransactionNotFound, Message: tx.why, Outcome: NotApplied}
+}
+
+// lookAfter is look after a request that may have met the end of the connection.
+func (tx *Tx) lookAfter(failure *Error) {
+	if tx.look(); tx.state == txOver && failure.Code == ErrTransactionNotFound {
+		failure.Message = tx.reason()
 	}
-	return nil
+}
+
+func (tx *Tx) finish(left Outcome, why string) { tx.state, tx.left, tx.why = txOver, left, why }
+
+// reason is why the transaction is over, and what is left of it.
+func (tx *Tx) reason() string {
+	switch {
+	case tx.left != NotApplied:
+		return tx.why
+	case tx.administers:
+		return tx.why + "; only its administrative operations are in effect"
+	}
+	return tx.why + "; nothing of it is in effect"
+}
+
+// judge says of a proven conflict that all may be done again, and never that the same request
+// of a transaction may be that is not open any more.
+func (tx *Tx) judge(failure *Error) {
+	if tx.state != txOpen {
+		failure.Retryable = false
+	}
+	if failure.Fault == nil || failure.Outcome != NotApplied || !slices.Contains(conflicts, failure.Code) {
+		return
+	}
+	if tx.administers {
+		failure.Message += "; the administrative operations of the transaction are in effect all the same"
+		return
+	}
+	failure.Restart, tx.conflict = true, failure
+}
+
+// expires is how long the transaction can live on the server when nobody uses it any more. When
+// that time is over, it is over here too, but for a commit at work.
+func (tx *Tx) expires() time.Duration {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	if tx.begun.IsZero() {
+		// Its opening has no answer yet, or that is on its way.
+		return longestLife
+	}
+	left := longestLife - time.Since(tx.begun)
+	if tx.working == 0 {
+		left = min(left, longestIdle-time.Since(tx.used))
+	}
+	if left <= 0 && (tx.state == txOpen || tx.state == txBroken) {
+		tx.finish(NotApplied, whyForgotten)
+	}
+	return left
 }
 
 // elsewhere refuses a request that would go over another link than that of the transaction.
@@ -491,16 +647,13 @@ func (tx *Tx) elsewhere(s sent) *Error {
 	if s.link == tx.link {
 		return nil
 	}
-	tx.finish(NotApplied, whyGone)
-	return tx.refusal()
+	return &Error{Code: ErrTransactionNotFound, Message: whyGone, Outcome: NotApplied}
 }
-
-func (tx *Tx) finish(left Outcome, why string) { tx.state, tx.left, tx.why = txOver, left, why }
 
 // confirmed: the server has said that the transaction is over, so the next one can begin.
 func (tx *Tx) confirmed() {
 	tx.client.transactions.ended(tx)
-	tx.release()
+	tx.at.give(tx)
 }
 
 // endings are the refusals after which the server has the transaction no more, and
@@ -510,47 +663,62 @@ var (
 	neverCommitted = append(slices.Clip(endings), ErrAccessDenied, "tx_wrong_db")
 )
 
+// conflicts are the refusals because of another transaction.
+var conflicts = []Code{ErrTransactionConflict, ErrVersionConflict, ErrLockTimeout}
+
+func (tx *Tx) succeeded(effects outcome.Effects) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.done()
+	tx.administers = tx.administers || effects.Administers()
+}
+
 // failed reads the error of a batch.
 func (tx *Tx) failed(err error, effects outcome.Effects) error {
 	var failure *Error
 	if !errors.As(err, &failure) {
 		return err
 	}
-	if effects.Administers() && failure.Outcome != NotApplied {
-		tx.administers = true
-	}
-	switch isRefusal := failure.Fault != nil; {
-	case isRefusal && slices.Contains(endings, failure.Code):
-		tx.finish(NotApplied, whyEnded)
+	if tx.judgeBatch(failure, effects) {
 		tx.confirmed()
-		failure.Message = whyEnded
-	case isRefusal && failure.Code == "tx_wrong_repo":
-		tx.finish(NotApplied, whyElsewhere)
-		tx.confirmed()
-		failure.Message = whyElsewhere
-	case !isRefusal && failure.Outcome == OutcomeUnknown:
-		tx.state, tx.why = txBroken, whyUnanswered
-		if !effects.Administers() {
-			failure.Outcome = NotApplied
-		}
 	}
-	tx.judge(failure)
 	return err
 }
 
-// conflicts are the refusals because of another transaction.
-var conflicts = []Code{ErrTransactionConflict, ErrVersionConflict, ErrLockTimeout}
-
-// judge says of a proven conflict that all may be done again.
-func (tx *Tx) judge(failure *Error) {
-	if failure.Fault == nil || failure.Outcome != NotApplied || !slices.Contains(conflicts, failure.Code) {
-		return
+// judgeBatch says what the error of a batch leaves of the transaction. confirmed: the server has
+// it no more.
+func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed bool) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	tx.done()
+	if effects.Administers() && failure.Outcome != NotApplied {
+		tx.administers = true
 	}
-	if tx.administers {
-		failure.Message += "; the administrative operations of the transaction are in effect all the same"
-		return
+	isRefusal := failure.Fault != nil
+	isUnknown := !isRefusal && failure.Outcome == OutcomeUnknown
+	if isUnknown && !effects.Administers() {
+		// The transaction is never committed then.
+		failure.Outcome = NotApplied
 	}
-	failure.Restart, tx.conflict = true, failure
+	switch isEnding := isRefusal && slices.Contains(endings, failure.Code); {
+	case tx.state == txOver:
+		// It was rolled back meanwhile, or given up.
+		if isEnding {
+			failure.Message = tx.reason()
+		}
+	case isEnding:
+		tx.finish(NotApplied, whyEnded)
+		failure.Message, confirmed = tx.reason(), true
+	case isRefusal && failure.Code == "tx_wrong_repo":
+		tx.finish(NotApplied, whyElsewhere)
+		failure.Message, confirmed = tx.reason(), true
+	case isOver(tx.link):
+		tx.lookAfter(failure)
+	case isUnknown:
+		tx.state, tx.why = txBroken, whyUnanswered
+	}
+	tx.judge(failure)
+	return confirmed
 }
 
 // Transact runs fn in a transaction, and commits when fn gives no error; else it rolls back
@@ -591,75 +759,10 @@ func (c *Client) transact(ctx context.Context, db string, fn func(ctx context.Co
 		done, err = tx.Commit(ctx)
 	}
 	var failure *Error
-	if errors.As(err, &failure) && tx.enter(ctx) == nil {
+	if errors.As(err, &failure) {
+		tx.mu.Lock()
 		again = failure == tx.conflict
-		tx.leave()
+		tx.mu.Unlock()
 	}
 	return done, again, err
-}
-
-// transactions are those of a client.
-type transactions struct {
-	mu sync.Mutex
-	// places has one for each link. Whoever has put something in may have the one open
-	// transaction of its session.
-	places map[*link.Link]chan struct{}
-	// last is the newest transaction, until the server has said that it is over. abandoned:
-	// nobody will ask the server for its end.
-	last      *Tx
-	abandoned bool
-}
-
-func (t *transactions) place(l *link.Link) chan struct{} {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	place := t.places[l]
-	if place != nil {
-		return place
-	}
-	for old := range t.places {
-		select {
-		case <-old.Gone():
-			delete(t.places, old)
-		default:
-		}
-	}
-	if t.places == nil {
-		t.places = map[*link.Link]chan struct{}{}
-	}
-	place = make(chan struct{}, 1)
-	t.places[l] = place
-	return place
-}
-
-func (t *transactions) begun(tx *Tx) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.last, t.abandoned = tx, false
-}
-
-func (t *transactions) abandon(tx *Tx) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.abandoned = t.last == tx
-}
-
-func (t *transactions) ended(tx *Tx) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.last == tx {
-		t.last = nil
-	}
-}
-
-// lost is a transaction that the session of s may still have and nobody else, or nil: it was
-// abandoned, or the session has gone on after the loss of its link. It is rolled back also when
-// its commit has no answer: either the commit was carried out, or it never will be.
-func (t *transactions) lost(s sent) *Tx {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.last != nil && s.session != 0 && t.last.session == s.session && (t.abandoned || t.last.link != s.link) {
-		return t.last
-	}
-	return nil
 }

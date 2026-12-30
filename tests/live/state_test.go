@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 func isNamed(name string) query.Filter { return query.Field("name").Eq(name) }
@@ -274,9 +276,9 @@ func nextEvents(t *testing.T, s *shamir.Subscription, count int) (events []strin
 	return events
 }
 
-func subscribe(t *testing.T, client *shamir.Client, db string, op query.SubscribeOp) *shamir.Subscription {
+func subscribe(t *testing.T, client *shamir.Client, db string, op query.SubscribeOp, options ...shamir.SubscribeOption) *shamir.Subscription {
 	t.Helper()
-	s, err := client.Subscribe(patient(t), db, op)
+	s, err := client.Subscribe(patient(t), db, op, options...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,13 +307,13 @@ func TestSubscriptionToAnotherClient(t *testing.T) {
 		t.Errorf("then there is %q, want %q", got, want)
 	}
 
-	// The loop was left at the last change, so another subscription begins with the one before.
+	// One commit may have several changes, so another subscription begins with the last one.
 	position, known := users.Position()
 	if !known {
 		t.Fatal("the position is not known")
 	}
-	again := subscribe(t, client, db, watch.FromVersion(position))
-	if got, want := nextEvents(t, again, 2), []string{"put Ada 37", "delete <nil> <nil>"}; !slices.Equal(got, want) {
+	again := subscribe(t, client, db, watch.FromVersion(position), shamir.Continuing(users))
+	if got, want := nextEvents(t, again, 1), []string{"delete <nil> <nil>"}; !slices.Equal(got, want) {
 		t.Errorf("from the version %d there is %q, want %q", position, got, want)
 	}
 
@@ -338,14 +340,33 @@ func TestSubscriptionToAnotherClient(t *testing.T) {
 	wantRefusal(t, "a subscription to a table that is dropped", last, shamir.ErrUnknownTable, shamir.NotApplied)
 }
 
-// A server that dies ends all that was open on it, and nothing of that is silent.
+// A server that ends takes all with it that was open there, and nothing of that is silent.
 func TestServerThatStops(t *testing.T) {
 	theServer(t)
+	ways := map[string]func(own *server) error{
+		"killed": func(own *server) error { return own.command.Process.Kill() },
+	}
+	if runtime.GOOS != "windows" {
+		// On Windows the server hears only Ctrl+C, which would go to every program of this
+		// console, the tests too.
+		ways["in order"] = func(own *server) error { return own.command.Process.Signal(os.Interrupt) }
+	}
+	for name, stop := range ways {
+		t.Run(name, func(t *testing.T) { stopWhileOpen(t, stop) })
+	}
+}
+
+func stopWhileOpen(t *testing.T, stop func(own *server) error) {
 	own, err := start(os.Getenv(programVariable))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer own.stop()
+	t.Cleanup(func() {
+		own.stop()
+		if t.Failed() {
+			t.Logf("the log of the server that was stopped:\n%s", own.log.tail())
+		}
+	})
 	client, err := shamir.Open(patient(t), own.endpoints["tls"].String(), shamir.Password(superuser, adminPassword),
 		shamir.WithPins(&pinMemory{}), shamir.TrustNewServer())
 	if err != nil {
@@ -374,7 +395,9 @@ func TestServerThatStops(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	own.stop()
+	if err := stop(own); err != nil {
+		t.Fatal(err)
+	}
 	var last error
 	for _, err := range users.Events(patient(t)) {
 		last = err
@@ -382,6 +405,7 @@ func TestServerThatStops(t *testing.T) {
 	wantRefusal(t, "the subscription", last, shamir.ErrConnection, shamir.NotApplied)
 	_, err = tx.Commit(patient(t))
 	wantRefusal(t, "the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	peer.Soon(t, "the end of the server", own.exited)
 	// The client tries to connect as long as the context lets it.
 	soon, cancel := context.WithTimeout(patient(t), time.Second)
 	defer cancel()

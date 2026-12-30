@@ -8,6 +8,7 @@ import (
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // A transfer reads and writes in one transaction. When another one has changed the same
@@ -80,44 +81,113 @@ func ExampleClient_ChangesSince() {
 	}
 }
 
-// A copy of a table in this program. When the subscription ends, another one goes on from the
-// last change, or begins with all records again.
+// The names of all users, kept up to date. When the connection breaks, another subscription goes
+// on from the last change; when that is not known or means nothing any more, it begins with all
+// records again. That is for a table which fits into the memory for events, see Client.Subscribe.
 func ExampleClient_Subscribe() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
 	watch := query.Subscribe(query.Watch("users"))
-	names := map[string]any{}
-	follow := func(op query.SubscribeOp) (position uint64, known bool, err error) {
-		users, err := client.Subscribe(ctx, "app", op)
+	names := map[value.RecordID]any{}
+	users, err := client.Subscribe(ctx, "app", watch.Initial())
+	// Each attempt that brings nothing counts; an error that stays is no reason to go on.
+	for attempts := 0; attempts < 5; attempts++ {
 		if err != nil {
-			return 0, false, err
+			break
 		}
-		defer users.Close(ctx)
-		for event, err := range users.Events(ctx) {
+		for event, failure := range users.Events(ctx) {
 			switch {
-			case err != nil:
-				position, known = users.Position()
-				return position, known, err
+			case failure != nil:
+				err = failure
 			case event.Err != nil:
 				log.Print(event.Err)
-			case event.Kind == shamir.EventReady:
-				fmt.Println("the copy has", len(names), "users")
+			case event.Kind != shamir.EventChange:
 			case event.Change.Kind == shamir.ChangeDelete:
-				delete(names, event.Change.ID.String())
+				delete(names, event.Change.ID)
+				attempts = 0
 			default:
-				names[event.Change.ID.String()] = event.Change.Fields["name"]
+				names[event.Change.ID] = event.Change.Fields["name"]
+				attempts = 0
 			}
 		}
-		return 0, false, nil
-	}
-	position, known, err := follow(watch.Initial())
-	for errors.Is(err, shamir.ErrConnection) || errors.Is(err, shamir.ErrSlowReader) {
+		_ = users.Close(ctx)
+		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrRepositoryReplaced) {
+			break
+		}
+		position, known := users.Position()
 		if known {
-			position, known, err = follow(watch.FromVersion(position))
-		} else {
+			users, err = client.Subscribe(ctx, "app", watch.FromVersion(position), shamir.Continuing(users))
+		}
+		if !known || errors.Is(err, shamir.ErrRepositoryReplaced) {
 			clear(names)
-			position, known, err = follow(watch.Initial())
+			users, err = client.Subscribe(ctx, "app", watch.Initial())
 		}
 	}
 	log.Print(err)
+}
+
+// A table that is too large for query.SubscribeOp.Initial: the events begin before the rows are
+// read, so nothing between the two is missing. Some events are older than the row that is there
+// already, and the last one of each record is right.
+func ExampleClient_Subscribe_largeTable() {
+	ctx := context.Background()
+	var client *shamir.Client // of shamir.Open
+	names := map[value.RecordID]any{}
+	users, err := client.Subscribe(ctx, "app", query.Subscribe(query.Watch("users")))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer users.Close(ctx)
+	cursor, err := client.Cursor(ctx, "app", query.From("users"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	for row, err := range cursor.Rows(ctx) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		names[row.ID] = row.Fields["name"]
+	}
+	for event, err := range users.Events(ctx) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		if event.Change.Kind == shamir.ChangeDelete {
+			delete(names, event.Change.ID)
+		} else if event.Err == nil {
+			names[event.Change.ID] = event.Change.Fields["name"]
+		}
+	}
+}
+
+// A batch that runs for each change gives back the version of it, which is what the program
+// goes on from.
+func ExampleClient_Subscribe_batch() {
+	ctx := context.Background()
+	var client *shamir.Client // of shamir.Open
+	watch := query.Subscribe(query.Watch("orders")).DeliverBatch(query.SubBatch(query.NewBatch().
+		Add("seen", query.Insert("seen", map[string]any{"version": query.Event(query.EventCommitVersion)}))))
+	orders, err := client.Subscribe(ctx, "app", watch)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer orders.Close(ctx)
+	var last uint64
+	for event, failure := range orders.Events(ctx) {
+		if failure != nil {
+			// The next one begins with watch.FromVersion(last), and that change comes again.
+			log.Fatal("after the version ", last, ": ", failure)
+		}
+		if event.Err != nil {
+			log.Print(event.Err)
+			continue
+		}
+		seen, err := shamir.Decode[struct {
+			Version uint64 `shamir:"version"`
+		}](event.Results.Get("seen"))
+		if err != nil {
+			log.Fatal(err)
+		}
+		last = seen.Version
+	}
 }

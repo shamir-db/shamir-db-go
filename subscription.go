@@ -59,8 +59,13 @@ type Subscription struct {
 	sent   sent
 	pushes *naming.Pushes
 	queue  *exchange.Queue
+	// repo is the watched repository, instance its incarnation.
+	repo     string
+	instance [16]byte
 	// keys: only the keys of the records are delivered.
 	keys bool
+	// starting: the records of Initial are not through yet.
+	starting bool
 
 	// reading: a loop is at work. The next ones are for it.
 	reading atomic.Bool
@@ -75,9 +80,23 @@ type Subscription struct {
 	closed, over bool
 	// end is why there are no more events.
 	end error
-	// position is what FromVersion takes, if it is known.
+	// position is what FromVersion takes, if it is known and of use.
 	position uint64
 	known    bool
+}
+
+// SubscribeOption changes a subscription.
+type SubscribeOption func(*subscribeSettings)
+
+type subscribeSettings struct{ former *Subscription }
+
+// Continuing wants the repository of a former subscription, for one that goes on from its
+// Position. When it was replaced by another one meanwhile, in which that version means nothing,
+// Subscribe gives ErrRepositoryReplaced instead of changes that begin somewhere:
+//
+//	again, err := client.Subscribe(ctx, "app", watch.FromVersion(position), shamir.Continuing(former))
+func Continuing(former *Subscription) SubscribeOption {
+	return func(s *subscribeSettings) { s.former = former }
 }
 
 // errLeft ends a loop without an error: this program has closed the subscription.
@@ -104,14 +123,30 @@ var errLeft = errors.New("the subscription was closed")
 //
 // It begins with the next commit, or before it: Initial gives the records that are there, and
 // FromVersion the changes from a version on. ctx is only for the request; the subscription
-// lasts until Close. A connection has 256 of them at most, and what waits to be read counts
-// together, 64 MiB.
+// lasts until Close.
+//
+// The server sends as fast as the network is, and what the loop has not taken yet waits here:
+// 64 MiB at most, of all subscriptions of the client together. Beyond that the largest one ends
+// with ErrSlowReader. So Initial is for a table that fits into that, or for a loop that is
+// faster than the network. For a larger one subscribe without it, then read the table with a
+// Cursor, and then apply the events in their order: some of them are older than what the cursor
+// has read, and the last one of each record is right.
 //
 // The fields of its filters have to exist already, or the user has the right to register them.
-func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp) (*Subscription, error) {
+func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp, options ...SubscribeOption) (*Subscription, error) {
+	var settings subscribeSettings
+	for _, option := range options {
+		if option != nil {
+			option(&settings)
+		}
+	}
 	lowered, err := lower(query.ExecuteRequest(db, query.NewBatch().Add(alone, op)))
 	if err != nil {
 		return nil, err
+	}
+	repo := ""
+	if sources := lowered.Operations()[0].Sources; len(sources) > 0 {
+		repo = sources[0]
 	}
 	// Until then the pushes are kept that come before the reply is read.
 	settle := func() {}
@@ -119,9 +154,15 @@ func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp)
 	got, err := c.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
 		// After another try.
 		settle()
+		if former := settings.former; former != nil && (former.db != db || s.scope.Names()[repo].Incarnation != former.instance) {
+			clear(body)
+			return nil, &Error{Code: ErrRepositoryReplaced, Outcome: NotApplied, Message: "the repository is another one than that of the former subscription: " +
+				"its versions mean nothing here, so begin with Initial"}
+		}
+		// The server refuses the request when the repository is not the declared one.
 		reply, settled, err := c.exchange.Subscribe(ctx, s.link, body, func(reply []byte) {
 			// Nobody waits for the subscription any more.
-			if opened, err := c.name(context.Background(), reply, s, naming.Values); err == nil {
+			if opened, err := s.late(reply); err == nil {
 				for _, id := range opened.Granted {
 					_ = (&Subscription{client: c, db: db, id: id, sent: s}).unsubscribe(context.Background())
 				}
@@ -143,9 +184,13 @@ func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp)
 	if len(got.reply.Granted) != 1 {
 		return nil, refusedGrant(lowered, got)
 	}
-	s := &Subscription{client: c, db: db, id: got.reply.Granted[0], sent: got.sent, pushes: got.plan.Pushes(lowered), keys: deliver == any("keys")}
+	s := &Subscription{
+		client: c, db: db, id: got.reply.Granted[0], sent: got.sent, pushes: got.plan.Pushes(lowered),
+		repo: repo, instance: got.scope.Names()[repo].Incarnation, keys: deliver == any("keys"),
+		starting: lowered.Get("batch", "queries", alone, "initial") == true,
+	}
 	s.queue = c.exchange.Pushes().Take(got.link, s.id)
-	if from := lowered.Get("batch", "queries", alone, "from_version"); from != nil {
+	if from := lowered.Get("batch", "queries", alone, "from_version"); from != nil && !s.delivers() {
 		s.position, s.known = unsigned(from), true
 	}
 	return s, nil
@@ -166,15 +211,26 @@ func refusedGrant(request *named.Request, got answer) error {
 	return e
 }
 
+// delivers: a batch or a call runs for each change, and its results come in place of it.
+func (s *Subscription) delivers() bool { return s.pushes.Operations() != nil }
+
 // Position is the version to go on from in a new subscription, for
-// query.SubscribeOp.FromVersion: that of the last change after which the loop asked for the
-// next one. FromVersion begins with this version, because one commit may have several changes,
-// and some of them may come again.
+// query.SubscribeOp.FromVersion: that of the last change that a loop has got. FromVersion begins
+// with this version itself, because one commit may have several changes, so the last ones come
+// again. Continuing beside it makes sure that it is the same repository still.
 //
-// It is not known, and Position gives false, as long as there was no change after the
-// records of Initial or the begin of the subscription, and when a batch or a call is
-// delivered. Then begin anew with Initial. FromVersion gives a position from the start. After
-// ErrJournalGap and ErrDictionaryMismatch it is of no use, and Initial is right too.
+// It is not known, and Position gives false:
+//   - as long as no change has come after the records of Initial, or since the subscription
+//     began without FromVersion. Then begin with Initial;
+//   - when a batch or a call is delivered. The event does not say its version, and Initial would
+//     not run the batch for what was missed: let it give back
+//     query.Event(query.EventCommitVersion), and go on from the last one that has come;
+//   - after ErrJournalGap, ErrDictionaryMismatch and ErrUnknownTable: the version leads into the
+//     gap, or the repository may be another one now, whose versions begin anew. Begin with
+//     Initial.
+//
+// After a lost connection it is known, but nobody has looked at the repository since: it may
+// have been replaced too, which only Continuing finds.
 func (s *Subscription) Position() (version uint64, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -182,20 +238,24 @@ func (s *Subscription) Position() (version uint64, known bool) {
 }
 
 // Events gives the events in their order and waits for the next one, until ctx ends or the
-// subscription does. The loop may be left and another one go on after the last event: only
-// Close ends the subscription. After Close the loop ends without an error.
+// subscription does. The loop may be left and another one go on: only Close ends the
+// subscription. The event at which a loop was left counts as handled, like in Journal.Commits,
+// and is not given again. After Close the loop ends without an error.
 //
-// Every error ends the loop. With ErrCanceled, the end of ctx, the subscription goes on, and
-// so it does when the names of a new field could not be read; the event comes again then. After
-// any other the subscription is over, and later changes are missing:
+// Every error ends the loop. With ErrCanceled, the end of ctx, the subscription goes on, and so
+// it does when the names of a new field could not be read: then the event comes in the next
+// loop. After any other the subscription is over, and later changes are missing:
 //
-//	ErrConnection         the connection is lost
-//	ErrSlowReader         the events were not read fast enough
-//	ErrJournalGap         the journal does not go back so far, see Error.Gap
-//	ErrUnknownTable       a table or the repository was dropped or renamed; its last changes
-//	                      may be missing too
-//	ErrDictionaryMismatch the repository was replaced by another one
-//	ErrSubscriptionEnded  the server gives no reason, its log has it
+//	ErrConnection          the connection is lost
+//	ErrSessionExpired      the session has ended; its Code may also be "session_invalidated",
+//	                       when somebody has ended it, or the account was changed
+//	ErrSlowReader          the events were not read fast enough, see Client.Subscribe
+//	ErrJournalGap          the journal does not go back so far, see Error.Gap
+//	ErrUnknownTable        a table or the repository was dropped or renamed; its last changes
+//	                       may be missing too
+//	ErrDictionaryMismatch  the repository was replaced by another one
+//	ErrProtocol            an event is missing, or can not be read
+//	ErrSubscriptionEnded   the server gives no reason, its log has it
 func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error] {
 	return func(yield func(Event, error) bool) {
 		if !s.reading.CompareAndSwap(false, true) {
@@ -212,22 +272,24 @@ func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error] {
 				yield(Event{}, err)
 				return
 			}
+			s.note(event)
 			if !yield(event, nil) {
 				return
 			}
-			s.passed(event)
 		}
 	}
 }
 
-// passed notes that a loop has finished with an event.
-func (s *Subscription) passed(event Event) {
-	if event.Kind != EventChange || event.Version == 0 {
-		return
+// note keeps how far the loops have come.
+func (s *Subscription) note(event Event) {
+	switch {
+	case event.Kind == EventReady:
+		s.starting = false
+	case event.Kind == EventChange && event.Version > 0 && !s.delivers():
+		s.mu.Lock()
+		s.position, s.known = event.Version, true
+		s.mu.Unlock()
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.position, s.known = event.Version, true
 }
 
 func (s *Subscription) next(ctx context.Context) (Event, error) {
@@ -275,7 +337,6 @@ func (s *Subscription) interrupted(ctx context.Context, err error) error {
 		return s.finish(false, &Error{Code: ErrSlowReader, Message: "the events were not read fast enough, and there is no more room for them", Err: err})
 	}
 	lost := failed(err, outcome.Effects{}, NotApplied)
-	lost.Retryable = false
 	if errors.Is(err, link.ErrClosed) && !s.client.isClosed() {
 		lost.Code, lost.Message = ErrConnection, "the connection was given up, because the server did not answer"
 	}
@@ -284,31 +345,38 @@ func (s *Subscription) interrupted(ctx context.Context, err error) error {
 
 // finish keeps why the subscription is over. byServer: there is nothing to end on the server.
 func (s *Subscription) finish(byServer bool, why *Error) error {
-	why.Outcome = NotApplied
-	position, known := s.Position()
-	const over = "; the subscription is over, and later changes are missing"
-	switch why.Code {
-	case ErrClosed:
-	case ErrUnknownTable:
-		why.Message += over + ", maybe the last ones before the end of the table too"
-	case ErrJournalGap, ErrDictionaryMismatch:
-		// The position leads into the gap, or belongs to another repository.
-		known = false
-		fallthrough
-	default:
-		again := "Initial"
-		if known {
-			again = fmt.Sprintf("FromVersion(%d)", position)
-		}
-		why.Message += over + ": subscribe again with " + again
-	}
+	why.Outcome, why.Retryable = NotApplied, false
 	s.mu.Lock()
+	switch why.Code {
+	case ErrJournalGap, ErrDictionaryMismatch, ErrUnknownTable:
+		// The version leads into the gap, or belongs to another repository.
+		s.known = false
+	}
+	if why.Code != ErrClosed {
+		why.Message += "; the subscription is over, and later changes are missing: " + s.goOn(why.Code)
+	}
 	s.end, s.over = why, byServer
 	s.mu.Unlock()
 	if byServer {
 		s.client.exchange.Pushes().Drop(s.sent.link, s.id)
 	}
 	return why
+}
+
+// goOn says what a program does after the end. It needs the mutex.
+func (s *Subscription) goOn(code Code) string {
+	switch {
+	case s.delivers():
+		return "Initial would not run the batch for them, so subscribe again with FromVersion and the last version that the batch has given back, " +
+			"see query.EventCommitVersion; that change may come again"
+	case code == ErrUnknownTable:
+		return "maybe the last ones before the end of the table too; when there is another table or repository of the name, subscribe again with Initial"
+	case code == ErrSlowReader && s.starting:
+		return "the table is too large for Initial, so subscribe without it and read the table with a Cursor"
+	case s.known:
+		return fmt.Sprintf("subscribe again with FromVersion(%d) and Continuing", s.position)
+	}
+	return "subscribe again with Initial"
 }
 
 // read makes an event of a push, or the end of the subscription. After any other error the
@@ -341,7 +409,7 @@ func (s *Subscription) read(ctx context.Context, push frame.Push) (Event, error)
 // event names the data of a push.
 func (s *Subscription) event(ctx context.Context, data []byte) (Event, error) {
 	unreadable := func(err error) (Event, error) {
-		return Event{}, &Error{Code: ErrProtocol, Message: "an event of the subscription can not be read: " + err.Error(), Outcome: NotApplied, Err: err}
+		return Event{}, s.finish(false, &Error{Code: ErrProtocol, Message: "an event of the subscription can not be read: " + err.Error(), Err: err})
 	}
 	push, err := s.pushes.Open(data)
 	if err != nil {
@@ -354,7 +422,12 @@ func (s *Subscription) event(ctx context.Context, data []byte) (Event, error) {
 		learned := s.client.names.Read(ctx, s.sent.scope, unnamed.IDs)
 		got, err = push.Named(s.sent.scope, true)
 		if errors.As(err, &unnamed) && learned != nil {
-			return Event{}, failed(learned, outcome.Effects{}, NotApplied)
+			failure := failed(learned, outcome.Effects{}, NotApplied)
+			if failure.Code == ErrDictionaryMismatch {
+				// The names are gone for ever. The server ends the subscription too.
+				return Event{}, s.finish(false, failure)
+			}
+			return Event{}, failure
 		}
 	}
 	if err != nil {
