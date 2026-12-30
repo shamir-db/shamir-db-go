@@ -215,16 +215,23 @@ func (u usage) members(owner string, members schema.Members, node any) {
 }
 
 func isDefault(member *schema.Member, node any) bool {
-	switch {
-	case member.Default == nil:
+	if member.Default == nil {
 		return node == nil
-	case member.Default.Struct == nil:
+	}
+	defaults, isMap := member.Default.Value.(msgpack.Map)
+	if !isMap {
 		return reflect.DeepEqual(member.Default.Value, node)
 	}
 	entries, _ := node.(msgpack.Map)
 	for _, entry := range entries {
-		number, _ := entry.Key.(uint64)
-		if inner := member.Default.Struct.Members.At(number); inner == nil || !isDefault(inner, entry.Value) {
+		// A member that is not among the defaults is absent by default.
+		var want any
+		for _, inner := range defaults {
+			if inner.Key == entry.Key {
+				want = inner.Value
+			}
+		}
+		if !reflect.DeepEqual(want, entry.Value) {
 			return false
 		}
 	}
