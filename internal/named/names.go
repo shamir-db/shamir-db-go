@@ -13,10 +13,17 @@ type Use = lower.Use
 const (
 	// Read: the request only reads, and a name nobody has written matches nothing.
 	Read = lower.Read
+	// Wish: the caller registers the name if the user may do that. The server gives the
+	// versions of a full history their number and time only under names that have ids.
+	Wish = lower.Wish
 	// Write: the caller registers the name under the rights of the user before
 	// Request.Encode.
 	Write = lower.Write
 )
+
+// HistoryNames are the names under which the server puts the number and the time of each
+// version in a full history: that of whole records, see Operation.History.
+var HistoryNames = lower.HistoryNames
 
 // Wanted is what a request asks of the dictionaries, in the order of its scope table.
 type Wanted []WantedRepo

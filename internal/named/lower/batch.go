@@ -499,6 +499,8 @@ type Operation struct {
 	// Columns are the labels of its output columns, by their slots. A query of whole
 	// records and every other operation has none.
 	Columns []string
+	// History: it reads the versions of whole records, see HistoryNames.
+	History bool
 	// Operations are those of the body inside, by their slots.
 	Operations []Operation
 	// Transactional: the body inside runs as one transaction.
@@ -562,6 +564,8 @@ func (w *walk) describe(alias string, entry any) Operation {
 	if m.Has("from") {
 		if read, err := columnsOf(m, nil); err == nil && !read.all {
 			o.Columns = read.names
+		} else if err == nil {
+			o.History = isHistory(m)
 		}
 	}
 	body, nested := bodyOf(m)

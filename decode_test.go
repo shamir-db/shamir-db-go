@@ -143,6 +143,8 @@ func TestDecodeSaysWhatDoesNotFit(t *testing.T) {
 		return err
 	}
 	const secret = "secret"
+	corrupt := field("name", "Ada")
+	corrupt.Corrupt = []shamir.CorruptRecord{{Table: "users"}}
 	for _, test := range []struct {
 		name  string
 		err   error
@@ -178,6 +180,9 @@ func TestDecodeSaysWhatDoesNotFit(t *testing.T) {
 		{"nothing", decode(nil), shamir.ErrDecode, "", "nothing to decode"},
 		{"a batch", decode(&shamir.Reply{Kind: "batch", Results: &shamir.Results{}}), shamir.ErrDecode, "", "a batch has a result for each operation"},
 		{"a skipped operation", decode(&shamir.Result{Skipped: true}), shamir.ErrDecode, "", "was skipped"},
+		{"records that the server could not read", decode(corrupt), shamir.ErrDecode, "", "could not read 1 records"},
+		{"a batch inside", decode(&shamir.Result{Results: &shamir.Results{}}), shamir.ErrDecode, "", "decode those of its Results"},
+		{"a loop without a turn", decode(&shamir.Result{Turns: []*shamir.Results{}}), shamir.ErrDecode, "", "the results of its Turns"},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var failure *shamir.Error
@@ -229,6 +234,24 @@ func TestDecodeRefusesTypes(t *testing.T) {
 			}](from)
 			return err
 		}, "for the rest"},
+		"a pointer to a struct that is embedded": {func() error {
+			_, err := shamir.Decode[struct {
+				*stamps
+				Name string `shamir:"name"`
+			}](from)
+			return err
+		}, "embeds a pointer"},
+		"nothing for a record": {func() error {
+			_, err := shamir.Decode[struct{ hidden string }](from)
+			return err
+		}, "no field with a tag"},
+		"a time":          {func() error { _, err := shamir.Decode[time.Time](from); return err }, "a record does not fit a time.Time"},
+		"a large integer": {func() error { _, err := shamir.Decode[*big.Int](from); return err }, "a record does not fit a big.Int"},
+		"a list of times": {func() error { _, err := shamir.Decode[[]time.Time](from); return err }, "a record does not fit a time.Time"},
+		"a skipped call": {func() error {
+			_, err := shamir.Decode[*int](&shamir.Result{Skipped: true})
+			return err
+		}, "was skipped"},
 		"a function": {func() error {
 			_, err := shamir.Decode[struct {
 				Name func() `shamir:"name"`

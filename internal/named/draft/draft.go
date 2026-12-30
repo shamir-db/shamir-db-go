@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -13,7 +14,7 @@ import (
 
 // Confirmed stands where the tag of a confirmed operation belongs. The client replaces it
 // by the tag of its session; over mcp-jack the server itself does.
-const Confirmed = "confirm"
+const Confirmed = named.Confirmed
 
 // Object is an operation, or a part of one. It is a value like the builder around it, so a
 // step changes a copy.

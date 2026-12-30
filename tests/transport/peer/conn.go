@@ -103,6 +103,12 @@ func (c *Conn) Write(payload []byte) error { return c.WriteRaw(c.Frame(payload))
 // ErrGoodbye says that the client has announced the end.
 var ErrGoodbye = errors.New("the client said goodbye")
 
+// ReadPart reads so many bytes of what the client is writing, and leaves the rest.
+func (c *Conn) ReadPart(bytes int) error {
+	_, err := io.CopyN(io.Discard, c.in, int64(bytes))
+	return err
+}
+
 // Read returns the payload of the next frame of the client.
 func (c *Conn) Read() ([]byte, error) {
 	if !c.web {

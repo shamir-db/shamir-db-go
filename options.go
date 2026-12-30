@@ -144,10 +144,12 @@ type Limits struct {
 	// Connect bounds the opening of a connection, 10 seconds by default, and Login the
 	// whole way to a session, 30 seconds by default.
 	Connect, Login time.Duration
-	// Request bounds a request whose context has no deadline, 35 seconds by default: a
-	// little more than the server takes for a batch. A negative one is no bound. By default
-	// an operation that the server runs to its end whatever it takes, such as the build of
-	// an index or a migration, has none; a bound that is set here holds for it too.
+	// Request bounds a request whose context has no deadline, 35 seconds by default: 5
+	// seconds more than the server gives a batch that says nothing. A batch that asks for
+	// more with query.MaxExecutionTime gets that time and 5 seconds. A negative one is no
+	// bound. By default an operation that the server runs to its end whatever it takes, such
+	// as the build of an index or a migration, has none; a bound that is set here holds for
+	// it too.
 	Request time.Duration
 	// Write bounds the writing of one request, 30 seconds by default.
 	Write time.Duration
@@ -157,7 +159,10 @@ type Limits struct {
 	// then the server ends a client that is idle.
 	Quiet, Answer time.Duration
 	// Requests is how many requests the server takes from one connection at once, 32 by
-	// default. The others wait here. Change it together with the setting of the server.
+	// default and at least 2. One of them is kept for the ping and the logout, so that a
+	// connection full of long requests is not taken for a dead one; so 31 of this program
+	// run at once, and the others wait here. Change it together with the setting of the
+	// server.
 	Requests int
 	// Retries is how often a request is sent again that certainly was not carried out and
 	// can succeed later, see Error.Retryable: 0 by default, and the caller decides. The
@@ -166,7 +171,13 @@ type Limits struct {
 	Retries int
 }
 
-const defaultRequest = 35 * time.Second
+const (
+	// margin is what a request may take beside the time that the server gives a batch.
+	margin         = 5 * time.Second
+	defaultRequest = 30*time.Second + margin
+
+	defaultRequests = link.DefaultInFlight
+)
 
 // Option changes how a client works.
 type Option func(*options)
@@ -199,6 +210,9 @@ func WithLimits(limits Limits) Option {
 	return func(o *options) {
 		if min(limits.Connect, limits.Login, limits.Write, limits.Answer) < 0 || min(limits.Requests, limits.Retries) < 0 {
 			o.fail(invalid("a limit is negative: only Request and Quiet can be, for none", nil))
+		}
+		if limits.Requests == 1 {
+			o.fail(invalid("Requests is at least 2: one place is kept for the ping and the logout", nil))
 		}
 		o.limits = limits
 	}
@@ -250,11 +264,15 @@ func WithPinFunc(pin func(ctx context.Context, server string) (*Pin, error)) Opt
 }
 
 // TrustNewServer accepts whatever server answers while there is no pin of it, and saves its
-// pin. The first connection is not protected against somebody who answers in its place.
+// pin. The first connection is not protected against somebody who answers in its place. It
+// needs WithPinFile or WithPins: without a memory every start of the program would be the
+// first one.
 func TrustNewServer() Option { return func(o *options) { o.acceptNew = true } }
 
 // TrustRotation follows a change of the key of the server that its old key has signed, and
-// saves the new pin. Whoever has stolen the old key can sign such a change too.
+// saves the new pin where WithPinFile or WithPins keep it; beside WithPin it is forgotten
+// when the program ends. Whoever has stolen the old key can sign such a change too. Without
+// it such a change is ErrPinRotated.
 func TrustRotation() Option { return func(o *options) { o.acceptRotation = true } }
 
 // WithRoots also wants the TLS certificate of the server signed by one of these authorities
@@ -277,6 +295,10 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 	}
 	if _, isFunction := o.store.(asked); isFunction && (trust.AcceptNew || trust.AcceptRotation) {
 		return trust, invalid("a function can not keep a new pin: use WithPins or WithPinFile", nil)
+	}
+	if trust.AcceptNew && trust.Pins == nil {
+		return trust, invalid("to trust a new server needs a store for its pin: WithPinFile, or WithPins with one of your own. "+
+			"Without it every start of the program would trust whoever answers", nil)
 	}
 	if trust.Pins == nil {
 		// It lasts as long as the client: after a reconnect it is the same server.

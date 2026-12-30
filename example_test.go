@@ -65,7 +65,7 @@ func Example() {
 	}
 	for _, user := range adults {
 		_, err := client.Run(ctx, "app",
-			query.Update("users", map[string]any{"checked": true}, query.Identity().Eq(user.ID)))
+			query.Update("users", map[string]any{"checked": true}, query.Field("name").Eq(user.Name)))
 		if err != nil {
 			log.Fatal(err)
 		}

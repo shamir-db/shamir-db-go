@@ -170,8 +170,8 @@ func storedCases() []testCase {
 		},
 		{
 			"go: the common slices",
-			[]any{[]string{"a", "b"}, []int{1}, []int64{2}, []float64{0.5}, []float32{0.25}, []bool{false}, []map[string]any{{"$fn": 1}, {}}},
-			`[["a", "b"], [1], [2], [0.5], [0.25], [false], [{"$map": {"$fn": 1}}, {}]]`,
+			[]any{[]string{"a", "b"}, []int{1}, []int64{2}, []float64{0.5}, []float32{0.25}, []bool{false}, []map[string]any{{"$i64": 1}, {}}},
+			`[["a", "b"], [1], [2], [0.5], [0.25], [false], [{"$map": {"$i64": 1}}, {}]]`,
 		},
 		{"go: a decimal and a record id", value.List{value.Decimal("0.10"), recordID}, `[{"$dec": "0.10"}, "` + recordText + `"]`},
 	} {
@@ -180,12 +180,12 @@ func storedCases() []testCase {
 			mark, stored.name = "go: ", inner
 		}
 		body := map[string]any{"body": stored.value}
-		inserted := operation(mark+"insert "+stored.name, query.Insert("users", body), `{"insert_into": "users", "values": [{"body": `+stored.want+`}]}`)
-		if strings.Contains(stored.want, `{"$map": {"$`) {
-			inserted = refusedByServer("an inserted record cannot have a word of the server as a key", inserted)
+		cases = append(cases, operation(mark+"update to "+stored.name, query.UpdateAll("users", body), `{"update": "users", "set": {"body": `+stored.want+`}}`))
+		if strings.Contains(stored.want, `{"$map": {"$ref"`) || strings.Contains(stored.want, `{"$map": {"$fn"`) {
+			// Insert refuses a word of the server as a field, see TestRefusedComparisons.
+			continue
 		}
-		cases = append(cases, inserted,
-			operation(mark+"update to "+stored.name, query.UpdateAll("users", body), `{"update": "users", "set": {"body": `+stored.want+`}}`))
+		cases = append(cases, operation(mark+"insert "+stored.name, query.Insert("users", body), `{"insert_into": "users", "values": [{"body": `+stored.want+`}]}`))
 	}
 	return cases
 }

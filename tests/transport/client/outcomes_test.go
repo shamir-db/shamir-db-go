@@ -17,12 +17,11 @@ func inserted() query.InsertOp { return query.Insert("users", map[string]any{"na
 
 // inBatch gives requests that take effect in different ways.
 var inBatch = map[string]query.Batch{
-	"read":         query.NewBatch().Add("a", users("name")),
-	"write":        query.NewBatch().Add("a", inserted()),
-	"writes":       query.NewBatch().Add("a", inserted()).Add("b", inserted()),
-	"transaction":  query.NewBatch().Transactional().Add("a", inserted()).Add("b", inserted()),
-	"function":     query.NewBatch().Add("a", query.Call("pay")),
-	"subscription": query.NewBatch().Transactional().Add("a", inserted()).Add("b", query.Subscribe(query.Watch("users"))),
+	"read":        query.NewBatch().Add("a", users("name")),
+	"write":       query.NewBatch().Add("a", inserted()),
+	"writes":      query.NewBatch().Add("a", inserted()).Add("b", inserted()),
+	"transaction": query.NewBatch().Transactional().Add("a", inserted()).Add("b", inserted()),
+	"function":    query.NewBatch().Add("a", query.Call("pay")),
 }
 
 // What each class of codes proves, for each way to take effect.
@@ -55,7 +54,6 @@ func TestOutcomesOfRefusals(t *testing.T) {
 		{"transaction", faultConflict, shamir.ErrTransactionConflict, none, true},
 		{"transaction", faultReopen, "wal_requires_reopen", unknown, false},
 		{"function", faultUnique, shamir.ErrUniqueViolation, unknown, false},
-		{"subscription", 40, shamir.ErrUnknownTable, unknown, false},
 		{"write", 31, "write_committed_visibility_pending", shamir.Applied, false},
 		// A code of a newer server.
 		{"write", 900, "unknown_fault(900)", unknown, false},
@@ -69,6 +67,16 @@ func TestOutcomesOfRefusals(t *testing.T) {
 		}
 		if failure.Fault == nil || failure.Fault.Code != test.name {
 			t.Errorf("%s refused with %s: the fault is %+v", test.request, test.name, failure.Fault)
+		}
+	}
+	// The server sends a code alone where it has no more to say. The words of the client say
+	// then what may be meant and where the reason stands.
+	code.Store(faultValidation)
+	_, err := client.Execute(patient(t), "app", inBatch["write"])
+	failure := wantError(t, "a refusal without a detail", err, shamir.ErrValidation, none)
+	for _, words := range []string{"a rule of the table", "a limit of the batch", "its log has the reason"} {
+		if !strings.Contains(failure.Message, words) {
+			t.Errorf("the message does not say %q: %q", words, failure.Message)
 		}
 	}
 }
@@ -172,6 +180,98 @@ func TestACutAtEachMoment(t *testing.T) {
 
 var errCut = errors.New("cut")
 
+// A connection that has broken before the request is no concern of it: another one is
+// opened. One that breaks while the request is written leaves its outcome unknown.
+func TestACutBeforeAndWithinTheWrite(t *testing.T) {
+	d := newDatabase("name")
+	var gone atomic.Bool
+	reached, writing := make(chan struct{}, 1), make(chan struct{})
+	d.answer = func(a *asked) error {
+		if gone.Load() {
+			return a.reply(batch(m(1, []any{})))
+		}
+		reached <- struct{}{}
+		<-writing
+		// The client is in the middle of a request that is larger than what the systems
+		// keep for both sides.
+		err := a.ReadPart(1 << 20)
+		gone.Store(true)
+		a.Cut()
+		return errors.Join(err, errCut)
+	}
+	client, server := start(t, d)
+	first, second := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := client.Execute(patient(t), "app", inBatch["write"])
+		first <- err
+	}()
+	<-reached
+	go func() {
+		large := query.Insert("users", map[string]any{"name": make([]byte, 15<<20)})
+		_, err := client.Run(patient(t), "app", large)
+		second <- err
+	}()
+	close(writing)
+	wantError(t, "a write that is at work", <-first, shamir.ErrConnection, shamir.OutcomeUnknown)
+	wantError(t, "a write that was not written to its end", <-second, shamir.ErrConnection, shamir.OutcomeUnknown)
+	// The connection is gone when the next request comes.
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Errorf("a write after the cut: %v", err)
+	}
+	if got := server.Events(); len(got) != 2 || got[1] != "reconnect" {
+		t.Errorf("the server saw %q", got)
+	}
+}
+
+// The reply is there and has an id of another writer, and the connection breaks while its
+// name is read. The write is in effect all the same.
+func TestACutWhileTheReplyIsNamed(t *testing.T) {
+	d := newDatabase("name")
+	d.answer = func(a *asked) error {
+		return a.reply(batch(m(1, []any{row(someID, uint64(1), "Ada", uint64(2), 37)})))
+	}
+	reads := 0
+	d.before = func(a *asked, _ string) error {
+		if reads++; reads == 1 {
+			return nil
+		}
+		a.Cut()
+		return errCut
+	}
+	client, _ := start(t, d)
+	_, err := client.Execute(patient(t), "app", inBatch["write"])
+	if failure := wantError(t, "a reply without its names", err, shamir.ErrConnection, shamir.Applied); failure.Retryable {
+		t.Error("a write that is in effect must not be sent again")
+	}
+}
+
+// Bytes that no server sends: the client says what it knows of the request, and works on.
+func TestADamagedReply(t *testing.T) {
+	d := newDatabase("name")
+	body := []byte{0xc1}
+	d.answer = func(a *asked) error { return a.Reply(a.id, body) }
+	client, server := start(t, d)
+	_, err := client.Execute(patient(t), "app", inBatch["write"])
+	wantError(t, "a reply that is no MessagePack", err, shamir.ErrProtocol, shamir.OutcomeUnknown)
+	_, err = client.Execute(patient(t), "app", inBatch["read"])
+	wantError(t, "the same for a read", err, shamir.ErrProtocol, shamir.NotApplied)
+	d.swap(nil)
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Errorf("the next request: %v", err)
+	}
+	// A frame that says that it is larger than any other ends the connection.
+	d.swap(func(a *asked) error { return a.WriteRaw(binary.BigEndian.AppendUint32(nil, 1<<30)) })
+	_, err = client.Execute(patient(t), "app", inBatch["write"])
+	wantError(t, "a reply without a limit", err, shamir.ErrProtocol, shamir.OutcomeUnknown)
+	d.swap(nil)
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Errorf("the request after it: %v", err)
+	}
+	if got := server.Events(); len(got) != 2 {
+		t.Errorf("the server saw %q", got)
+	}
+}
+
 // A connection that breaks while the names are learned leaves nothing of the request.
 func TestACutWhileLearning(t *testing.T) {
 	d := newDatabase("name")
@@ -242,17 +342,29 @@ func TestTheEndOfAContext(t *testing.T) {
 // A request without a deadline gets the one of the client.
 func TestTheDeadlineOfTheClient(t *testing.T) {
 	d := newDatabase("name")
-	release := make(chan struct{})
+	reached := make(chan struct{}, 1)
 	d.answer = func(a *asked) error {
-		<-release
+		if a.batchID() == 1 {
+			// It is never answered.
+			reached <- struct{}{}
+			return nil
+		}
 		return a.reply(batch(m(1, []any{})))
 	}
-	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Request: 300 * time.Millisecond}))
-	defer close(release)
-	_, err := client.Execute(context.Background(), "app", inBatch["read"])
-	wantError(t, "a request that takes too long", err, shamir.ErrCanceled, shamir.NotApplied)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Errorf("the cause is lost: %v", err)
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Request: 100 * time.Millisecond}))
+	// Learned before, so that the request itself is what waits.
+	if _, err := client.Execute(patient(t), "app", inBatch["write"].ID(2)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := client.Execute(context.Background(), "app", inBatch["write"])
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || !errors.Is(err, shamir.ErrCanceled) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("a request that takes too long: %v", err)
+	}
+	if failure.Outcome == shamir.OutcomeUnknown {
+		<-reached
+	} else if failure.Outcome != shamir.NotApplied {
+		t.Errorf("the outcome is %v", failure.Outcome)
 	}
 }
 

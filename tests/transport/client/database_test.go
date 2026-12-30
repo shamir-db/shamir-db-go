@@ -32,14 +32,17 @@ const (
 	recordNames = 21
 	recordFull  = 22
 
-	faultInvalid    = 0
-	faultDictionary = 2
-	faultDenied     = 3
-	faultUnique     = 7
-	faultInternal   = 10
-	faultConflict   = 15
-	faultReopen     = 17
-	faultBusy       = 70
+	faultInvalid       = 0
+	faultUnknownID     = 1
+	faultDictionary    = 2
+	faultValidation    = 6
+	faultDenied        = 3
+	faultUnique        = 7
+	faultInternal      = 10
+	faultConflict      = 15
+	faultReopen        = 17
+	faultCursorExpired = 34
+	faultBusy          = 70
 )
 
 // pong is the reply to a ping, and pingBody the ping.
@@ -365,13 +368,18 @@ func wantSeen(t testing.TB, d *database, want ...string) {
 	}
 }
 
-// wantError checks the code and the outcome of an error.
+// wantError checks the code and the outcome of an error, and that it says something.
 func wantError(t testing.TB, what string, err error, code shamir.Code, outcome shamir.Outcome) *shamir.Error {
 	t.Helper()
 	var failure *shamir.Error
-	if !errors.As(err, &failure) || !errors.Is(err, code) || failure.Outcome != outcome {
+	switch {
+	case !errors.As(err, &failure):
+		t.Errorf("%s: got %v, want a *shamir.Error with %s", what, err, code)
+		return &shamir.Error{Code: "none", Message: "there was no *shamir.Error"}
+	case !errors.Is(err, code) || failure.Outcome != outcome:
 		t.Errorf("%s: got %v, want %s with the outcome %s", what, err, code, outcome)
-		return &shamir.Error{}
+	case failure.Code == "" || failure.Message == "":
+		t.Errorf("%s: the error says nothing: %#v", what, failure)
 	}
 	return failure
 }

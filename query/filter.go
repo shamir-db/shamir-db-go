@@ -141,7 +141,7 @@ func (f Filter) name() string {
 // filtered is the check of a filter. The name `_id` gets the last word at once, because
 // Identity is no way out here.
 func (f FieldPath) filtered() error {
-	const why = "the server has no filter on the record id"
+	const why = "the server has no filter on the record id: GetRecordRequest reads a record by it, and to change or delete one ask for a field of its own"
 	if len(f.names) > 0 && f.names[0] == form.IdentityName {
 		return form.Refuse(why)
 	}

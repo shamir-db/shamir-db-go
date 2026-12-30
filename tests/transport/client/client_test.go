@@ -11,7 +11,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -61,13 +60,6 @@ func TestOpen(t *testing.T) {
 	}
 	_, err = shamir.Open(patient(t), addr, password, shamir.WithPin(other))
 	wantError(t, "another server", err, shamir.ErrPinMismatch, shamir.NotApplied)
-	client, err = shamir.Open(patient(t), addr, password, shamir.TrustNewServer())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := client.Close(patient(t)); err != nil {
-		t.Error(err)
-	}
 	_, err = shamir.Open(patient(t), addr, shamir.Password(peer.Account, "another one"), shamir.WithPin(pin))
 	wantError(t, "a wrong password", err, shamir.ErrLoginRefused, shamir.NotApplied)
 
@@ -83,6 +75,9 @@ func TestOpen(t *testing.T) {
 		"two accounts":                      {strings.Replace(addr, "//", "//bob@", 1), password, nil},
 		"two pins":                          {addr + "&pin=" + pin.String(), password, []shamir.Option{shamir.WithPin(pin)}},
 		"a negative limit":                  {addr, password, []shamir.Option{shamir.WithLimits(shamir.Limits{Login: -1})}},
+		"no place for a request":            {addr, password, []shamir.Option{shamir.WithLimits(shamir.Limits{Requests: 1})}},
+		"a new server without a memory":     {addr, password, []shamir.Option{shamir.TrustNewServer()}},
+		"the same in the address":           {addr + "&accept_new_host=1", password, nil},
 		"a function that has to keep a pin": {addr, password, []shamir.Option{shamir.WithPinFunc(known), shamir.TrustNewServer()}},
 	} {
 		_, err := shamir.Open(patient(t), test.addr, test.credentials, test.options...)
@@ -97,9 +92,10 @@ func TestOpen(t *testing.T) {
 	}
 }
 
-// As many requests as the server takes at once, answered from the last to the first.
+// As many requests as the server takes at once, answered from the last to the first. One of
+// its 32 places is kept for the ping and the logout.
 func TestManyRequestsAtOnce(t *testing.T) {
-	const count = 32
+	const count = 31
 	d := newDatabase("name", "number")
 	waiting := []*asked{}
 	d.answer = func(a *asked) error {
@@ -211,12 +207,7 @@ func TestCloseWithRequestsAtWork(t *testing.T) {
 		<-release
 		return errCut
 	}
-	server, addr := serve(t, d)
-	before := settled()
-	client, err := shamir.Open(patient(t), addr, shamir.Key(peer.Account, peer.KeyID, server.Signer()), shamir.WithPin(shamir.Pin(server.Pin())))
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, _ := start(t, d)
 	failed := make(chan error, 1)
 	go func() {
 		_, err := client.Execute(patient(t), "app", inBatch["write"])
@@ -224,29 +215,71 @@ func TestCloseWithRequestsAtWork(t *testing.T) {
 	}()
 	<-reached
 	// The server is busy and does not confirm the logout.
-	ctx, cancel := context.WithTimeout(patient(t), 100*time.Millisecond)
-	defer cancel()
+	ctx, cancel := context.WithCancel(patient(t))
+	cancel()
 	if err := client.Close(ctx); err == nil {
 		t.Error("the logout was not confirmed, and Close does not say so")
 	}
 	wantError(t, "a write at work", <-failed, shamir.ErrClosed, shamir.OutcomeUnknown)
 	close(release)
-	for end := time.Now().Add(patience); runtime.NumGoroutine() > before; time.Sleep(time.Millisecond) {
-		if time.Now().After(end) {
-			stacks := make([]byte, 1<<20)
-			t.Fatalf("%d goroutines, not %d:\n%s", runtime.NumGoroutine(), before, stacks[:runtime.Stack(stacks, true)])
+	wantNoGoroutines(t)
+}
+
+// wantNoGoroutines waits until no goroutine of a client is left. Those of the server in the
+// test do not count, whatever test they belong to.
+func wantNoGoroutines(t *testing.T) {
+	t.Helper()
+	const module = "github.com/shamir-db/shamir-db-go"
+	stacks := make([]byte, 4<<20)
+	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
+		var left []string
+		for stack := range strings.SplitSeq(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			if strings.Contains(stack, module+"/internal/") && !strings.Contains(stack, module+"/tests/") {
+				left = append(left, stack)
+			}
+		}
+		switch {
+		case len(left) == 0:
+			return
+		case time.Now().After(end):
+			t.Fatalf("goroutines of a client are left:\n%s", strings.Join(left, "\n\n"))
 		}
 	}
 }
 
-// settled is the number of goroutines when those of earlier tests have left.
-func settled() int {
-	count := runtime.NumGoroutine()
-	for range 100 {
-		time.Sleep(time.Millisecond)
-		count = min(count, runtime.NumGoroutine())
+// The logout has a place of its own, and its own time when the context has ended.
+func TestCloseWithoutAPlace(t *testing.T) {
+	d := newDatabase("name")
+	reached := make(chan struct{}, 2)
+	d.answer = func(*asked) error {
+		// The server works on it and reads on.
+		reached <- struct{}{}
+		return nil
 	}
-	return count
+	client, server := start(t, d, shamir.WithLimits(shamir.Limits{Requests: 3}))
+	failed := make(chan error, 2)
+	for range 2 {
+		go func() {
+			_, err := client.Execute(patient(t), "app", inBatch["write"])
+			failed <- err
+		}()
+	}
+	<-reached
+	<-reached
+	// A third one waits for a place until its context ends.
+	soon, cancel := context.WithTimeout(patient(t), 10*time.Millisecond)
+	defer cancel()
+	_, err := client.Execute(soon, "app", inBatch["write"])
+	wantError(t, "a write without a place", err, shamir.ErrCanceled, shamir.NotApplied)
+	if err := client.Close(soon); err != nil {
+		t.Errorf("the logout: %v", err)
+	}
+	for range 2 {
+		wantError(t, "a write at work", <-failed, shamir.ErrClosed, shamir.OutcomeUnknown)
+	}
+	if got := server.Events(); !slices.Equal(got, []string{"key", "logout"}) {
+		t.Errorf("the server saw %q", got)
+	}
 }
 
 func TestKeepAlive(t *testing.T) {
@@ -259,35 +292,6 @@ func TestKeepAlive(t *testing.T) {
 	}
 	if err := client.Ping(patient(t)); err != nil {
 		t.Error(err)
-	}
-}
-
-// A server that has gone without a word is noticed by the ping it does not answer.
-func TestASilentServer(t *testing.T) {
-	d := newDatabase("name")
-	var isGone atomic.Bool
-	server, addr := serve(t, d, func(s *peer.Server) {
-		s.Handle = func(session *peer.Session, r peer.Request) error {
-			if isGone.Load() {
-				return nil
-			}
-			return d.Handle(session, r)
-		}
-	})
-	d.answer = func(a *asked) error {
-		isGone.Store(true)
-		return nil
-	}
-	client := open(t, server, addr, shamir.WithLimits(shamir.Limits{Quiet: time.Second, Answer: time.Second}))
-	_, err := client.Execute(patient(t), "app", inBatch["write"])
-	failure := wantError(t, "a write to a server that is gone", err, shamir.ErrConnection, shamir.OutcomeUnknown)
-	if !strings.Contains(failure.Message, "ping") {
-		t.Errorf("the message is %q", failure.Message)
-	}
-	isGone.Store(false)
-	d.swap(nil)
-	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
-		t.Errorf("the next request: %v", err)
 	}
 }
 

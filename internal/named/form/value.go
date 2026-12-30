@@ -79,6 +79,49 @@ func Record(given any) Part {
 	return part
 }
 
+// serverWords begin the expressions of the server. It refuses a new record that has a field
+// of such a name, however deep, and its error does not say why.
+var serverWords = []string{"$ref", "$query", "$fn", "$expr", "$cond", "$param", "$event"}
+
+// NewRecord is Record for a record that is inserted.
+func NewRecord(given any) Part {
+	part := Record(given)
+	if part.Err == nil {
+		part.Err = checkWords(part.Tree)
+	}
+	return part
+}
+
+// checkWords looks for such a field in the data of a record, not in its expressions.
+func checkWords(node any) error {
+	switch node := node.(type) {
+	case []any:
+		for i, item := range node {
+			if err := checkWords(item); err != nil {
+				return In(err, Item("item", i))
+			}
+		}
+	case value.Object:
+		data, isMarked := Single(node, "$map")
+		if isMarked {
+			node, _ = data.(value.Object)
+		}
+		if !isMarked && len(node) > 0 && isExpression(node) {
+			return nil
+		}
+		at := slices.IndexFunc(node, func(field value.Member) bool { return slices.Contains(serverWords, field.Name) })
+		if at >= 0 {
+			return In(Refuse("the server takes no new record with a field of this name, which is a word of its expressions"), tree.Quote(node[at].Name))
+		}
+		for _, field := range node {
+			if err := checkWords(field.Value); err != nil {
+				return In(err, tree.Quote(field.Name))
+			}
+		}
+	}
+	return nil
+}
+
 // Values does the same for the arguments of a call; what names one of them in a mistake.
 func Values(given []any, what string) ([]any, error) {
 	nodes := make([]any, len(given))

@@ -18,7 +18,7 @@ import (
 
 // asked writes what a request wants: "main: age write, name read".
 func asked(request *named.Request) []string {
-	uses := map[named.Use]string{named.Read: " read", named.Write: " write"}
+	uses := map[named.Use]string{named.Read: " read", named.Wish: " wish", named.Write: " write"}
 	lines := []string{}
 	for _, repo := range request.Wanted() {
 		var names []string
@@ -77,7 +77,7 @@ func TestWantedNames(t *testing.T) {
 			"b": {"subscribe": [{"table": "t", "filter": {"op": "exists", "field": ["x"]}, "events": "all"}]}
 		}`), []string{"main: x write"}},
 		// The rows of a full history have these members only when the names have ids.
-		{"a full history", entryOf(`{"from": "t", "temporal": {"kind": "history"}}`), []string{"main: _ts read, _version read"}},
+		{"a full history", entryOf(`{"from": "t", "temporal": {"kind": "history"}}`), []string{"main: _ts wish, _version wish"}},
 		{"a history of columns", entryOf(`{
 			"from": "t", "temporal": {"kind": "history"}, "select": {"items": [{"type": "field", "path": ["x"]}]}
 		}`), []string{"main: x read"}},

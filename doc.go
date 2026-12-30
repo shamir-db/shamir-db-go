@@ -38,12 +38,19 @@
 //
 // A login proves that the server has the key whose SHA-256 is its pin, on this very
 // connection, so no certificate is needed for that. The pin comes from the administrator, in
-// the address, by WithPin or in a file; or TrustNewServer takes that of the first connection.
+// the address, by WithPin or in a file; or TrustNewServer takes that of the first connection
+// and saves it in the file.
 //
 // # Field names
 //
 // The server stores numbers in the place of field names, which each repository gives itself.
 // The client learns them and nobody sees them. One thing shows: a write that names a new
 // field registers it first, under the rights of the user, and the name stays although the
-// write is refused.
+// write is refused. A read registers nothing, but for the two names of the full history, see
+// Client.Do.
+//
+// # Not there yet
+//
+// Transactions of several requests and cursors have no types of their own: their requests go
+// through Do. Subscriptions are refused, because nothing here would read them.
 package shamir

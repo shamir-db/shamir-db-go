@@ -26,7 +26,8 @@
 - The client: `shamir.Open` with a password or a key and the pin of the server, `Execute`,
   `Run`, `Fetch`, `Do` and `DoNamed` for requests, `Close`. It learns the ids of field names
   by itself, puts the tags into confirmed operations, opens another connection when one
-  breaks, and asks a silent server for a sign of life.
+  breaks, and asks a silent server for a sign of life. `TrustNewServer` needs a store that
+  keeps the pin.
 - Results with rows as Go maps, `Decode` into structs with the tag `shamir`, and package
   `receipt` with types for the answers of administrative operations. Members of a newer
   server are named in `Reply.Unread`.
@@ -40,4 +41,7 @@
 - `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
 
 ### Fixed
+- `query.Insert` refuses field names such as `$ref` and `$fn`, which the server takes in no
+  new record.
+- The refusal of a filter on the record id says what to use in its place.
 - The kinds of the operations of a schema migration were read one number too low.

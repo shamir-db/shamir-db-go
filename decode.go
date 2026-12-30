@@ -30,12 +30,19 @@ func (r *Result) content() (content, error) {
 	switch {
 	case r == nil:
 		return content{}, errors.New("there is no result: no operation has this alias, or its result was left out")
+	case len(r.Corrupt) > 0:
+		return content{}, fmt.Errorf("the server could not read %d records and has left them out: "+
+			"Result.Corrupt names them, and each of the Rows beside them can be decoded", len(r.Corrupt))
+	case r.Results != nil:
+		return content{}, errors.New("the operation is a batch: decode those of its Results")
+	case r.Turns != nil:
+		return content{}, errors.New("the operation is a loop: decode the results of its Turns")
 	case r.Receipt != nil:
 		return content{value: r.Receipt}, nil
-	case r.returned || len(r.Rows) == 0 && r.Value != nil:
-		return content{value: r.Value}, nil
 	case r.Skipped && len(r.Rows) == 0:
 		return content{}, errors.New("the operation was skipped")
+	case r.returned || len(r.Rows) == 0 && r.Value != nil:
+		return content{value: r.Value}, nil
 	}
 	return content{rows: r.Rows, isRows: true}, nil
 }
@@ -65,7 +72,8 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 //	adults, err := shamir.Decode[[]User](results.Get("adults"))
 //	ada, err := shamir.Decode[User](results.Get("ada"))
 //
-// A slice takes all rows; anything else needs exactly one, and none is ErrNotFound. A
+// A slice takes all rows; anything else needs exactly one, and none is ErrNotFound. A result
+// with records that the server could not read is refused, see Result.Corrupt. A
 // receipt of an administrative operation and the value of a function are decoded in the same
 // way: Decode[receipt.Table], Decode[int64].
 //
@@ -157,6 +165,9 @@ func decodeRow(target reflect.Value, row *Row) error {
 	for target.Kind() == reflect.Pointer {
 		target.Set(reflect.New(target.Type().Elem()))
 		target = target.Elem()
+	}
+	if isSpecial(target) {
+		return refuse("a record does not fit a %s", target.Type())
 	}
 	if target.Kind() != reflect.Struct {
 		return decode(target, row.Fields)
@@ -254,6 +265,18 @@ func floatOf(v any) (number float64, ok bool) {
 		return number, number < math.MaxUint64 && uint64(number) == v
 	}
 	return 0, false
+}
+
+// isSpecial reports whether decodeSpecial knows a type. None of them is made of a record.
+func isSpecial(target reflect.Value) bool {
+	if !target.CanAddr() {
+		return false
+	}
+	switch target.Addr().Interface().(type) {
+	case *value.RecordID, *value.Decimal, *big.Int, encoding.TextUnmarshaler:
+		return true
+	}
+	return false
 }
 
 // decodeSpecial knows the types that are not decoded by their kind.
@@ -407,7 +430,9 @@ func layoutOf(typ reflect.Type) *layout {
 		return known.(*layout)
 	}
 	l := &layout{names: map[string]struct{}{}}
-	l.err = l.read(typ, nil)
+	if l.err = l.read(typ, nil); l.err == nil && len(l.fields) == 0 && l.rest == nil {
+		l.err = fmt.Errorf("the struct %s has no field with a tag, so it takes nothing of a record", typ)
+	}
 	known, _ := layouts.LoadOrStore(typ, l)
 	return known.(*layout)
 }
@@ -429,6 +454,8 @@ func (l *layout) read(typ reflect.Type, above []int) error {
 				return err
 			}
 			continue
+		case field.Anonymous && !tagged && field.Type.Kind() == reflect.Pointer:
+			return fmt.Errorf("the struct %s embeds a pointer: embed the struct itself, or give the field a tag", typ)
 		case !field.IsExported() && !tagged:
 			continue
 		case !field.IsExported():

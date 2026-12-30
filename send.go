@@ -3,6 +3,7 @@ package shamir
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
 	"slices"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // sent is what a request leaves for its reply, and for the pages and pushes that follow it.
@@ -23,6 +25,8 @@ type sent struct {
 	// scope has the dictionaries that the request has declared.
 	scope *dictionary.Scope
 	link  *link.Link
+	// session is that of the link, see Client.sessionOf.
+	session uint64
 }
 
 // answer is the reply to a request. With an error it may have the reply that refuses.
@@ -34,6 +38,9 @@ type answer struct {
 // run sends a request until it is answered or trying again is of no use. Every error is an
 // *Error.
 func (c *Client) run(ctx context.Context, request *named.Request, form naming.Form) (answer, error) {
+	if err := sendable(request); err != nil {
+		return answer{}, err
+	}
 	ctx, cancel := c.bounded(ctx, request)
 	defer cancel()
 	effects := outcome.Of(request)
@@ -47,6 +54,41 @@ func (c *Client) run(ctx context.Context, request *named.Request, form naming.Fo
 			return got, err
 		}
 	}
+}
+
+// sendable refuses what the server takes and this client can not carry out.
+func sendable(request *named.Request) error {
+	created := createdBy(request)
+	for name := range request.Entries() {
+		if name == "subscribe" {
+			return invalid("this version of the client has no subscriptions: nobody would read what the server sends", nil)
+		}
+	}
+	for _, repo := range request.Wanted() {
+		isNamed := func(field named.WantedField) bool { return field.Use != named.Wish }
+		if created[repo.Repo] && slices.ContainsFunc(repo.Fields, isNamed) {
+			return invalid(fmt.Sprintf("the batch makes the repository %q itself, so its field names have no numbers yet: make the repository in a batch before", repo.Repo), nil)
+		}
+	}
+	return nil
+}
+
+// createdBy are the repositories that a request makes. What the client knows under such a
+// name belongs to another one, which the same batch may drop.
+func createdBy(request *named.Request) map[string]bool {
+	created := map[string]bool{}
+	for name, operation := range request.Entries() {
+		if name == "create_repo" {
+			created[textOf(operation, name)] = true
+		}
+	}
+	return created
+}
+
+func textOf(operation value.Object, name string) string {
+	member, _ := tree.Get(operation, name)
+	text, _ := tree.TextOf(member)
+	return text
 }
 
 // pause waits before another try: from a tenth of a second to five, of which chance takes up
@@ -87,7 +129,24 @@ func (c *Client) bounded(ctx context.Context, request *named.Request) (context.C
 	if limit == 0 {
 		limit = defaultRequest
 	}
+	if own := ownTime(request); own > 0 {
+		limit = max(limit, own+margin)
+	}
 	return context.WithTimeout(ctx, limit)
+}
+
+// ownTime is the time that a batch asks for itself, or 0.
+func ownTime(request *named.Request) time.Duration {
+	// The server gives an hour at most.
+	const longest = 3600
+	var seconds uint64
+	switch view, _ := tree.Look(request.Get("batch", "limits", "max_execution_time_secs"), nil); view.Kind {
+	case tree.Int:
+		seconds = uint64(max(view.Int, 0))
+	case tree.Uint:
+		seconds = view.Uint
+	}
+	return time.Duration(min(seconds, longest)) * time.Second
 }
 
 // send sends a request once, and once more when the server has refused the dictionaries that
@@ -97,18 +156,32 @@ func (c *Client) send(ctx context.Context, request *named.Request, effects outco
 	// Whatever becomes of the request, what it drops or renames is not trusted after it.
 	defer c.retire(request)
 	first, err := c.once(ctx, request, effects, form)
+	c.forgetStale(first, err)
 	var failure *Error
-	if err == nil || first.scope == nil || len(request.Wanted()) == 0 || !errors.As(err, &failure) ||
+	if first.scope == nil || len(request.Wanted()) == 0 || !errors.As(err, &failure) ||
 		failure.Code != ErrDictionaryMismatch || failure.Outcome != NotApplied {
 		return first, err
 	}
-	c.names.Forget(first.scope)
 	second, again := c.once(ctx, request, effects, form)
+	c.forgetStale(second, again)
 	if errors.Is(again, ErrTransactionNotFound) {
 		// The first refusal has ended the transaction, because its repository is gone.
 		return first, err
 	}
 	return second, again
+}
+
+// stale are the refusals after which the dictionaries of a request are not trusted: one of
+// them belongs to a repository that is gone, or does not have an id that the server knows.
+var stale = []Code{ErrDictionaryMismatch, "unknown_field_id", "repository_replaced", ErrUnknownRepo, ErrUnknownDatabase}
+
+// forgetStale gives up the dictionaries of a request that was refused for them, whatever
+// else is left of it. Otherwise every later request would declare them again.
+func (c *Client) forgetStale(got answer, err error) {
+	is := func(code Code) bool { return errors.Is(err, code) }
+	if err != nil && got.scope != nil && slices.ContainsFunc(stale, is) {
+		c.names.Forget(got.scope)
+	}
 }
 
 // once sends a request once and names the reply.
@@ -123,7 +196,9 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 		return fail(err)
 	}
 	db, _ := request.DB()
-	scope, err := c.names.Resolve(ctx, db, request.Wanted())
+	created := createdBy(request)
+	wanted := slices.DeleteFunc(slices.Clone(request.Wanted()), func(repo named.WantedRepo) bool { return created[repo.Repo] })
+	scope, err := c.names.Resolve(ctx, db, wanted)
 	if err != nil {
 		return fail(err)
 	}
@@ -141,9 +216,15 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	if err != nil {
 		return fail(err)
 	}
-	got.sent = sent{plan: naming.NewPlan(request, encoded.Repos), scope: scope, link: l}
-	cursor, opened := c.cursorOf(request)
-	if opened != nil {
+	got.sent = sent{plan: naming.NewPlan(request, encoded.Repos), scope: scope, link: l, session: c.sessionOf(l)}
+	cursor, isCursor := cursorOf(request)
+	if isCursor {
+		opened := c.openedBy(cursor, got.session)
+		if opened == nil {
+			clear(encoded.Body)
+			return got, &Error{Code: ErrCursorNotFound, Message: fmt.Sprintf("the session has no cursor %d: it was read to its end, "+
+				"cancelled, not used for too long, or opened in an earlier session", cursor), Outcome: NotApplied}
+		}
 		got.plan, got.scope = opened.plan.Next(request), opened.scope
 	}
 	body, err := c.exchange.Do(ctx, l, encoded.Body)
@@ -156,7 +237,14 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	}
 	got.reply = reply
 	if reply.Refusal != nil {
-		return got, refusalOf(reply.Refusal)
+		err := refusalOf(reply.Refusal)
+		if isCursor && (err.Code == ErrCursorNotFound || err.Code == ErrCursorExpired) {
+			c.dropCursor(cursor, got.session)
+		}
+		return got, err
+	}
+	if request.Op() == "cancel_cursor" {
+		c.dropCursor(cursor, got.session)
 	}
 	c.keepCursor(cursor, got)
 	return got, nil
@@ -188,12 +276,10 @@ func (c *Client) name(ctx context.Context, body []byte, s sent, form naming.Form
 	return reply, nil
 }
 
-// cursorOf finds the request that has opened the cursor of a `fetch_next`. A `cancel_cursor`
-// ends it here too.
-func (c *Client) cursorOf(request *named.Request) (id uint64, opened *sent) {
-	op := request.Op()
-	if op != "fetch_next" && op != "cancel_cursor" {
-		return 0, nil
+// cursorOf is the cursor that a `fetch_next` or a `cancel_cursor` names.
+func cursorOf(request *named.Request) (id uint64, isCursor bool) {
+	if op := request.Op(); op != "fetch_next" && op != "cancel_cursor" {
+		return 0, false
 	}
 	// A text may write a large number as a tag; what is no number was refused before.
 	switch view, _ := tree.Look(request.Get("cursor_id"), nil); view.Kind {
@@ -202,18 +288,28 @@ func (c *Client) cursorOf(request *named.Request) (id uint64, opened *sent) {
 	case tree.Uint:
 		id = view.Uint
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if op == "cancel_cursor" {
-		delete(c.cursors, id)
-		return id, nil
-	}
-	return id, c.cursors[id]
+	return id, true
 }
 
-// maxCursors bounds the cursors that nobody reads to their end or cancels. The server allows
-// far fewer.
-const maxCursors = 1 << 12
+// openedBy is the request of this session that has opened a cursor, or nil. The numbers
+// begin anew when the server does, so the cursor of an earlier session may have the number
+// of another one now.
+func (c *Client) openedBy(id, session uint64) *sent {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if opened := c.cursors.get(id); opened != nil && opened.session == session {
+		return opened
+	}
+	return nil
+}
+
+func (c *Client) dropCursor(id, session uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if opened := c.cursors.get(id); opened != nil && opened.session == session {
+		c.cursors.drop(id)
+	}
+}
 
 // keepCursor remembers how the rows of a cursor are named, as long as there are more.
 func (c *Client) keepCursor(id uint64, got answer) {
@@ -225,10 +321,13 @@ func (c *Client) keepCursor(id uint64, got answer) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if got.reply.Get("has_more") != true {
-		delete(c.cursors, id)
-	} else if len(c.cursors) < maxCursors {
-		c.cursors[id] = &got.sent
+	switch {
+	case got.session != c.begun:
+		// Another session has begun meanwhile.
+	case got.reply.Get("has_more") != true:
+		c.cursors.drop(id)
+	default:
+		c.cursors.keep(id, &got.sent)
 	}
 }
 
@@ -237,21 +336,12 @@ func (c *Client) keepCursor(id uint64, got answer) {
 func (c *Client) retire(request *named.Request) {
 	db, _ := request.DB()
 	for name, operation := range request.Entries() {
-		var subject, to string
 		switch name {
 		case "create_db", "drop_db", "rename_db", "create_repo", "drop_repo", "rename_repo":
-			for _, member := range operation {
-				switch text, _ := member.Value.(string); member.Name {
-				case name:
-					subject = text
-				case "to":
-					to = text
-				}
-			}
 		default:
 			continue
 		}
-		for _, gone := range []string{subject, to} {
+		for _, gone := range []string{textOf(operation, name), textOf(operation, "to")} {
 			switch {
 			case gone == "":
 			case strings.HasSuffix(name, "_db"):

@@ -23,6 +23,9 @@ type Use uint8
 const (
 	// Read: the name matches nothing.
 	Read Use = iota
+	// Wish: the name is registered where the user may do that. Without it the reply lacks
+	// what the server puts under it.
+	Wish
 	// Write: the name has to be registered before the request is sent.
 	Write
 )

@@ -1,6 +1,7 @@
 package shamir
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"sync"
@@ -28,13 +29,14 @@ type Client struct {
 
 	mu     sync.Mutex
 	closed bool
+	// sessions numbers the session of each link, from 1; begun is the last number.
+	sessions map[*link.Link]uint64
+	begun    uint64
 	// account is that of the session, for SetCredentials.
 	account string
 	// wipe clears the credentials.
-	wipe []func()
-	// cursors are the requests that have opened the cursors at work: only they know the
-	// names of the rows.
-	cursors map[uint64]*sent
+	wipe    []func()
+	cursors cursors
 }
 
 // Open connects to a server and logs in. The address is one of
@@ -46,7 +48,8 @@ type Client struct {
 //	\\.\pipe\shamir
 //
 // and may have the pin of the server: ?pin=... Without a pin from anywhere the server is
-// refused, unless TrustNewServer or ?accept_new_host=1 says otherwise; the error has its pin.
+// refused, unless TrustNewServer or ?accept_new_host=1 says otherwise and there is a store
+// for the pin; the error has its pin.
 //
 // Every error is an *Error. Close ends the client.
 func Open(ctx context.Context, addr string, credentials Credentials, opts ...Option) (*Client, error) {
@@ -76,7 +79,7 @@ func Open(ctx context.Context, addr string, credentials Credentials, opts ...Opt
 		wipe()
 		return nil, failed(err, outcome.Effects{}, NotApplied)
 	}
-	c := &Client{limits: o.limits, account: account, wipe: []func(){wipe}, cursors: map[uint64]*sent{}}
+	c := &Client{limits: o.limits, account: account, wipe: []func(){wipe}, sessions: map[*link.Link]uint64{}}
 	c.names = dictionary.New(c.control)
 	if err = c.start(target.Endpoint, trust, with, o); err == nil {
 		_, err = c.exchange.Link(ctx)
@@ -104,7 +107,7 @@ func (c *Client) start(endpoint address.Endpoint, trust link.Trust, with link.Cr
 			Link: link.Config{
 				Endpoint: endpoint, Trust: trust,
 				Channel:      channel.Options{Timeout: o.limits.Connect, Roots: o.roots, ServerName: o.serverName},
-				LoginTimeout: o.limits.Login, WriteTimeout: o.limits.Write, InFlight: o.limits.Requests,
+				LoginTimeout: o.limits.Login, WriteTimeout: o.limits.Write, InFlight: cmp.Or(o.limits.Requests, defaultRequests),
 			},
 		},
 		Ping: ping.Body, Quiet: o.limits.Quiet, Answer: o.limits.Answer, Opened: c.opened,
@@ -115,18 +118,36 @@ func (c *Client) start(endpoint address.Endpoint, trust link.Trust, with link.Cr
 // opened hears of every new connection before a request goes over it.
 func (c *Client) opened(l *link.Link) {
 	c.names.Apply(l.Session().Dictionaries())
-	if !l.Resumed() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		// They have ended with the session that has opened them.
-		clear(c.cursors)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for old := range c.sessions {
+		select {
+		case <-old.Gone():
+			delete(c.sessions, old)
+		default:
+		}
 	}
+	if !l.Resumed() {
+		c.begun++
+		// They have ended with the session that has opened them.
+		c.cursors.clear()
+	}
+	c.sessions[l] = c.begun
 }
 
-// Close logs out, until ctx ends or for 5 seconds, ends the connection and leaves nothing
-// behind. Requests at work fail, those that write with an unknown outcome. The error says
-// that the server did not confirm the end: it then keeps the session until it runs out.
-// Closing twice is no error.
+// sessionOf is the number of the session of a link, or 0 when it is long over.
+func (c *Client) sessionOf(l *link.Link) uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.sessions[l]
+}
+
+// Close logs out, ends the connection and leaves nothing behind. Requests at work fail, those
+// that write with an unknown outcome. The error says that the server did not confirm the end:
+// it then keeps the session until it runs out. Closing twice is no error.
+//
+// The logout has 2 seconds even when ctx has ended already, as after a signal, longer when the
+// deadline of ctx is later, and 5 seconds when ctx has none.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	first := !c.closed
@@ -136,6 +157,7 @@ func (c *Client) Close(ctx context.Context) error {
 	if c.exchange != nil {
 		err = c.exchange.Close(ctx)
 	}
+	c.names.Close(errClosed())
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for _, wipe := range c.wipe {

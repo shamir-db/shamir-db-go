@@ -7,6 +7,7 @@ import (
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/named/draft"
 	"github.com/shamir-db/shamir-db-go/internal/schema"
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -53,12 +54,11 @@ type receipt struct {
 
 // dump reads the names of a repository, or those that are newer than d.
 func (c *Cache) dump(ctx context.Context, at address, d *Dictionary) (receipt, string, error) {
-	operation := value.Object{{Name: "interner_dump", Value: at.repo}}
+	operation := draft.DumpNames(at.repo)
 	if d != nil {
 		if mark, whole := d.position(); whole {
-			operation = append(operation, value.Member{Name: "since", Value: mark})
+			operation = draft.DumpNamesSince(at.repo, value.FieldID(mark), d.incarnation)
 		}
-		operation = append(operation, value.Member{Name: "incarnation", Value: d.incarnation[:]})
 	}
 	num, answer, refused, err := c.run(ctx, at.db, operation)
 	if err != nil {
@@ -84,13 +84,7 @@ func (c *Cache) dump(ctx context.Context, at address, d *Dictionary) (receipt, s
 
 // touch registers names in the dictionary d.
 func (c *Cache) touch(ctx context.Context, at address, d *Dictionary, names []string) ([]frame.DictionaryEntry, string, error) {
-	list := make([]any, len(names))
-	for i, name := range names {
-		list[i] = name
-	}
-	num, answer, refused, err := c.run(ctx, at.db, value.Object{
-		{Name: "interner_touch", Value: at.repo}, {Name: "names", Value: list}, {Name: "incarnation", Value: d.incarnation[:]},
-	})
+	num, answer, refused, err := c.run(ctx, at.db, draft.TouchNames(at.repo, d.incarnation, names...))
 	if err != nil {
 		return nil, refused, err
 	}
@@ -109,14 +103,18 @@ func (c *Cache) touch(ctx context.Context, at address, d *Dictionary, names []st
 var errUnexpected = errors.New("the server has answered something else than names")
 
 // run sends one operation alone in a batch and finds the receipt in the reply.
-func (c *Cache) run(ctx context.Context, db string, operation value.Object) (num numbers, answer any, refused string, err error) {
+func (c *Cache) run(ctx context.Context, db string, operation draft.DictionaryOp) (num numbers, answer any, refused string, err error) {
 	if num, err = load(); err != nil {
 		return num, nil, "", err
+	}
+	part := operation.Operation()
+	if part.Err != nil {
+		return num, nil, "", part.Err
 	}
 	request, err := named.New(value.Object{
 		{Name: "op", Value: "execute"}, {Name: "query_version", Value: int64(5)}, {Name: "db", Value: db},
 		{Name: "batch", Value: value.Object{
-			{Name: "id", Value: int64(1)}, {Name: "queries", Value: value.Object{{Name: "names", Value: operation}}},
+			{Name: "id", Value: int64(1)}, {Name: "queries", Value: value.Object{{Name: "names", Value: part.Tree}}},
 		}},
 	})
 	if err != nil {

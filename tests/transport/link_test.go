@@ -378,7 +378,8 @@ func TestManyRequests(t *testing.T) {
 			held = nil
 			return nil
 		})
-		c.InFlight = 8
+		// One of the places is for a ping or a logout.
+		c.InFlight = 8 + 1
 		l := opened(t, server, c)
 		var all sync.WaitGroup
 		for i := range 40 {
@@ -406,7 +407,7 @@ func TestRequestIsGivenUp(t *testing.T) {
 			// The late reply comes before the one that is waited for.
 			return errors.Join(s.Reply(first.ID, []byte("late")), s.Reply(r.ID, r.Body))
 		})
-		c.InFlight = 2
+		c.InFlight = 2 + 1
 		l := opened(t, server, c)
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -434,15 +435,18 @@ func TestRequestIsGivenUp(t *testing.T) {
 	})
 }
 
-// TestInFlight has a server that never answers.
+// TestInFlight has a server that never answers but to a ping.
 func TestInFlight(t *testing.T) {
 	noGoroutinesLeft(t, "limit", func(t *testing.T) {
 		arrived := make(chan struct{}, 2)
-		server, c := served(t, address.Plain, func(*peer.Session, peer.Request) error {
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "ping" {
+				return s.Reply(r.ID, r.Body)
+			}
 			arrived <- struct{}{}
 			return nil
 		})
-		c.InFlight = 2
+		c.InFlight = 2 + 1
 		l := opened(t, server, c)
 		results := make(chan error, 2)
 		for range 2 {
@@ -457,6 +461,11 @@ func TestInFlight(t *testing.T) {
 		defer cancel()
 		_, err := l.Do(ctx, []byte("one too many"))
 		wantOutcome(t, "a request over the limit", err, link.NotApplied, context.DeadlineExceeded)
+		for range 2 {
+			if _, err := l.Ping(patient(t), []byte("ping")); err != nil {
+				t.Errorf("a ping beside full places: %v", err)
+			}
+		}
 
 		l.Close()
 		for range 2 {

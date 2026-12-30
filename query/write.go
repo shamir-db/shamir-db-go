@@ -35,6 +35,8 @@ type InsertOp struct {
 // A FieldPath in a record can stand only in the arguments of a function, Fn: it reads a
 // field of the same new record. The record id, `_id`, is given by the server and refused as
 // a field here, in Update and in Upsert: leave it out of a record that came from a reply.
+// The server also takes no new record with a field `$ref`, `$query`, `$fn`, `$expr`, `$cond`,
+// `$param` or `$event`, however deep.
 func Insert[R Record](into string, records ...R) InsertOp {
 	op := InsertOp{records: make([]any, len(records))}
 	op.table = op.first.Table(into, "Insert")
@@ -42,7 +44,7 @@ func Insert[R Record](into string, records ...R) InsertOp {
 		op.first.Note(form.Refuse("there is no record to insert"), "Insert")
 	}
 	for i, record := range records {
-		part := form.Record(record)
+		part := form.NewRecord(record)
 		op.first.Note(part.Err, form.Item("record", i))
 		op.records[i] = part.Tree
 	}

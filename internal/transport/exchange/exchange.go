@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
@@ -28,11 +29,10 @@ const (
 	// idle is when a session gets a ping although the server has sent something: pushes
 	// are no requests, and the server ends a session that makes none for 15 minutes.
 	idle = 5 * time.Minute
-	// stuck is when a link is given up that has no room for a ping, because the server
-	// works on as many requests as it takes at once and has answered none for so long.
-	stuck = 5 * time.Minute
-	// logOut bounds the logout in Close when its context has no deadline.
-	logOut = 5 * time.Second
+	// logOut is the time of the logout in Close when its context has no deadline, and
+	// leastLogOut what it has in any case.
+	logOut      = 5 * time.Second
+	leastLogOut = 2 * time.Second
 )
 
 // Config says how the connection is kept.
@@ -154,11 +154,29 @@ func (x *Exchange) Current() *link.Link {
 // *link.RequestError. body belongs to the link from now on.
 func (x *Exchange) Do(ctx context.Context, l *link.Link, body []byte) ([]byte, error) {
 	reply, err := l.Do(ctx, body)
+	return reply, x.explain(l, err)
+}
+
+// Subscribe is Do for a request that subscribes. The pushes of l are kept from now on, also
+// before the reply is read: with the reply comes settle, to be called when every granted
+// subscription was taken from Pushes. When ctx ends before the reply is there, late gets it
+// once it comes, to give up what the server has granted; its pushes are thrown away.
+func (x *Exchange) Subscribe(ctx context.Context, l *link.Link, body []byte, late func(reply []byte)) (reply []byte, settle func(), err error) {
+	settle = x.pushes.expect(l)
+	if reply, err = l.DoLate(ctx, body, late); err != nil {
+		settle()
+		return nil, nil, x.explain(l, err)
+	}
+	return reply, settle, nil
+}
+
+// explain says of a link that was given up for its silence that this was the cause.
+func (x *Exchange) explain(l *link.Link, err error) error {
 	var failed *link.RequestError
 	if err == nil || !errors.Is(err, link.ErrClosed) || !errors.As(err, &failed) || !x.wasSilent(l) {
-		return reply, err
+		return err
 	}
-	return nil, &link.RequestError{Outcome: failed.Outcome, Err: fault.New(fault.Transport, CodeSilent, "",
+	return &link.RequestError{Outcome: failed.Outcome, Err: fault.New(fault.Transport, CodeSilent, "",
 		"the connection was given up: the server did not answer a ping")}
 }
 
@@ -171,9 +189,11 @@ func (x *Exchange) wasSilent(l *link.Link) bool {
 // SetCredentials replaces the credentials for the next login.
 func (x *Exchange) SetCredentials(with link.Credentials) error { return x.keeper.SetCredentials(with) }
 
-// Close logs out, for which it takes until ctx ends or 5 seconds, and ends the link and
-// everything that New has started. Requests at work get an unknown outcome. The error says that the server
-// may keep the session until it runs out.
+// Close logs out and ends the link and everything that New has started. Requests at work get
+// an unknown outcome. The error says that the server may keep the session until it runs out.
+//
+// The logout has a time of its own: 2 seconds when ctx has ended already, at least so long
+// when its deadline is near, and 5 seconds without a deadline.
 func (x *Exchange) Close(ctx context.Context) error {
 	x.cancel()
 	x.watch.Wait()
@@ -182,11 +202,14 @@ func (x *Exchange) Close(ctx context.Context) error {
 		select {
 		case <-l.Over():
 		default:
-			if _, bounded := ctx.Deadline(); !bounded {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, logOut)
-				defer cancel()
+			own := logOut
+			if deadline, bounded := ctx.Deadline(); bounded {
+				own = max(leastLogOut, time.Until(deadline))
+			} else if ctx.Err() != nil {
+				own = leastLogOut
 			}
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), own)
+			defer cancel()
 			err = l.LogOut(ctx)
 		}
 	}
@@ -236,23 +259,26 @@ func (x *Exchange) due(l *link.Link) time.Duration {
 // ping reports whether the server is there.
 func (x *Exchange) ping(l *link.Link) bool {
 	before := l.LastRead()
-	ctx, cancel := context.WithTimeout(x.ctx, x.config.Answer)
-	defer cancel()
+	ctx, cancel := context.WithCancel(x.ctx)
+	var isLate atomic.Bool
+	var timer sync.WaitGroup
+	timer.Go(func() {
+		if x.config.Sleep(ctx, x.config.Answer) == nil {
+			isLate.Store(true)
+			cancel()
+		}
+	})
 	// The link takes the body.
-	_, err := l.Do(ctx, bytes.Clone(x.config.Ping))
-	var failed *link.RequestError
-	switch {
-	case err == nil || ctx.Err() == nil || x.ctx.Err() != nil:
+	_, err := l.Ping(ctx, bytes.Clone(x.config.Ping))
+	cancel()
+	timer.Wait()
+	if err == nil || !isLate.Load() {
 		// It has answered, the link has ended by itself, or the client is closed.
 		return true
-	case !l.LastRead().Equal(before):
-		// It is slow and it speaks.
-		return true
-	case errors.As(err, &failed) && failed.Outcome == link.NotApplied:
-		// There was no room for the ping.
-		return x.config.Now().Sub(before) < stuck
 	}
-	return false
+	// A server that is slow and speaks is there. When the last ping still waits for its
+	// answer, there was no place for this one.
+	return !l.LastRead().Equal(before)
 }
 
 func (x *Exchange) giveUp(l *link.Link) {

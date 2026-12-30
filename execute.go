@@ -72,12 +72,18 @@ func unbuilt(err error) *Error {
 //
 // The end of ctx ends the waiting, not the work: the protocol has no word for "cancel this
 // request". What the server has begun it carries out, so the outcome of a write is unknown
-// then. An operator can end a batch by the number that the list of activities shows. A ctx
-// without a deadline gets the one of Limits.Request.
+// then, and the request keeps its place among Limits.Requests until the server has answered.
+// An operator can end a batch by the number that the list of activities shows. A ctx without a
+// deadline gets the one of Limits.Request.
 //
 // The client learns the ids of the field names by itself. A request that only reads never
 // makes new names; one that writes registers those that are new, under the rights of the
-// user, and they stay although the write is refused afterwards.
+// user, and they stay although the write is refused afterwards. One read registers names: a
+// full history (query.Query.History without Select) needs `_version` and `_ts`, under which
+// the server puts the number and the time of each version. When the user may not register
+// them, the read goes on, and Result.Unnumbered says so.
+//
+// A subscription is refused: this version of the client has nothing to read it with.
 func (c *Client) Do(ctx context.Context, request Request) (*Reply, error) {
 	lowered, err := lower(request)
 	if err != nil {
@@ -87,15 +93,7 @@ func (c *Client) Do(ctx context.Context, request Request) (*Reply, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.dropPushes(got)
-	return replyOf(got.reply, lowered), nil
-}
-
-// dropPushes gives up the subscriptions of a reply that nobody takes.
-func (c *Client) dropPushes(got answer) {
-	for _, subscription := range got.reply.Granted {
-		c.exchange.Pushes().Drop(got.link, subscription)
-	}
+	return replyOf(got.reply, lowered, got.scope), nil
 }
 
 // maxText bounds the named text of a reply. The server sends at most 16 MiB of numbers.
@@ -103,7 +101,9 @@ const maxText = 128 << 20
 
 // DoNamed sends a request that is written as named JSON and gives the reply as named JSON,
 // for programs that pass both on. When the server has refused the request, there is an
-// *Error, and the text is the reply of the kind `error` that says the same.
+// *Error, and the text is the reply of the kind `error` that says the same. In a full history
+// that the user may not register the names for, see Do, the versions lack `_version` and
+// `_ts`.
 func (c *Client) DoNamed(ctx context.Context, request []byte) ([]byte, error) {
 	lowered, err := lower(NamedJSON(request))
 	if err != nil {
@@ -113,7 +113,6 @@ func (c *Client) DoNamed(ctx context.Context, request []byte) ([]byte, error) {
 	if got.reply == nil {
 		return nil, err
 	}
-	c.dropPushes(got)
 	text, tooLarge := got.reply.Text(maxText)
 	if tooLarge != nil && err == nil {
 		return nil, &Error{Code: ErrResultTooLarge, Message: tooLarge.Error(), Outcome: Applied, Err: tooLarge}
@@ -146,7 +145,7 @@ func (c *Client) Run(ctx context.Context, db string, op query.Operation) (*Resul
 	}
 	if reply.Results == nil {
 		// Operations on the server itself have a reply of their own kind.
-		return &Result{Alias: alone, Receipt: reply.Members}, nil
+		return &Result{Alias: alone, Receipt: reply.Members, Unread: reply.Unread}, nil
 	}
 	result := reply.Results.Get(alone)
 	if result == nil {
@@ -155,7 +154,9 @@ func (c *Client) Run(ctx context.Context, db string, op query.Operation) (*Resul
 	return result, nil
 }
 
-// Fetch runs one operation and decodes its result, see Decode:
+// Fetch runs one operation and decodes its result, see Decode. What is no part of the rows,
+// such as the members of a newer server or the good rows beside corrupt ones, is in the Result
+// of Run:
 //
 //	adults, err := shamir.Fetch[[]User](ctx, client, "app", query.From("users").Where(...))
 func Fetch[T any](ctx context.Context, c *Client, db string, op query.Operation) (T, error) {

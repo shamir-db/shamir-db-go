@@ -45,7 +45,12 @@ func TestPinFile(t *testing.T) {
 	// A new key that the old one has signed is followed only where that is allowed.
 	server.Rotate(t)
 	_, err = shamir.Open(patient(t), addr, password, file)
-	wantError(t, "a new key", err, shamir.ErrPinMismatch, shamir.NotApplied)
+	if failure := wantError(t, "a new key", err, shamir.ErrPinRotated, shamir.NotApplied); failure.ServerPin == nil || *failure.ServerPin != shamir.Pin(server.Pin()) {
+		t.Errorf("the error shows the pin %v", failure.ServerPin)
+	}
+	if errors.Is(err, shamir.ErrPinMismatch) {
+		t.Error("a signed change looks like another server")
+	}
 	opens(t, "a new key that is followed", addr, password, file, shamir.TrustRotation())
 	server.ReplaceKey(t)
 	_, err = shamir.Open(patient(t), addr, password, file, shamir.TrustRotation(), shamir.TrustNewServer())
@@ -120,17 +125,31 @@ func TestCertificateOfTheServer(t *testing.T) {
 	wantError(t, "the name of another server", err, shamir.ErrCertificate, shamir.NotApplied)
 }
 
-// A password that was refused is not sent again, because the server counts, and one whose
-// answer is lost only after a while.
+// With TLS the client knows that nobody has judged the password.
+func TestACutBehindThePassword(t *testing.T) {
+	server := peer.NewServer(t)
+	server.Handle = newDatabase().Handle
+	l := peer.Listen(t, peer.Kinds["tls"])
+	server.Serve(t, l)
+	server.Drop(1)
+	started := time.Now()
+	_, err := shamir.Open(patient(t), l.Endpoint.String(), shamir.Password(peer.Account, peer.Password), shamir.WithPin(shamir.Pin(server.Pin())))
+	failure := wantError(t, "a cut behind the password", err, shamir.ErrConnection, shamir.NotApplied)
+	if failure.Retryable || !failure.NotBefore.After(started.Add(time.Minute)) {
+		t.Errorf("the error is %+v", failure)
+	}
+}
+
+// A password that was refused is not sent again, because the server counts.
 func TestAPasswordThatFails(t *testing.T) {
 	d := newDatabase("name")
 	server, addr := serve(t, d)
 	pin := shamir.WithPin(shamir.Pin(server.Pin()))
+	// The server refuses a password by closing the connection, and without TLS a cut is the
+	// same.
 	server.Drop(1)
-	started := time.Now()
 	_, err := shamir.Open(patient(t), addr, shamir.Password(peer.Account, peer.Password), pin)
-	failure := wantError(t, "a cut behind the password", err, shamir.ErrConnection, shamir.NotApplied)
-	if failure.Retryable || !failure.NotBefore.After(started.Add(time.Minute)) {
+	if failure := wantError(t, "a cut without TLS", err, shamir.ErrLoginRefused, shamir.NotApplied); failure.Retryable || !failure.NotBefore.IsZero() {
 		t.Errorf("the error is %+v", failure)
 	}
 

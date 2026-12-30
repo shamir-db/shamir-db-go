@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/shamir-db/shamir-db-go/internal/ids/dictionary"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -41,7 +42,9 @@ type Results struct {
 	Duration time.Duration
 	// Transaction is what became of a transactional batch.
 	Transaction *Transaction
-	order       []*Result
+	// Unread is that of the Reply.
+	Unread []string
+	order  []*Result
 }
 
 // Get gives the result of an operation, or nil when there is none: the operation has left it
@@ -80,6 +83,7 @@ type Result struct {
 	// Value is what a function has returned, or the answer to a subscription.
 	Value any
 	// Results are those of a query.SubBatch, Turns those of a query.ForEach by its turns.
+	// Each is nil for every other operation.
 	Results *Results
 	Turns   []*Results
 	// Skipped: the condition of the operation did not hold, or that of one it depends on.
@@ -88,8 +92,14 @@ type Result struct {
 	Page *PageInfo
 	// Versions are those of the rows, one for each, where the query asks for them.
 	Versions []uint64
-	// Corrupt are records that the server could not read and has left out of Rows.
+	// Corrupt are records that the server could not read and has left out of Rows. Decode
+	// refuses such a result; each of the Rows can still be decoded.
 	Corrupt []CorruptRecord
+	// Unnumbered: the rows are the versions of a full history, and they lack `_version` and
+	// `_ts`, their number and their time. The user may not register these two field names in
+	// the repository, or its server only reads: let somebody who may write read a full
+	// history once.
+	Unnumbered bool
 	// Transaction is the commit of a write that belongs to no transaction.
 	Transaction *Transaction
 	// Stats says what the operation has cost, Explain how the query was run, where it asks
@@ -102,6 +112,8 @@ type Result struct {
 	State       string
 	// StateFault is why it has failed.
 	StateFault map[string]any
+	// Unread is that of the Reply.
+	Unread []string
 
 	// returned: the operation is a call, whose result is Value also when it is nil.
 	returned bool
@@ -110,8 +122,8 @@ type Result struct {
 // Row is one record.
 type Row struct {
 	// ID is the id of the record. It is zero for a row that is no stored record, such as a
-	// group. It is no field: a record that is written back is addressed by it and does not
-	// have it among its fields.
+	// group. It is no field, and no filter finds a record by it: query.GetRecordRequest reads
+	// one, and to change or delete one ask for a field of its own.
 	ID value.RecordID
 	// Fields are the values by the names of the fields, or of the output columns.
 	Fields map[string]any
@@ -187,13 +199,15 @@ func text(v any) string {
 	return text
 }
 
-// replyOf makes the public reply of one that was named for Go.
-func replyOf(named *naming.Reply, request *named.Request) *Reply {
+// replyOf makes the public reply of one that was named for Go. scope is what its request was
+// written with.
+func replyOf(named *naming.Reply, request *named.Request, scope *dictionary.Scope) *Reply {
 	reply := &Reply{Kind: named.Kind, Members: named.Members, Unread: named.Passed}
+	r := reading{scope: scope, unread: named.Passed}
 	switch named.Kind {
 	case "batch", "tx_batch":
 		response, _ := named.Members["response"].(map[string]any)
-		reply.Results = resultsOf(response["results"], request.Operations())
+		reply.Results = r.results(response["results"], request.Operations())
 		reply.Results.Duration = microseconds(response["execution_time_us"])
 		if members, ok := response["transaction"].(map[string]any); ok {
 			reply.Results.Transaction = transactionOf(members)
@@ -201,11 +215,11 @@ func replyOf(named *naming.Reply, request *named.Request) *Reply {
 		delete(reply.Members, "response")
 	case "cursor_page":
 		page, _ := named.Members["page"].(map[string]any)
-		reply.Page, reply.Cursor, reply.More = resultOf("", page, nil), unsigned(named.Members["cursor_id"]), named.Members["has_more"] == true
+		reply.Page, reply.Cursor, reply.More = r.result("", page, nil), unsigned(named.Members["cursor_id"]), named.Members["has_more"] == true
 		clear(reply.Members)
 	case "record":
 		if record, ok := named.Members["record"].(naming.Record); ok {
-			reply.Page = &Result{Rows: []Row{rowOf(record)}}
+			reply.Page = &Result{Rows: []Row{rowOf(record)}, Unread: named.Passed}
 		}
 		clear(reply.Members)
 	}
@@ -216,20 +230,27 @@ func microseconds(v any) time.Duration {
 	return time.Duration(min(unsigned(v), math.MaxInt64/1000)) * time.Microsecond
 }
 
-// resultsOf orders results by the operations of their body.
-func resultsOf(v any, operations []named.Operation) *Results {
+// reading is what the results of one reply have in common.
+type reading struct {
+	scope  *dictionary.Scope
+	unread []string
+}
+
+// results orders results by the operations of their body.
+func (common reading) results(v any, operations []named.Operation) *Results {
 	named, _ := v.(map[string]any)
-	results := &Results{}
+	results := &Results{Unread: common.unread}
 	for i := range operations {
 		if members, ok := named[operations[i].Alias].(map[string]any); ok {
-			results.order = append(results.order, resultOf(operations[i].Alias, members, &operations[i]))
+			results.order = append(results.order, common.result(operations[i].Alias, members, &operations[i]))
 		}
 	}
 	return results
 }
 
-func resultOf(alias string, members map[string]any, op *named.Operation) *Result {
-	r := &Result{Alias: alias, Skipped: members["skipped"] == true, OperationID: text(members["op_id"])}
+func (common reading) result(alias string, members map[string]any, op *named.Operation) *Result {
+	r := &Result{Alias: alias, Skipped: members["skipped"] == true, OperationID: text(members["op_id"]), Unread: common.unread}
+	r.Unnumbered = op != nil && op.History && common.scope.Lacks(op.Repo, named.HistoryNames...)
 	records, _ := members["records"].([]naming.Record)
 	r.returned = op != nil && op.Name == "call" && len(records) == 0
 	r.take(records, op)
@@ -237,7 +258,7 @@ func resultOf(alias string, members map[string]any, op *named.Operation) *Result
 	case nil:
 	case map[string]any:
 		if op != nil && op.Name == "batch" {
-			r.Results = resultsOf(v, op.Operations)
+			r.Results = common.results(v, op.Operations)
 		} else {
 			r.Value = v
 		}
@@ -246,8 +267,9 @@ func resultOf(alias string, members map[string]any, op *named.Operation) *Result
 			r.Value = v
 			break
 		}
-		for _, turn := range v {
-			r.Turns = append(r.Turns, resultsOf(turn, op.Operations))
+		r.Turns = make([]*Results, len(v))
+		for i, turn := range v {
+			r.Turns[i] = common.results(turn, op.Operations)
 		}
 	default:
 		r.Value = v

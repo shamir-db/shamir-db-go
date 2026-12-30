@@ -1,8 +1,8 @@
 # ShamirDB client for Go
 
 Go client for [ShamirDB](https://github.com/shamir-db/shamir-db). Work in progress: requests
-and their results work; transactions of several requests, cursors and subscriptions have no
-types of their own yet.
+and their results work; transactions of several requests and cursors have no types of their
+own yet, and subscriptions are refused.
 
 ```go
 client, err := shamir.Open(ctx, "shamir+tcp://db.example.com:7331",
@@ -33,7 +33,8 @@ adults, err := shamir.Fetch[[]User](ctx, client, "app",
 | `value` | record ids, exact decimals and other values that Go has no type for |
 
 The first login needs the pin of the server, SHA-256 of its public key: ask its
-administrator, or accept the first server that answers with `shamir.TrustNewServer()`.
+administrator, or accept the first server that answers with `shamir.TrustNewServer()`. That
+needs a place where the pin is kept for the next start, `WithPinFile` or `WithPins`.
 
 Every error is a `*shamir.Error` and says whether the request is in effect: applied, not
 applied, or unknown. The client repeats nothing that may have run.

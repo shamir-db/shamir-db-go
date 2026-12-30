@@ -7,6 +7,8 @@
 package dictionary
 
 import (
+	"maps"
+	"slices"
 	"sync"
 
 	"github.com/shamir-db/shamir-db-go/internal/named"
@@ -23,6 +25,8 @@ type Dictionary struct {
 	// mark: all names with ids up to here are known, when whole is set.
 	mark  uint64
 	whole bool
+	// refused are the names that the user may not register.
+	refused map[string]struct{}
 }
 
 func newDictionary(incarnation [16]byte) *Dictionary {
@@ -55,24 +59,46 @@ func (d *Dictionary) position() (mark uint64, whole bool) {
 	return d.mark, d.whole
 }
 
-// find gives the ids of the names that are known, and the fields that have none: those that
-// may stay without one, and those that have to be registered.
-func (d *Dictionary) find(fields []named.WantedField) (ids map[string]uint64, absent, unregistered []string) {
+// found is what a dictionary knows of the names of a request.
+type found struct {
+	ids map[string]uint64
+	// absent: a name has no id and may stay so.
+	absent bool
+	// written and wished are those to register: the request writes them, or its reply is
+	// better with them. A name that was refused is no wish any more.
+	written, wished []string
+}
+
+func (d *Dictionary) find(fields []named.WantedField) found {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
-	ids = make(map[string]uint64, len(fields))
+	f := found{ids: make(map[string]uint64, len(fields))}
 	for _, field := range fields {
 		id, known := d.ids[field.Name]
+		_, refused := d.refused[field.Name]
 		switch {
 		case known:
-			ids[field.Name] = id
-		case field.Use == named.Read:
-			absent = append(absent, field.Name)
+			f.ids[field.Name] = id
+		case field.Use == named.Write:
+			f.written = append(f.written, field.Name)
+		case field.Use == named.Wish && !refused:
+			f.wished = append(f.wished, field.Name)
 		default:
-			unregistered = append(unregistered, field.Name)
+			f.absent = true
 		}
 	}
-	return ids, absent, unregistered
+	return f
+}
+
+func (d *Dictionary) refuse(names []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.refused == nil {
+		d.refused = map[string]struct{}{}
+	}
+	for _, name := range names {
+		d.refused[name] = struct{}{}
+	}
 }
 
 func (d *Dictionary) name(id uint64) (string, bool) {
@@ -99,15 +125,46 @@ func (d *Dictionary) hasAll(ids []uint64) bool {
 type Scope struct {
 	db    string
 	names named.Names
+
+	// The pages of a cursor share the scope of the request that has opened it.
+	mu    sync.RWMutex
 	repos map[string]*Dictionary
 }
 
 // Names are the ids for the body of the request.
 func (s *Scope) Names() named.Names { return s.names }
 
+// Lacks reports whether the request was written without an id for one of these names.
+func (s *Scope) Lacks(repo string, names ...string) bool {
+	return slices.ContainsFunc(names, func(name string) bool { return !s.has(repo, name) })
+}
+
+func (s *Scope) has(repo, name string) bool {
+	_, known := s.names[repo].IDs[name]
+	return known
+}
+
+func (s *Scope) dictionary(repo string) *Dictionary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.repos[repo]
+}
+
+func (s *Scope) declare(repo string, d *Dictionary) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.repos[repo] = d
+}
+
+func (s *Scope) declared() map[string]*Dictionary {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return maps.Clone(s.repos)
+}
+
 // Name gives the name of a field id in the dictionary that the request declares.
 func (s *Scope) Name(repo string, id uint64) (string, bool) {
-	d := s.repos[repo]
+	d := s.dictionary(repo)
 	if d == nil {
 		return "", false
 	}

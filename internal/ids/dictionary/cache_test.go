@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
@@ -19,8 +20,8 @@ type server struct {
 	mu          sync.Mutex
 	incarnation byte
 	names       []string
-	// refuse, if it is set, refuses every request.
-	refuse string
+	// refuse, if it is set, refuses every request, and refuseNames every registration.
+	refuse, refuseNames string
 	// before runs when a request arrives.
 	before func(ctx context.Context) error
 	log    []string
@@ -37,20 +38,21 @@ func (s *server) send(ctx context.Context, request *named.Request) (any, string,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	op := request.Operations()[0]
-	event := op.Name
 	since, _ := request.Get("batch", "queries", "names", "since").(uint64)
-	if op.Name == "interner_touch" {
+	event := "read all"
+	switch {
+	case op.Name == "interner_touch":
 		event = fmt.Sprintf("register %d", len(op.Registers))
-	} else if since > 0 {
+	case since > 0:
 		event = fmt.Sprintf("read after %d", since)
-	} else {
-		event = "read all"
 	}
 	s.log = append(s.log, event)
 	declared, _ := request.Get("batch", "queries", "names", "incarnation").([]byte)
 	switch {
 	case s.refuse != "":
 		return nil, s.refuse, errRefused
+	case s.refuseNames != "" && op.Name == "interner_touch":
+		return nil, s.refuseNames, errRefused
 	case len(declared) == 16 && declared[0] != s.incarnation:
 		return nil, codeMismatch, errRefused
 	}
@@ -86,6 +88,15 @@ func m(items ...any) msgpack.Map {
 	}
 	return out
 }
+
+// opened is a cache that the test closes.
+func opened(t *testing.T, s *server) *Cache {
+	c := New(s.send)
+	t.Cleanup(func() { c.Close(errClosed) })
+	return c
+}
+
+var errClosed = errors.New("closed")
 
 func (s *server) wantLog(t *testing.T, want ...string) {
 	t.Helper()
@@ -124,7 +135,7 @@ func grant(incarnation byte, complete bool, names ...string) []frame.Dictionary 
 
 func TestManyCallersAskOnce(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name"}}
-	c := New(s.send)
+	c := opened(t, s)
 	var group sync.WaitGroup
 	for range 32 {
 		group.Go(func() {
@@ -146,7 +157,7 @@ func TestManyCallersAskOnce(t *testing.T) {
 // somebody may have made it meanwhile.
 func TestNamesThatAreNotThere(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name"}}
-	c := New(s.send)
+	c := opened(t, s)
 	if ids := resolve(t, c, named.Read, "name", "late").Names()["main"].IDs; len(ids) != 1 {
 		t.Errorf("the ids are %v", ids)
 	}
@@ -173,7 +184,7 @@ func TestSizeOfARegistration(t *testing.T) {
 		{250, 256, []string{"register 240", "register 10"}},
 	} {
 		s := &server{incarnation: 1}
-		c := New(s.send)
+		c := opened(t, s)
 		names := make([]string, test.count)
 		for i := range names {
 			names[i] = fmt.Sprintf("%0*d", test.width, i)
@@ -188,7 +199,7 @@ func TestSizeOfARegistration(t *testing.T) {
 
 func TestNamesOfAGrant(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name", "age"}}
-	c := New(s.send)
+	c := opened(t, s)
 	c.Apply(grant(1, true, "name"))
 	if ids := resolve(t, c, named.Read, "name").Names()["main"].IDs; ids["name"] != 1 {
 		t.Errorf("the ids are %v", ids)
@@ -212,7 +223,7 @@ func TestNamesOfAGrant(t *testing.T) {
 	s.wantLog(t)
 
 	// Names that did not fit into the grant are read when they are needed.
-	c = New(s.send)
+	c = opened(t, s)
 	c.Apply(grant(1, false))
 	scope := resolve(t, c, named.Read)
 	if scope.Names()["main"].Incarnation != [16]byte{1} {
@@ -225,7 +236,7 @@ func TestNamesOfAGrant(t *testing.T) {
 
 func TestAReplacedDictionaryIsReadAgain(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name"}}
-	c := New(s.send)
+	c := opened(t, s)
 	resolve(t, c, named.Read, "name")
 	s.incarnation, s.names = 2, []string{"city", "name"}
 	scope := resolve(t, c, named.Write, "name", "age")
@@ -250,7 +261,7 @@ func TestAReplacedDictionaryIsReadAgain(t *testing.T) {
 
 func TestARefusingServer(t *testing.T) {
 	s := &server{incarnation: 1, refuse: "unknown_repo"}
-	c := New(s.send)
+	c := opened(t, s)
 	// Then it is for the server to judge the request, which may create the repository.
 	if scope := resolve(t, c, named.Read); len(scope.Names()) != 0 {
 		t.Errorf("the scope is %v", scope.Names())
@@ -275,7 +286,7 @@ func TestARefusingServer(t *testing.T) {
 func TestNamesOfAReply(t *testing.T) {
 	ctx := context.Background()
 	s := &server{incarnation: 1, names: []string{"name"}}
-	c := New(s.send)
+	c := opened(t, s)
 	scope := resolve(t, c, named.Read, "name")
 	s.names = append(s.names, "late")
 	if err := c.Read(ctx, scope, map[string][]uint64{"main": {2}}); err != nil {
@@ -296,7 +307,7 @@ func TestNamesOfAReply(t *testing.T) {
 	}
 
 	// The request has made the repository, so it has declared no dictionary.
-	fresh := New(s.send)
+	fresh := opened(t, s)
 	s.refuse = "unknown_repo"
 	made := resolve(t, fresh, named.Read)
 	s.refuse = ""
@@ -308,31 +319,189 @@ func TestNamesOfAReply(t *testing.T) {
 	}
 }
 
-// Whoever waits for the answer to another caller goes when its context ends, and the other
-// one gets the answer.
-func TestAContextThatEndsWhileWaiting(t *testing.T) {
-	arrived, answer := make(chan struct{}), make(chan struct{})
+// The answer belongs to all who wait: whoever has asked goes when its context ends, and the
+// others get what it has begun. The clock of synctest tells that both of them wait.
+func TestAReadingOutlivesItsCaller(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		answer := make(chan struct{})
+		s := &server{incarnation: 1, names: []string{"name"}, before: func(context.Context) error {
+			<-answer
+			return nil
+		}}
+		c := opened(t, s)
+		ask := func(ctx context.Context) chan error {
+			answered := make(chan error, 1)
+			go func() {
+				_, err := c.Resolve(ctx, "app", wanted(named.Read, "name"))
+				answered <- err
+			}()
+			synctest.Wait()
+			return answered
+		}
+		asking, end := context.WithCancel(context.Background())
+		first, second := ask(asking), ask(context.Background())
+		end()
+		if err := <-first; !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), `"main"`) {
+			t.Errorf("the caller that has ended: %v", err)
+		}
+		close(answer)
+		if err := <-second; err != nil {
+			t.Errorf("the other one: %v", err)
+		}
+		s.wantLog(t, "read all")
+	})
+}
+
+// Two callers need the same new name: the second one waits for the registration of the first.
+func TestTwoCallersRegisterOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		answer := make(chan struct{}, 1)
+		s := &server{incarnation: 1, before: func(context.Context) error {
+			<-answer
+			return nil
+		}}
+		c := opened(t, s)
+		c.Apply(grant(1, true))
+		answered := make(chan error, 2)
+		for range 2 {
+			go func() {
+				_, err := c.Resolve(context.Background(), "app", wanted(named.Write, "age"))
+				answered <- err
+			}()
+			synctest.Wait()
+		}
+		answer <- struct{}{}
+		for range 2 {
+			if err := <-answered; err != nil {
+				t.Error(err)
+			}
+		}
+		s.wantLog(t, "register 1")
+	})
+}
+
+// A question that fails for one name is no answer for who needs another one, and a reading
+// that fails is one for all.
+func TestAnAnswerThatIsAFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		answer := make(chan struct{})
+		s := &server{incarnation: 1, names: []string{"name"}, refuseNames: "access_denied", before: func(context.Context) error {
+			<-answer
+			return nil
+		}}
+		c := opened(t, s)
+		c.Apply(grant(1, true))
+		ask := func(use named.Use, name string) chan error {
+			answered := make(chan error, 1)
+			go func() {
+				_, err := c.Resolve(context.Background(), "app", wanted(use, name))
+				answered <- err
+			}()
+			synctest.Wait()
+			return answered
+		}
+		writer, reader := ask(named.Write, "age"), ask(named.Read, "name")
+		close(answer)
+		if err := <-writer; err == nil || !strings.Contains(err.Error(), `"age"`) {
+			t.Errorf("the refused name: %v", err)
+		}
+		if err := <-reader; err != nil {
+			t.Errorf("a read of another name: %v", err)
+		}
+		s.wantLog(t, "register 1", "read all")
+
+		s.refuse = "unknown_repo"
+		c.ForgetRepo("app", "main")
+		answer = make(chan struct{})
+		first, second := ask(named.Read, "name"), ask(named.Read, "age")
+		close(answer)
+		for _, answered := range []chan error{first, second} {
+			var failed *Error
+			if err := <-answered; !errors.As(err, &failed) || failed.Refused != "unknown_repo" {
+				t.Errorf("a reading that is refused: %v", err)
+			}
+		}
+		s.wantLog(t, "read all")
+	})
+}
+
+// A name that is only wished for is registered, and where that is refused the read goes on.
+func TestNamesThatAreWished(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name"}}
-	s.before = func(context.Context) error {
-		arrived <- struct{}{}
-		<-answer
-		return nil
+	c := opened(t, s)
+	if scope := resolve(t, c, named.Wish, "_version", "_ts"); scope.Lacks("main", "_version", "_ts") {
+		t.Error("the names were not registered")
 	}
-	c := New(s.send)
-	first := make(chan error)
-	go func() {
-		_, err := c.Resolve(context.Background(), "app", wanted(named.Read, "name"))
-		first <- err
-	}()
-	<-arrived
-	ended, end := context.WithCancel(context.Background())
-	end()
-	if _, err := c.Resolve(ended, "app", wanted(named.Read, "name")); !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), `"main"`) {
-		t.Errorf("got %v", err)
+	s.wantLog(t, "read all", "register 2")
+	for _, code := range []string{"access_denied", "read_only_replica"} {
+		s = &server{incarnation: 1, names: []string{"name"}, refuseNames: code}
+		c = opened(t, s)
+		for range 2 {
+			if scope := resolve(t, c, named.Wish, "_version", "_ts"); !scope.Lacks("main", "_ts") {
+				t.Error("names that nobody has made are there")
+			}
+		}
+		// They are not asked for again, but somebody else may have made them.
+		s.wantLog(t, "read all", "register 2", "read after 1")
+		s.names = append(s.names, "_version", "_ts")
+		if scope := resolve(t, c, named.Wish, "_version", "_ts"); scope.Lacks("main", "_version", "_ts") {
+			t.Error("the names of another writer were not found")
+		}
 	}
-	close(answer)
-	if err := <-first; err != nil {
-		t.Error(err)
+	s = &server{incarnation: 1, refuseNames: "internal"}
+	if _, err := opened(t, s).Resolve(context.Background(), "app", wanted(named.Wish, "_ts")); err == nil {
+		t.Error("a server that fails is no server that refuses")
+	}
+}
+
+// What is not used for longest goes, and what was never learned is not kept at all.
+func TestTheCacheIsBounded(t *testing.T) {
+	s := &server{incarnation: 1, names: []string{"name"}}
+	c := opened(t, s)
+	ask := func(db string) error {
+		_, err := c.Resolve(context.Background(), db, wanted(named.Read, "name"))
+		return err
+	}
+	for i := range maxPlaces + 10 {
+		if err := errors.Join(ask(fmt.Sprint("db", i)), ask("db0")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(c.places) != maxPlaces {
+		t.Errorf("%d repositories are kept", len(c.places))
+	}
+	s.mu.Lock()
+	s.log = nil
+	s.mu.Unlock()
+	if err := errors.Join(ask("db0"), ask("db1")); err != nil {
+		t.Fatal(err)
 	}
 	s.wantLog(t, "read all")
+	s.refuse = "unknown_db"
+	if err := ask("nobody"); err == nil || len(c.places) != maxPlaces {
+		t.Errorf("an unknown database is kept: %v, %d", err, len(c.places))
+	}
+}
+
+func TestCloseEndsTheQuestions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := &server{incarnation: 1, before: func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}}
+		c := New(s.send)
+		answered := make(chan error, 1)
+		go func() {
+			_, err := c.Resolve(context.Background(), "app", wanted(named.Read, "name"))
+			answered <- err
+		}()
+		synctest.Wait()
+		c.Close(errClosed)
+		if err := <-answered; !errors.Is(err, errClosed) {
+			t.Errorf("a question that was ended: %v", err)
+		}
+		if _, err := c.Resolve(context.Background(), "app", wanted(named.Read, "name")); !errors.Is(err, errClosed) {
+			t.Errorf("a question after the end: %v", err)
+		}
+	})
 }

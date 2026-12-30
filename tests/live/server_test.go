@@ -24,7 +24,7 @@ const (
 	programVariable  = "SHAMIR_SERVER_BIN"
 	requiredVariable = "SHAMIR_LIVE_REQUIRED"
 
-	admin         = "admin"
+	superuser     = "admin"
 	adminPassword = "correct horse battery staple"
 )
 

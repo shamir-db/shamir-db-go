@@ -43,11 +43,16 @@ const (
 	ErrProtocol Code = "protocol_violation"
 	// ErrDecode: a result does not fit the Go type it is decoded into.
 	ErrDecode Code = "decode_failed"
-	// ErrLoginRefused: a wrong password or key, or an account that is locked.
+	// ErrLoginRefused: a wrong password or key, or an account that is locked. The server
+	// says so by closing the connection. Without TLS a server that breaks off at this moment
+	// looks the same.
 	ErrLoginRefused Code = "login_refused"
-	// ErrUnknownServer: there is no pin of the server yet, and ErrPinMismatch: it is not
-	// the one of the pin. Error.ServerPin has the one that the server has shown.
+	// ErrUnknownServer: there is no pin of the server yet. ErrPinRotated: the server has
+	// another key than that of the pin, which has signed the change; TrustRotation follows
+	// it. ErrPinMismatch: it is another server, or somebody in its place. Error.ServerPin has
+	// the pin that the server has shown.
 	ErrUnknownServer Code = "unknown_server"
+	ErrPinRotated    Code = "pin_rotated"
 	ErrPinMismatch   Code = "pin_mismatch"
 	// ErrCertificate: the TLS certificate of the server is not one of WithRoots.
 	ErrCertificate Code = "certificate_rejected"
@@ -78,6 +83,8 @@ const (
 	ErrResultTooLarge       Code = "result_too_large"
 	ErrServerBusy           Code = "server_busy"
 	ErrRateLimited          Code = "rate_limited"
+	ErrCursorNotFound       Code = "cursor_not_found"
+	ErrCursorExpired        Code = "cursor_expired"
 	ErrSessionExpired       Code = "session_expired"
 )
 
@@ -181,6 +188,12 @@ type Fault struct {
 	// Row is the record of the operation, Turn that of a loop, both counted from 0, and
 	// Limit the limit that was passed. They are nil when the server does not say them.
 	Row, Turn, Limit *uint64
+	// Member is the number of a member of the request that the server could not read, as its
+	// wire dictionary has it.
+	Member *uint64
+	// Unnamed says in words what the client has no name for: "the operation [1 9]". It is
+	// empty but for a request that the client has written wrongly.
+	Unnamed string
 	// Faults are the refusals behind this one, one for each field.
 	Faults []Fault
 }
@@ -200,12 +213,26 @@ func (f *Fault) has(code Code) bool {
 func faultOf(f *naming.Fault) *Fault {
 	out := &Fault{
 		Code: Code(f.Code), Repo: f.Repo, Path: f.Path, PathIDs: f.PathIDs, Operations: f.Operations, Column: f.Column,
-		Row: f.Row, Turn: f.Turn, Limit: f.Limit,
+		Row: f.Row, Turn: f.Turn, Limit: f.Limit, Member: f.GrammarMember, Unnamed: unnamedOf(f),
 	}
 	for _, leaf := range f.Faults {
 		out.Faults = append(out.Faults, *faultOf(leaf))
 	}
 	return out
+}
+
+func unnamedOf(f *naming.Fault) string {
+	var parts []string
+	if f.RepoSlot != nil {
+		parts = append(parts, fmt.Sprintf("the repository %d", *f.RepoSlot))
+	}
+	if f.OperationSlots != nil {
+		parts = append(parts, fmt.Sprintf("the operation %d", f.OperationSlots))
+	}
+	if f.ColumnSlot != nil {
+		parts = append(parts, fmt.Sprintf("the column %d", *f.ColumnSlot))
+	}
+	return strings.Join(parts, ", ")
 }
 
 // place says where in the request a fault is. With one refused field it is that field.
@@ -236,7 +263,34 @@ func (f *Fault) place() string {
 	case field.PathIDs != nil:
 		parts = append(parts, fmt.Sprintf("the field with the ids %d", field.PathIDs))
 	}
+	if repo := field.Repo; repo != "" && (repo != "main" || field.Path == nil && field.PathIDs == nil) {
+		parts = append(parts, fmt.Sprintf("repository %q", repo))
+	}
+	if f.Member != nil {
+		parts = append(parts, fmt.Sprintf("member %d of the wire dictionary", *f.Member))
+	}
+	if f.Unnamed != "" {
+		parts = append(parts, f.Unnamed)
+	}
 	return strings.Join(parts, ", ")
+}
+
+// vague says what may stand behind a code that the server gives for many reasons. It sends
+// no words, so without a detail beside the code only its log has the reason.
+var vague = map[Code]string{
+	ErrValidation:           "a rule of the table, a field name that the server keeps for itself, or a limit of the batch such as query.MaxQueries",
+	ErrInvalidRequest:       "an operation that is not possible in this way or at this place",
+	"unsupported_operation": "the server does not do this, at least not in this combination",
+	"internal":              "a failure inside of the server",
+}
+
+// hint is what to add to the words of a refusal that names nothing.
+func (f *Fault) hint() string {
+	why := vague[f.Code]
+	if why == "" || f.place() != "" || len(f.Faults) > 0 || f.Limit != nil {
+		return ""
+	}
+	return ": " + why + "; the server says no more here, its log has the reason"
 }
 
 // refusalOf is the error of a request that the server has refused or not committed.
@@ -256,6 +310,7 @@ func refusalOf(r *naming.Refusal) *Error {
 		}
 		e.Transaction = transactionOf(named)
 	}
+	e.Message += f.hint()
 	for i := range f.Faults {
 		between := ", "
 		if i == 0 {
@@ -283,7 +338,8 @@ func failed(err error, effects outcome.Effects, left Outcome) *Error {
 		// Nothing of the request itself was sent, or its reply is there and has no names.
 		e := *failed(names.Err, effects, left)
 		e.Message, e.Outcome, e.Err = names.Error(), left, err
-		e.Retryable = e.Retryable && left == NotApplied
+		// To register a name twice does no more than once, so a lost answer is no obstacle.
+		e.Retryable = (e.Retryable || e.Code == ErrConnection) && left == NotApplied
 		if errors.Is(err, dictionary.ErrReplaced) {
 			e.Code = ErrDictionaryMismatch
 		}
@@ -354,6 +410,9 @@ func (e *Error) take(cause *fault.Error) {
 	if cause.Server != nil {
 		pin := Pin(cause.Server.PresentedPin)
 		e.ServerPin = &pin
+		if cause.Server.Rotation != nil {
+			e.Code = ErrPinRotated
+		}
 		e.Message += "; the server has shown the pin " + pin.String()
 	}
 }

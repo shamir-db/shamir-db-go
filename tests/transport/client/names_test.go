@@ -94,7 +94,8 @@ func TestAReadRegistersNothing(t *testing.T) {
 	}
 }
 
-// Two callers that need the same new name wait for one registration.
+// Two callers that need the same new name cause one registration. That the second one waits
+// for it is in the tests of package dictionary, where the clock can tell.
 func TestTwoCallersRegisterOnce(t *testing.T) {
 	d := newDatabase("name")
 	reached, release := make(chan struct{}), make(chan struct{})
@@ -186,6 +187,117 @@ func TestARepositoryThatIsAlwaysAnother(t *testing.T) {
 	wantError(t, "a function that was refused", err, shamir.ErrDictionaryMismatch, shamir.OutcomeUnknown)
 	if sent := requests.Load(); sent != 1 {
 		t.Errorf("a function was called %d times", sent)
+	}
+}
+
+// A call may have run before it was refused for its dictionary, so it is not sent again. The
+// dictionary is given up all the same, or every later call would be refused.
+func TestACallAfterAReplacedRepository(t *testing.T) {
+	d := newDatabase("name")
+	client, _ := start(t, d)
+	if _, err := client.Run(patient(t), "app", query.Call("pay", 40)); err != nil {
+		t.Fatal(err)
+	}
+	d.replace("main", "other")
+	_, err := client.Run(patient(t), "app", query.Call("pay", 40))
+	wantError(t, "a call with the former dictionary", err, shamir.ErrDictionaryMismatch, shamir.OutcomeUnknown)
+	if _, err := client.Run(patient(t), "app", query.Call("pay", 40)); err != nil {
+		t.Errorf("the next call: %v", err)
+	}
+	wantSeen(t, d, "read main", "stale main", "read main")
+
+	// The server knows an id no more that the client has.
+	d.swap(func(a *asked) error { return a.reply(refusal(faultUnknownID)) })
+	_, err = client.Run(patient(t), "app", users("other"))
+	wantError(t, "an id that the server does not know", err, "unknown_field_id", shamir.NotApplied)
+	d.swap(nil)
+	if _, err := client.Run(patient(t), "app", users("other")); err != nil {
+		t.Error(err)
+	}
+	wantSeen(t, d, "read main", "stale main", "read main", "read main")
+}
+
+// A batch that drops a repository and makes it again declares neither: the old one is gone
+// when its last operations run, and the new one has no names yet.
+func TestARepositoryThatTheBatchMakes(t *testing.T) {
+	d := newDatabase("name")
+	var scopes atomic.Int32
+	d.answer = func(a *asked) error {
+		scopes.Store(int32(len(a.scopes())))
+		return a.reply(batch(m(1, []any{}), m(1, []any{}), m(1, []any{})))
+	}
+	client, _ := start(t, d)
+	if _, err := client.Run(patient(t), "app", users("name")); err != nil {
+		t.Fatal(err)
+	}
+	again := func(table string) shamir.NamedJSON {
+		return shamir.NamedJSON(`{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {
+			"a": {"drop_repo": "main", "cascade": true}, "b": {"create_repo": "main"}, "c": {"create_table": "users"` + table + `}
+		}}}`)
+	}
+	if _, err := client.Do(patient(t), again(`, "retention": {"max_count": 5}`)); err != nil {
+		t.Fatal(err)
+	}
+	if declared := scopes.Load(); declared != 0 {
+		t.Errorf("the batch declares %d dictionaries", declared)
+	}
+	_, err := client.Do(patient(t), again(`, "schema": [{"path": ["name"], "type": "string"}]`))
+	failure := wantError(t, "field names of a repository that is not there yet", err, shamir.ErrInvalid, shamir.NotApplied)
+	if !strings.Contains(failure.Message, `"main"`) {
+		t.Errorf("the message is %q", failure.Message)
+	}
+	wantSeen(t, d, "read main")
+}
+
+// The server gives the versions of a record their number and time only under names that have
+// ids, so this read makes them. A user who may not do that gets the versions without.
+func TestAFullHistory(t *testing.T) {
+	d := newDatabase("name")
+	client, _ := start(t, d)
+	history := query.From("users").History()
+	result, err := client.Run(patient(t), "app", history)
+	if err != nil || result.Unnumbered {
+		t.Errorf("got %+v, %v", result, err)
+	}
+	wantSeen(t, d, "read main", "register main _version _ts")
+	if _, err = client.Run(patient(t), "app", history); err != nil {
+		t.Fatal(err)
+	}
+	wantSeen(t, d, "read main", "register main _version _ts")
+
+	d = newDatabase("name")
+	d.refuseNames(faultDenied)
+	client, _ = start(t, d)
+	for range 2 {
+		if result, err = client.Run(patient(t), "app", history); err != nil || !result.Unnumbered {
+			t.Errorf("without the right to register: got %+v, %v", result, err)
+		}
+	}
+	// The second time the client looks whether somebody else has made the names, and does
+	// not ask for them again.
+	wantSeen(t, d, "read main", "register main _version _ts", "read main")
+	if result, err = client.Run(patient(t), "app", history.Select(query.Field("name"))); err != nil || result.Unnumbered {
+		t.Errorf("a history of one column: got %+v, %v", result, err)
+	}
+}
+
+func TestCorruptRecords(t *testing.T) {
+	d := newDatabase("name")
+	d.answer = func(a *asked) error {
+		corrupt := []any{m(0, "users", 1, someID), m(0, "users", 1, someID)}
+		return a.reply(batch(m(1, []any{row(someID, uint64(1), "Ada")}, 8, corrupt)))
+	}
+	client, _ := start(t, d)
+	_, err := shamir.Fetch[[]map[string]any](patient(t), client, "app", users("name"))
+	if failure := wantError(t, "a result that lacks records", err, shamir.ErrDecode, shamir.Applied); !strings.Contains(failure.Message, "2 records") {
+		t.Errorf("the message is %q", failure.Message)
+	}
+	result, err := client.Run(patient(t), "app", users("name"))
+	if err != nil || len(result.Corrupt) != 2 || len(result.Rows) != 1 {
+		t.Fatalf("got %+v, %v", result, err)
+	}
+	if good, err := shamir.Decode[map[string]string](result.Rows[0]); err != nil || good["name"] != "Ada" {
+		t.Errorf("the good record is %v, %v", good, err)
 	}
 }
 
@@ -289,7 +401,62 @@ func TestPagesOfACursor(t *testing.T) {
 	}
 	// The cursor is at its end, so nothing is remembered of it.
 	_, err = client.Do(patient(t), query.FetchNextRequest(cursor, 0))
-	wantError(t, "a page of an unknown cursor", err, shamir.ErrProtocol, shamir.Applied)
+	wantError(t, "a page of a cursor at its end", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+}
+
+// The numbers of cursors begin anew when the server does, so an old one may be the number of
+// another cursor then.
+func TestCursorsOfASession(t *testing.T) {
+	d := newDatabase("name")
+	var fetched atomic.Int32
+	d.answer = func(a *asked) error {
+		if a.kind == requestFetchNext && fetched.Add(1) == 1 {
+			return a.reply(refusal(faultCursorExpired))
+		}
+		return a.reply(m(22, m(0, 7, 1, m(1, []any{}), 2, true)))
+	}
+	client, server := start(t, d)
+	opening, next := query.CreateCursorRequest("app", users("name"), 1), query.FetchNextRequest(7, 0)
+	open := func() {
+		t.Helper()
+		if _, err := client.Do(patient(t), opening); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open()
+	_, err := client.Do(patient(t), next)
+	wantError(t, "a cursor that the server has ended", err, shamir.ErrCursorExpired, shamir.NotApplied)
+	_, err = client.Do(patient(t), next)
+	wantError(t, "the same once more", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+	open()
+	if _, err := client.Do(patient(t), next); err != nil {
+		t.Error(err)
+	}
+
+	before := d.swap(func(a *asked) error { return errors.Join(a.Refuse(a.id, "session_expired"), errCut) })
+	_, err = client.Run(patient(t), "app", users("name"))
+	wantError(t, "a request in a session that is over", err, shamir.ErrSessionExpired, shamir.NotApplied)
+	d.swap(before)
+	server.ForgetSession()
+	sent := fetched.Load()
+	for _, request := range []shamir.Request{next, query.CancelCursorRequest(7)} {
+		_, err = client.Do(patient(t), request)
+		wantError(t, "a cursor of the last session", err, shamir.ErrCursorNotFound, shamir.NotApplied)
+	}
+	if fetched.Load() != sent {
+		t.Error("the server was asked for a cursor of another session")
+	}
+}
+
+func TestSubscriptionsAreRefused(t *testing.T) {
+	d := newDatabase("name")
+	client, _ := start(t, d)
+	watch := query.Subscribe(query.Watch("users"))
+	_, err := client.Run(patient(t), "app", watch)
+	wantError(t, "a subscription", err, shamir.ErrInvalid, shamir.NotApplied)
+	_, err = client.Execute(patient(t), "app", query.NewBatch().Add("a", query.SubBatch(query.NewBatch().Add("b", watch))))
+	wantError(t, "a subscription inside of a batch", err, shamir.ErrInvalid, shamir.NotApplied)
+	wantSeen(t, d)
 }
 
 func TestRequestsThatAreWrong(t *testing.T) {
