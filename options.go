@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	username "github.com/shamir-db/shamir-db-go/internal/session/account"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
@@ -74,7 +75,7 @@ func (c Credentials) of(account string) (link.Credentials, func(), error) {
 		return nil, nil, invalid("the credentials are missing: use Password or Key", nil)
 	case account == "":
 		account = c.account
-	case c.account != "" && c.account != account:
+	case c.account != "" && !isSameAccount(c.account, account):
 		return nil, nil, invalid("the address and the credentials name different accounts", nil)
 	}
 	if account == "" {
@@ -82,6 +83,14 @@ func (c Credentials) of(account string) (link.Credentials, func(), error) {
 	}
 	with, wipe := c.make(account)
 	return with, wipe, nil
+}
+
+// isSameAccount compares names as the server does, for which Alice and alice are one account.
+func isSameAccount(one, other string) bool {
+	first, err := username.Normalize(one)
+	second, also := username.Normalize(other)
+	// The login refuses a name that can be none.
+	return one == other || err == nil && also == nil && first == second
 }
 
 // Pin is SHA-256 of the public key of a server. The login proves that the server has that

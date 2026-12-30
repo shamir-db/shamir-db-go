@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"encoding/hex"
 	"errors"
+	"fmt"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/internal/session/login"
+	"github.com/shamir-db/shamir-db-go/internal/wire"
 )
 
 // Session is one connection after its login.
@@ -19,6 +21,8 @@ type Session struct {
 	grant  *frame.Grant
 	holder holder
 	next   uint64
+	// changing are both nonces of a change of the password.
+	changing []byte
 }
 
 // Request is one request of the client, checked.
@@ -121,3 +125,128 @@ func (s *Session) Push(subscription, sequence uint64, data []byte) error {
 
 // Send sends any frame.
 func (s *Session) Send(items ...any) error { return send(s.Conn, items...) }
+
+// Tree is an object of the numeric wire: pairs of a number and a value. An int stands for the
+// unsigned number that the wire has.
+func Tree(pairs ...any) msgpack.Map {
+	unsigned := func(v any) any {
+		if number, isInt := v.(int); isInt {
+			return uint64(number)
+		}
+		return v
+	}
+	tree := msgpack.Map{}
+	for i := 0; i < len(pairs); i += 2 {
+		tree = append(tree, msgpack.Entry{Key: unsigned(pairs[i]), Value: unsigned(pairs[i+1])})
+	}
+	return tree
+}
+
+// Member gives a member of a Tree by the numbers that lead to it, or nil.
+func Member(tree any, numbers ...int) any {
+	for _, number := range numbers {
+		entries, _ := tree.(msgpack.Map)
+		tree = nil
+		for _, entry := range entries {
+			if entry.Key == any(uint64(number)) {
+				tree = entry.Value
+			}
+		}
+	}
+	return tree
+}
+
+// Asked is a request that was read: its number and its members.
+type Asked struct {
+	*Session
+	ID      uint32
+	Kind    uint64
+	Members any
+}
+
+// Numeric is a Handle that gives requests as trees. answer runs on the goroutine of the
+// connection and gives the reply, or nil for none; an error ends the connection. A ping is
+// answered without it.
+func Numeric(answer func(a *Asked) (reply any, err error)) func(s *Session, r Request) error {
+	return func(s *Session, r Request) error {
+		decoded, err := wire.DecodeRequest(r.Body)
+		if err != nil {
+			return err
+		}
+		a := &Asked{Session: s, ID: r.ID}
+		switch decoded := decoded.(type) {
+		case uint64:
+			a.Kind = decoded
+		case msgpack.Map:
+			if len(decoded) != 1 {
+				return errors.New("a request with several names")
+			}
+			a.Kind, _ = decoded[0].Key.(uint64)
+			a.Members = decoded[0].Value
+		}
+		const ping, pong = 0, uint64(0)
+		if a.Kind == ping {
+			return a.Answer(pong)
+		}
+		reply, err := answer(a)
+		if err != nil || reply == nil {
+			return err
+		}
+		return a.Answer(reply)
+	}
+}
+
+// Answer sends a reply.
+func (a *Asked) Answer(reply any) error {
+	body, err := msgpack.Encode(reply)
+	if err != nil {
+		// An error would only end the connection, and the test would take that for a cut.
+		panic(fmt.Sprintf("the test makes a reply that can not be written: %v", err))
+	}
+	return a.Reply(a.ID, body)
+}
+
+// Last sends the reply to a request that has ended the session, as the real server does it: it
+// answers nothing more and lets the client close first. A client that does not know of the end
+// sends a frame instead: before the server closes then, it does what comes next.
+func (a *Asked) Last(reply any, next ...func()) error {
+	a.server.ForgetSession()
+	if err := a.Answer(reply); err != nil {
+		return err
+	}
+	_, _ = a.Read()
+	for _, do := range next {
+		do()
+	}
+	return errors.New("the session is over")
+}
+
+// Numbers of a batch.
+const (
+	requestExecute = 2
+	replyBatch     = 3
+	replyFault     = 14
+)
+
+// Operation is the one operation of a batch, its number and its members.
+func (a *Asked) Operation() (number uint64, members any) {
+	queries, _ := Member(a.Members, 2, 7).(msgpack.Map)
+	if a.Kind != requestExecute || len(queries) != 1 {
+		return 0, nil
+	}
+	operation, _ := Member(queries[0].Value, 0).(msgpack.Map)
+	if len(operation) != 1 {
+		return 0, nil
+	}
+	number, _ = operation[0].Key.(uint64)
+	return number, operation[0].Value
+}
+
+// Batch is the reply to a batch whose one operation has this record.
+func Batch(record any) msgpack.Map {
+	result := Tree(1, []any{record})
+	return Tree(replyBatch, Tree(0, Tree(0, 1, 1, Tree(0, result), 2, []any{[]any{uint64(0)}}, 4, 5)))
+}
+
+// Refusal is the reply with this code of a fault.
+func Refusal(code int) msgpack.Map { return Tree(replyFault, Tree(0, code)) }

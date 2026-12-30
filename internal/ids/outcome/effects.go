@@ -117,9 +117,15 @@ type Effects struct {
 // Of gives the effects of a request.
 func Of(request *named.Request) Effects {
 	op := request.Op()
-	switch {
-	case op == "execute" || op == "tx_execute":
+	if op == "execute" || op == "tx_execute" {
 		return ofBatch(request.Operations(), request.Get("batch", "transactional") == true, op == "tx_execute")
+	}
+	return OfOp(op)
+}
+
+// OfOp gives the effects of a request that is no batch, by its name.
+func OfOp(op string) Effects {
+	switch {
 	case readingRequests.has(op):
 		return Effects{reach: reachNothing, repeatable: true}
 	case op == "tx_commit":

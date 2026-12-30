@@ -50,8 +50,33 @@
   batch or a call for each change, all with names. The end of a subscription is always an
   error that says why and how to go on. `Do` still refuses a subscription.
 - `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
+- `Client.ChangePassword`: the server gets neither of the two passwords, the client goes on with
+  the new one, and after a lost answer it finds out whether the change is in effect.
+  `ActiveKeys` says what becomes of the login keys.
+- `Client.EnrollKey` and `shamir.GenerateSigner`: a login key for the own account, and for
+  another user with `admin.ForUser`. `LoginKey.Credentials` log in with it.
+- Package `migrate`: a `Set` of migrations whose method `Up` applies what a database lacks, at
+  every start of a program and from several programs at once, and takes up what was interrupted;
+  `Status` and `Plan` compare a database with the program. A migration that was edited is
+  `ErrChanged`, missing numbers are `ErrGap`, a program older than the database gets `ErrAhead`,
+  and a read replica answers with `ErrReadReplica`.
+- `Migration.ID` and `Migration.Ordinal`.
+- `Client.Session`: the account, the end of the session, the version of the query language, the
+  pin of the server, and a change of its key that is under way.
+- Waiting for what the server does on its own, bounded by the context: `Client.WaitBackup`,
+  `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
+  `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
+- The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
+
 
 ### Fixed
+- After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the
+  own account the next request opens another session. It could go over the connection that the
+  server no longer reads, and fail. After any other request that may have ended the own session,
+  such as a revoked login key or a new role, the client asks the server first whether it is
+  still there.
+- `Client.SetCredentials` takes the same account in other letters, `Alice` and `alice`.
+- A former password is cleared as soon as no login uses it, not only by `Close`.
 - `query.Insert` refuses field names such as `$ref` and `$fn`, which the server takes in no
   new record.
 - The refusal of a filter on the record id says what to use in its place.

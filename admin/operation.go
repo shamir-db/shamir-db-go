@@ -6,8 +6,8 @@ import (
 )
 
 // StartBackup begins a copy of all data of this server into a directory of it, while it
-// goes on working. There is one at a time. BackupStatus says how far it is; only one that
-// has come to its end can be restored.
+// goes on working. There is one at a time. BackupStatus says how far it is, Client.WaitBackup
+// waits for its end; only one that has come to that can be restored.
 func StartBackup(to string) Op {
 	made := newOp("StartBackup", "start_backup", "to").Set("start_backup", true)
 	return Op{operation{made.Put("to", directory(to), "to")}}
@@ -25,7 +25,7 @@ type StartExportOp struct{ operation }
 // StartExport begins an export of a part of the data into the directory that the server
 // is configured with, without the modules of functions. It is the only operation of its
 // batch, and the database is that of the request. ExportStatus of the same session says how
-// far it is and names the file.
+// far it is and names the file, and Client.WaitExport waits for that.
 func StartExport(scope Scope) StartExportOp {
 	made := draft.Operation("admin.StartExportOp", "StartExport",
 		"start_export", "database", "repo", "table", "schema_only",

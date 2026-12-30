@@ -17,6 +17,8 @@ import (
 type sessionFacts struct {
 	account string
 	pin     identity.Pin
+	// change is the change of the server's key that was under way at the login, or nil.
+	change *fault.Rotation
 	// serverVersion is the version of the server's key, 0 when it was not said.
 	serverVersion uint64
 	binding       identity.Binding
@@ -132,6 +134,10 @@ func (s *Session) Account() string { return s.facts.account }
 // Pin is the pin of the server that opened the session. Save it after a login
 // that accepted a new server or a rotation.
 func (s *Session) Pin() identity.Pin { return s.facts.pin }
+
+// Change is the change of the server's key that was under way at the login, or nil. The pin of
+// the session is that of the new key.
+func (s *Session) Change() *fault.Rotation { return s.facts.change }
 
 // ExpiresAtNS ends the session in Unix nanoseconds; a reconnect does not move it.
 func (s *Session) ExpiresAtNS() uint64 { return s.grant.ExpiresAtNS }
