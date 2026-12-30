@@ -14,14 +14,16 @@
 // values that was never text; see package value and the package tree here. The numbers
 // and defaults come from package schema, as those of the numeric codec do.
 //
-// Replies are the other half of the form and still to come: a decoded reply with its
-// ids and slots turned back into names, labels and aliases. Request.Operations and
-// Encoded.Repos keep what a request has numbered for them.
+// The other half of the form are the replies: package naming turns the ids and slots of a
+// decoded one back into names, labels and aliases. Request.Operations and Encoded.Repos
+// keep what a request has numbered for them.
 package named
 
 import (
 	"errors"
 	"fmt"
+	"iter"
+	"slices"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named/lower"
@@ -175,11 +177,141 @@ func (request Request) Format(state fmt.State, _ rune) {
 	_, _ = fmt.Fprintf(state, "named.Request{op: %q, db: %q}", request.Op(), tree.Clip(db))
 }
 
+// Get gives a value of the request by the names that lead to it from its root, or nil. The
+// caller must not change it.
+func (request *Request) Get(path ...string) any {
+	node := request.root
+	for _, name := range path {
+		node, _ = tree.Get(node, name)
+	}
+	return node
+}
+
+// Entries are the operations of a batch with their names, those inside of nested bodies
+// after the one that holds the body. The caller must not change them.
+func (request *Request) Entries() iter.Seq2[string, value.Object] {
+	return func(yield func(string, value.Object) bool) {
+		eachEntry(request.Get("batch", "queries"), request.operations, yield)
+	}
+}
+
+func eachEntry(queries any, operations []Operation, yield func(string, value.Object) bool) bool {
+	entries, _ := queries.(value.Object)
+	for slot, entry := range entries {
+		operation, isObject := entry.Value.(value.Object)
+		if !isObject || slot >= len(operations) {
+			continue
+		}
+		name := operations[slot].Name
+		if !yield(name, operation) {
+			return false
+		}
+		if name != "batch" && name != "for_each" {
+			continue
+		}
+		body, _ := tree.Get(operation, name)
+		inner, _ := tree.Get(body, "queries")
+		if !eachEntry(inner, operations[slot].Operations, yield) {
+			return false
+		}
+	}
+	return true
+}
+
+// Confirmed stands in the member `hmac` of an operation that its author has confirmed. The
+// server wants a tag there that belongs to the session, so whoever sends the request puts
+// it in the place of this word.
+const Confirmed = "confirm"
+
+// Confirm gives the request with a tag in the place of every Confirmed. tag makes one for
+// an operation of a batch in the database db, or for a request that is no batch and has no
+// database. When nothing is confirmed, it is the same request.
+func (request *Request) Confirm(tag func(db string, operation value.Object) (string, error)) (*Request, error) {
+	root, _ := request.root.(value.Object)
+	db, _ := request.DB()
+	c := confirmer{db: db, tag: tag}
+	confirmed, err := c.operation(root)
+	if err == nil && confirmed == nil {
+		confirmed, err = c.inside(root, "batch")
+	}
+	if err != nil || confirmed == nil {
+		return request, err
+	}
+	signed := *request
+	signed.root = confirmed
+	return &signed, nil
+}
+
+// confirmer puts tags into copies: a request does not change. Its methods give nil for what
+// needs none.
+type confirmer struct {
+	db  string
+	tag func(db string, operation value.Object) (string, error)
+}
+
+func (c confirmer) operation(operation value.Object) (value.Object, error) {
+	at := slices.IndexFunc(operation, func(member value.Member) bool {
+		return member.Name == "hmac" && member.Value == any(Confirmed)
+	})
+	if at < 0 {
+		return nil, nil
+	}
+	tag, err := c.tag(c.db, operation)
+	if err != nil {
+		return nil, err
+	}
+	return replaced(operation, at, tag), nil
+}
+
+// inside confirms the operations of the body that a member of around holds.
+func (c confirmer) inside(around value.Object, name string) (value.Object, error) {
+	at := slices.IndexFunc(around, func(member value.Member) bool { return member.Name == name })
+	if at < 0 {
+		return nil, nil
+	}
+	body, _ := around[at].Value.(value.Object)
+	list := slices.IndexFunc(body, func(member value.Member) bool { return member.Name == "queries" })
+	if list < 0 {
+		return nil, nil
+	}
+	entries, _ := body[list].Value.(value.Object)
+	var signed value.Object
+	for slot, entry := range entries {
+		operation, _ := entry.Value.(value.Object)
+		confirmed, err := c.operation(operation)
+		for _, holder := range []string{"batch", "for_each"} {
+			if err == nil && confirmed == nil {
+				confirmed, err = c.inside(operation, holder)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if confirmed == nil {
+			continue
+		}
+		if signed == nil {
+			signed = slices.Clone(entries)
+		}
+		signed[slot].Value = confirmed
+	}
+	if signed == nil {
+		return nil, nil
+	}
+	return replaced(around, at, replaced(body, list, signed)), nil
+}
+
+func replaced(object value.Object, at int, with any) value.Object {
+	object = slices.Clone(object)
+	object[at].Value = with
+	return object
+}
+
 // Wanted are the names that the request needs. The caller must not change them.
 func (request *Request) Wanted() Wanted { return request.wanted }
 
 // Operations are the operations of the request by their slots, or the one read of a
-// cursor. The caller must not change them.
+// cursor or of a record. The caller must not change them.
 func (request *Request) Operations() []Operation { return request.operations }
 
 // Encode writes the request with the ids of these dictionaries.

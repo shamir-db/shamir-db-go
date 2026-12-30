@@ -1,0 +1,359 @@
+package shamir
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/shamir-db/shamir-db-go/internal/ids/dictionary"
+	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
+	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
+	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
+	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/value"
+)
+
+// Code is the word for what went wrong. It is an error itself, so that errors.Is finds it in
+// an *Error:
+//
+//	if errors.Is(err, shamir.ErrNotFound) { ... }
+//
+// The server has more codes than there are constants here; Code("rename_index_failed") works
+// for each of them.
+type Code string
+
+// Error is the code itself.
+func (c Code) Error() string { return "shamir: " + string(c) }
+
+// Codes of this client.
+const (
+	// ErrInvalid: the request, the address or an option is wrong. Nothing was sent.
+	ErrInvalid Code = "invalid_input"
+	// ErrClosed: this program has closed the client.
+	ErrClosed Code = "closed"
+	// ErrCanceled: the context of the call has ended. Its own error is in the chain too.
+	ErrCanceled Code = "canceled"
+	// ErrConnection: there was no connection, or it broke.
+	ErrConnection Code = "connection_failed"
+	// ErrProtocol: the server has sent what this client does not understand.
+	ErrProtocol Code = "protocol_violation"
+	// ErrDecode: a result does not fit the Go type it is decoded into.
+	ErrDecode Code = "decode_failed"
+	// ErrLoginRefused: a wrong password or key, or an account that is locked.
+	ErrLoginRefused Code = "login_refused"
+	// ErrUnknownServer: there is no pin of the server yet, and ErrPinMismatch: it is not
+	// the one of the pin. Error.ServerPin has the one that the server has shown.
+	ErrUnknownServer Code = "unknown_server"
+	ErrPinMismatch   Code = "pin_mismatch"
+	// ErrCertificate: the TLS certificate of the server is not one of WithRoots.
+	ErrCertificate Code = "certificate_rejected"
+)
+
+// Codes of the server that programs ask for most.
+const (
+	ErrAccessDenied         Code = "access_denied"
+	ErrPermissionDenied     Code = "permission_denied"
+	ErrNotFound             Code = "not_found"
+	ErrAlreadyExists        Code = "exists"
+	ErrUnknownDatabase      Code = "unknown_db"
+	ErrUnknownRepo          Code = "unknown_repo"
+	ErrUnknownTable         Code = "unknown_table"
+	ErrStillReferenced      Code = "still_referenced"
+	ErrValidation           Code = "validation"
+	ErrInvalidRequest       Code = "invalid_request"
+	ErrUniqueViolation      Code = "unique_violation"
+	ErrForeignKeyViolation  Code = "fk_violation"
+	ErrVersionConflict      Code = "version_conflict"
+	ErrTransactionConflict  Code = "tx_conflict"
+	ErrTransactionNotFound  Code = "tx_not_found"
+	ErrDictionaryMismatch   Code = "dictionary_mismatch"
+	ErrConfirmationRequired Code = "hmac_required"
+	ErrReadOnly             Code = "read_only_replica"
+	ErrLockTimeout          Code = "lock_timeout"
+	ErrTimeout              Code = "timeout"
+	ErrResultTooLarge       Code = "result_too_large"
+	ErrServerBusy           Code = "server_busy"
+	ErrRateLimited          Code = "rate_limited"
+	ErrSessionExpired       Code = "session_expired"
+)
+
+// Outcome says what a request that failed has left on the server.
+type Outcome uint8
+
+const (
+	// OutcomeUnknown: some or all of it may be in effect, or nothing. Read what it was to
+	// change, and send only what is missing.
+	OutcomeUnknown Outcome = iota
+	// NotApplied: nothing of it is in effect, which the client can prove. Send it again
+	// when Error.Retryable says so; otherwise correct first what the code names.
+	NotApplied
+	// Applied: all of it was carried out and only a later step failed. Do not send it
+	// again.
+	Applied
+)
+
+// String names the outcome.
+func (o Outcome) String() string {
+	switch o {
+	case NotApplied:
+		return "not applied"
+	case Applied:
+		return "applied"
+	default:
+		return "outcome unknown"
+	}
+}
+
+func outcomeOf(o outcome.Outcome) Outcome {
+	switch o {
+	case outcome.NotApplied:
+		return NotApplied
+	case outcome.Applied:
+		return Applied
+	default:
+		return OutcomeUnknown
+	}
+}
+
+// Error is every error of a Client.
+type Error struct {
+	Code Code
+	// Message says what is wrong in words. It shows names of the request, never values.
+	Message string
+	// Place is where in the request: `operation "orders", record 3, field "address.city"`.
+	Place string
+	// Outcome is what the request has left on the server.
+	Outcome Outcome
+	// Retryable: the same request can succeed later without anything else being done, at
+	// once or after a pause. It is never set when a write may be in effect.
+	Retryable bool
+	// Fault is all that the server has said, nil when it has not refused the request.
+	Fault *Fault
+	// Transaction is what became of a transaction that was not committed.
+	Transaction *Transaction
+	// ServerPin is the pin that a server has shown which was not accepted.
+	ServerPin *Pin
+	// NotBefore is set when a password was sent and the connection broke before an answer:
+	// the client sends it once more, but not before this moment, because the server counts
+	// wrong passwords. SetCredentials ends the wait.
+	NotBefore time.Time
+	// Err is the cause, if there is one.
+	Err error
+}
+
+// Error describes the failure and its outcome.
+func (e *Error) Error() string {
+	var text strings.Builder
+	text.WriteString("shamir: ")
+	if e.Place != "" {
+		text.WriteString(e.Place + ": ")
+	}
+	text.WriteString(e.Message)
+	fmt.Fprintf(&text, " [%s, %s]", string(e.Code), e.Outcome)
+	return text.String()
+}
+
+// Unwrap returns the cause.
+func (e *Error) Unwrap() error { return e.Err }
+
+// Is matches the Code of the error, and those of the faults behind it.
+func (e *Error) Is(target error) bool {
+	code, ok := target.(Code)
+	return ok && (code == e.Code || e.Fault.has(code))
+}
+
+// Fault is a refusal of the server with names in the place of its numbers.
+type Fault struct {
+	Code Code
+	// Repo and Path are the refused field. A part of the path without a name is empty;
+	// then PathIDs has the numbers of the whole path.
+	Repo    string
+	Path    []string
+	PathIDs []uint64
+	// Operations are the aliases of the refused operation, from the outermost batch
+	// inwards, Column is an output column of it.
+	Operations []string
+	Column     string
+	// Row is the record of the operation, Turn that of a loop, both counted from 0, and
+	// Limit the limit that was passed. They are nil when the server does not say them.
+	Row, Turn, Limit *uint64
+	// Faults are the refusals behind this one, one for each field.
+	Faults []Fault
+}
+
+func (f *Fault) has(code Code) bool {
+	if f == nil {
+		return false
+	}
+	for i := range f.Faults {
+		if f.Faults[i].Code == code || f.Faults[i].has(code) {
+			return true
+		}
+	}
+	return f.Code == code
+}
+
+func faultOf(f *naming.Fault) *Fault {
+	out := &Fault{
+		Code: Code(f.Code), Repo: f.Repo, Path: f.Path, PathIDs: f.PathIDs, Operations: f.Operations, Column: f.Column,
+		Row: f.Row, Turn: f.Turn, Limit: f.Limit,
+	}
+	for _, leaf := range f.Faults {
+		out.Faults = append(out.Faults, *faultOf(leaf))
+	}
+	return out
+}
+
+// place says where in the request a fault is. With one refused field it is that field.
+func (f *Fault) place() string {
+	var parts []string
+	if len(f.Operations) > 0 {
+		parts = append(parts, fmt.Sprintf("operation %q", strings.Join(f.Operations, ".")))
+	}
+	if f.Turn != nil {
+		parts = append(parts, fmt.Sprintf("turn %d", *f.Turn))
+	}
+	field := f
+	if f.Path == nil && len(f.Faults) == 1 {
+		field = &f.Faults[0]
+	}
+	for _, row := range []*uint64{f.Row, field.Row} {
+		if row != nil {
+			parts = append(parts, fmt.Sprintf("record %d", *row))
+			break
+		}
+	}
+	if f.Column != "" {
+		parts = append(parts, fmt.Sprintf("column %q", f.Column))
+	}
+	switch {
+	case field.Path != nil && field.PathIDs == nil:
+		parts = append(parts, fmt.Sprintf("field %q", strings.Join(field.Path, ".")))
+	case field.PathIDs != nil:
+		parts = append(parts, fmt.Sprintf("the field with the ids %d", field.PathIDs))
+	}
+	return strings.Join(parts, ", ")
+}
+
+// refusalOf is the error of a request that the server has refused or not committed.
+func refusalOf(r *naming.Refusal) *Error {
+	f := faultOf(r.Fault)
+	e := &Error{
+		Code: f.Code, Message: r.Message, Place: f.place(), Outcome: outcomeOf(r.Outcome), Retryable: r.Retryable, Fault: f,
+	}
+	switch members := r.Transaction.(type) {
+	case map[string]any:
+		e.Transaction = transactionOf(members)
+	case value.Object:
+		// The reply was named for a text.
+		named := make(map[string]any, len(members))
+		for _, member := range members {
+			named[member.Name] = member.Value
+		}
+		e.Transaction = transactionOf(named)
+	}
+	for i := range f.Faults {
+		between := ", "
+		if i == 0 {
+			between = ": "
+		}
+		e.Message += between + string(f.Faults[i].Code)
+		// The field of a single one is in Place already.
+		if place := f.Faults[i].place(); place != "" && len(f.Faults) > 1 {
+			e.Message += " (" + place + ")"
+		}
+	}
+	return e
+}
+
+// invalid is an error of the caller: nothing was sent.
+func invalid(message string, cause error) *Error {
+	return &Error{Code: ErrInvalid, Message: message, Outcome: NotApplied, Err: cause}
+}
+
+// failed makes the public error of what a request met on its way. outcome is what it has
+// left on the server when the error does not say it.
+func failed(err error, effects outcome.Effects, left Outcome) *Error {
+	var names *dictionary.Error
+	if errors.As(err, &names) {
+		// Nothing of the request itself was sent, or its reply is there and has no names.
+		e := *failed(names.Err, effects, left)
+		e.Message, e.Outcome, e.Err = names.Error(), left, err
+		e.Retryable = e.Retryable && left == NotApplied
+		if errors.Is(err, dictionary.ErrReplaced) {
+			e.Code = ErrDictionaryMismatch
+		}
+		return &e
+	}
+	var known *Error
+	if errors.As(err, &known) {
+		return known
+	}
+	e := &Error{Code: ErrProtocol, Message: err.Error(), Outcome: left, Err: err}
+	var request *link.RequestError
+	if errors.As(err, &request) {
+		e.Outcome = NotApplied
+		if request.Outcome != link.NotApplied {
+			e.Outcome = outcomeOf(effects.WithoutReply())
+		}
+	}
+	var form *named.Error
+	var cause *fault.Error
+	var password *keeper.RefusedError
+	if errors.As(err, &password) {
+		defer func() {
+			// Until then every call gives the same answer without a connection.
+			e.Message, e.Retryable, e.NotBefore = password.Error(), false, password.Again
+		}()
+	}
+	switch {
+	case errors.Is(err, link.ErrClosed):
+		e.Code, e.Message = ErrClosed, "the client was closed"
+	case errors.As(err, &cause) && cause.Code != fault.CodeCanceled:
+		e.take(cause)
+	case cause != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded):
+		e.Code, e.Message = ErrCanceled, "nobody waits for the answer any more"
+		if cause != nil && cause.Step == "connect" {
+			// It says what the attempts to connect have met.
+			e.Message = cause.Detail
+		}
+	case errors.As(err, &form):
+		e.Code, e.Place, e.Message = ErrInvalid, form.Path, form.Message
+	}
+	return e
+}
+
+// take reads an error of the session or of the connection.
+func (e *Error) take(cause *fault.Error) {
+	e.Code = Code(cause.Code)
+	switch cause.Kind {
+	case fault.Transport:
+		e.Code = ErrConnection
+		e.Retryable = e.Outcome == NotApplied
+	case fault.Protocol:
+		if cause.Code != fault.CodeQueryVersion {
+			e.Code = ErrProtocol
+		}
+	case fault.Refused:
+		// Another session is opened for the next request.
+		switch e.Code {
+		case ErrRateLimited, ErrSessionExpired, "session_invalidated", fault.CodePrimaryLogin:
+			e.Retryable = e.Outcome == NotApplied
+		}
+	}
+	if cause.Detail != "" {
+		e.Message = cause.Detail
+		if cause.Err != nil {
+			e.Message += ": " + cause.Err.Error()
+		}
+	}
+	if cause.Server != nil {
+		pin := Pin(cause.Server.PresentedPin)
+		e.ServerPin = &pin
+		e.Message += "; the server has shown the pin " + pin.String()
+	}
+}

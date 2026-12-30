@@ -34,6 +34,8 @@ type Server struct {
 	// Handle gets every request but a logout; Echo when nil. An error ends the
 	// connection.
 	Handle func(s *Session, r Request) error
+	// Dictionaries come with every grant.
+	Dictionaries []frame.Dictionary
 
 	key     ed25519.PrivateKey
 	account *crypto.PasswordKeys
@@ -525,6 +527,7 @@ func (s *Server) open(event string, old *frame.Grant, holds holder, connection c
 	grant := &frame.Grant{
 		Identity: randomSecret(), Handle: randomSecret(), Generation: 1, GenerationNonce: randomSecret(),
 		ConnectionNonce: connection, ExpiresAtNS: uint64(time.Now().Add(8 * time.Hour).UnixNano()),
+		Dictionaries: s.Dictionaries,
 	}
 	if old != nil {
 		grant.Identity, grant.Generation, grant.ExpiresAtNS = old.Identity, old.Generation+1, old.ExpiresAtNS
@@ -539,6 +542,21 @@ func (s *Server) open(event string, old *frame.Grant, holds holder, connection c
 func grantItems(g *frame.Grant) []any {
 	return []any{
 		g.Identity.Bytes(), g.Handle.Bytes(), g.Generation, g.GenerationNonce.Bytes(), g.ConnectionNonce.Bytes(), g.ExpiresAtNS,
-		[]any{uint64(login.QueryVersion), uint64(login.QueryVersion)}, []any{},
+		[]any{uint64(login.QueryVersion), uint64(login.QueryVersion)}, dictionaryItems(g.Dictionaries),
 	}
+}
+
+func dictionaryItems(dictionaries []frame.Dictionary) []any {
+	items := []any{}
+	for _, d := range dictionaries {
+		entries := []any{}
+		for _, entry := range d.Entries {
+			entries = append(entries, []any{entry.ID, entry.Name})
+		}
+		items = append(items, msgpack.Map{
+			{Key: uint64(0), Value: d.Database}, {Key: uint64(1), Value: d.Repo}, {Key: uint64(2), Value: d.Incarnation[:]},
+			{Key: uint64(3), Value: d.Watermark}, {Key: uint64(4), Value: d.Complete}, {Key: uint64(5), Value: entries},
+		})
+	}
+	return items
 }

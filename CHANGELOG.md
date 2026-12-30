@@ -23,3 +23,15 @@
   reconnect with growing pauses, and a file for the pins of known servers. New
   dependencies: `github.com/coder/websocket` and `github.com/Microsoft/go-winio`.
 - Live tests against a real server on Linux and Windows.
+- The client: `shamir.Open` with a password or a key and the pin of the server, `Execute`,
+  `Run`, `Fetch`, `Do` and `DoNamed` for requests, `Close`. It learns the ids of field names
+  by itself, puts the tags into confirmed operations, opens another connection when one
+  breaks, and asks a silent server for a sign of life.
+- Results with rows as Go maps, `Decode` into structs with the tag `shamir`, and package
+  `receipt` with types for the answers of administrative operations. Members of a newer
+  server are named in `Reply.Unread`.
+- One type of error, `*shamir.Error`, with the code, the place in the request and whether
+  the request was applied, not applied, or nobody knows.
+
+### Fixed
+- The kinds of the operations of a schema migration were read one number too low.

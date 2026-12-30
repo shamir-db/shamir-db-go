@@ -27,6 +27,9 @@ type walker struct {
 	owned bool
 	// tolerant: an unknown member is dropped. Only an owned tree is read so.
 	tolerant bool
+	// passed, if there is one, hears of each dropped member; owner is the type around it.
+	passed *Reader
+	owner  string
 	// nesting counts the filters, values and expressions around, operations the
 	// operations.
 	nesting, operations int
@@ -78,6 +81,7 @@ func (w walker) named(typ *schema.Type, value any, depth int) (any, error) {
 	if typ.Flags.Lenient {
 		w.tolerant = w.owned
 	}
+	w.owner = typ.Name
 	var err error
 	switch typ.Kind {
 	case schema.KindStruct:
@@ -138,6 +142,7 @@ func (w walker) entries(members schema.Members, kinds *schema.Type, strict bool,
 			if !w.tolerant || strict {
 				return nil, refuse("unknown member %d", number)
 			}
+			w.passed.over(w.owner, number)
 			continue
 		case member.Retired:
 			return nil, inMember(refuse("member %d is retired", number), member.Name)

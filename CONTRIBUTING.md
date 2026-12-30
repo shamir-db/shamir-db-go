@@ -59,6 +59,22 @@ about it. CI fails when the committed file is not the generated one; the artifac
 `generated-wire-tables` has the right one. The numeric codec (`internal/wire`) and the named requests
 (`internal/named`) read these tables, so neither has numbers of its own.
 
+## The way of a request
+
+`Client.Do` lowers a request (`internal/named`), finds the ids of its field names
+(`internal/ids/dictionary`), puts the tags of the session where the word `confirm` stands
+(`confirm.go`), sends it (`internal/transport/exchange`) and gives the reply its names
+(`internal/ids/naming`). What a refusal proves is decided in `internal/ids/outcome`, whose
+lists are those of the server's crate `shamir-query-named`: a code stands there only with
+the place in the server that gives it before the first change. When in doubt a code is not
+listed, and the outcome is unknown.
+
+`tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json`,
+read from the contract copy when that has the file and from `testdata` until then. Another
+answer of the server needs a row there, and a type in package `receipt` with a field for
+each of its members. The tests of `tests/transport/client` run the client against a server
+within the test; what only a real server can show is in `tests/live`.
+
 ## Builders of requests
 
 Package `query` makes requests, and `internal/named/form` turns the values of a caller

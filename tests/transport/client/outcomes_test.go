@@ -1,0 +1,304 @@
+package client_test
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/query"
+)
+
+func inserted() query.InsertOp { return query.Insert("users", map[string]any{"name": "Ada"}) }
+
+// inBatch gives requests that take effect in different ways.
+var inBatch = map[string]query.Batch{
+	"read":         query.NewBatch().Add("a", users("name")),
+	"write":        query.NewBatch().Add("a", inserted()),
+	"writes":       query.NewBatch().Add("a", inserted()).Add("b", inserted()),
+	"transaction":  query.NewBatch().Transactional().Add("a", inserted()).Add("b", inserted()),
+	"function":     query.NewBatch().Add("a", query.Call("pay")),
+	"subscription": query.NewBatch().Transactional().Add("a", inserted()).Add("b", query.Subscribe(query.Watch("users"))),
+}
+
+// What each class of codes proves, for each way to take effect.
+func TestOutcomesOfRefusals(t *testing.T) {
+	const (
+		unknown = shamir.OutcomeUnknown
+		none    = shamir.NotApplied
+	)
+	var code atomic.Int64
+	d := newDatabase("name")
+	d.answer = func(a *asked) error { return a.reply(refusal(int(code.Load()))) }
+	client, _ := start(t, d)
+	for _, test := range []struct {
+		request string
+		code    int
+		name    shamir.Code
+		outcome shamir.Outcome
+		again   bool
+	}{
+		{"read", faultInternal, "internal", none, false},
+		{"read", faultBusy, shamir.ErrServerBusy, none, true},
+		{"write", faultUnique, shamir.ErrUniqueViolation, none, false},
+		{"write", faultInternal, "internal", unknown, false},
+		{"write", faultReopen, "wal_requires_reopen", unknown, false},
+		{"write", faultConflict, shamir.ErrTransactionConflict, none, true},
+		{"writes", faultUnique, shamir.ErrUniqueViolation, unknown, false},
+		{"writes", faultConflict, shamir.ErrTransactionConflict, unknown, false},
+		{"writes", 79, shamir.ErrPermissionDenied, none, false},
+		{"transaction", faultUnique, shamir.ErrUniqueViolation, none, false},
+		{"transaction", faultConflict, shamir.ErrTransactionConflict, none, true},
+		{"transaction", faultReopen, "wal_requires_reopen", unknown, false},
+		{"function", faultUnique, shamir.ErrUniqueViolation, unknown, false},
+		{"subscription", 40, shamir.ErrUnknownTable, unknown, false},
+		{"write", 31, "write_committed_visibility_pending", shamir.Applied, false},
+		// A code of a newer server.
+		{"write", 900, "unknown_fault(900)", unknown, false},
+		{"read", 900, "unknown_fault(900)", none, false},
+	} {
+		code.Store(int64(test.code))
+		_, err := client.Execute(patient(t), "app", inBatch[test.request])
+		failure := wantError(t, test.request+" refused with "+string(test.name), err, test.name, test.outcome)
+		if failure.Retryable != test.again {
+			t.Errorf("%s refused with %s: retryable is %v", test.request, test.name, failure.Retryable)
+		}
+		if failure.Fault == nil || failure.Fault.Code != test.name {
+			t.Errorf("%s refused with %s: the fault is %+v", test.request, test.name, failure.Fault)
+		}
+	}
+}
+
+// The server answers a transaction that was rolled back like a success.
+func TestATransactionThatWasRolledBack(t *testing.T) {
+	d := newDatabase("name")
+	d.answer = func(a *asked) error {
+		transaction := m(0, 9, 1, 1, 2, m(0, faultUnique, 2, 0, 3, []any{d.id("name")}), 5, 41)
+		return a.reply(m(replyBatch, m(0, m(0, 1, 1, m(), 2, []any{}, 4, 5, 5, transaction))))
+	}
+	client, _ := start(t, d)
+	_, err := client.Execute(patient(t), "app", inBatch["transaction"])
+	failure := wantError(t, "a transaction that was rolled back", err, shamir.ErrUniqueViolation, shamir.NotApplied)
+	if failure.Place != `field "name"` {
+		t.Errorf("the place is %q", failure.Place)
+	}
+	if got := failure.Transaction; got == nil || got.ID != 9 || got.Status != "aborted" || got.SnapshotVersion != 41 {
+		t.Errorf("the transaction is %+v", got)
+	}
+	text, err := client.DoNamed(patient(t), []byte(`{
+		"op": "execute", "query_version": 5, "db": "app",
+		"batch": {"id": 1, "transactional": true, "queries": {"a": {"insert_into": "users", "values": [{"name": "Ada"}]}}}
+	}`))
+	wantError(t, "the same as a text", err, shamir.ErrUniqueViolation, shamir.NotApplied)
+	const want = `{"kind":"error","code":"unique_violation","message":"Unique violation","outcome":"not_applied","retryable":false,` +
+		`"details":[{"code":"unique_violation","repo":"main","path":["name"]}],` +
+		`"fault":{"code":"unique_violation","repo":"main","path":["name"]},` +
+		`"transaction":{"tx_id":9,"status":"aborted","reason":"unique_violation","snapshot_version":41}}`
+	if string(text) != want {
+		t.Errorf("got  %s\nwant %s", text, want)
+	}
+}
+
+func TestThePlaceOfAFault(t *testing.T) {
+	d := newDatabase("address", "city")
+	d.answer = func(a *asked) error {
+		// Two fields of the third record: {0: validation, 5: 2, 10: [...]}.
+		missing := m(0, 86, 2, 0, 3, []any{uint64(1), uint64(2)})
+		long := m(0, 92, 2, 0, 3, []any{uint64(1)})
+		return a.reply(m(replyError, m(0, 6, 5, 2, 10, []any{missing, long})))
+	}
+	client, _ := start(t, d)
+	_, err := client.Run(patient(t), "app", query.Insert("users", map[string]any{"address": map[string]any{"city": "Paris"}}))
+	failure := wantError(t, "two refused fields", err, shamir.ErrValidation, shamir.NotApplied)
+	const message = `Validation failed: missing_required (field "address.city"), too_long (field "address")`
+	if failure.Place != "record 2" || failure.Message != message {
+		t.Errorf("the place is %q, the message %q", failure.Place, failure.Message)
+	}
+	if !errors.Is(err, shamir.Code("too_long")) || strings.Contains(err.Error(), "Paris") {
+		t.Errorf("the error is %v", err)
+	}
+}
+
+func TestACutAtEachMoment(t *testing.T) {
+	for name, test := range map[string]struct {
+		request string
+		cut     func(a *asked) error
+		outcome shamir.Outcome
+		again   bool
+	}{
+		"before the reply to a write": {"write", func(a *asked) error { a.Cut(); return errCut }, shamir.OutcomeUnknown, false},
+		"before the reply to a read":  {"read", func(a *asked) error { a.Cut(); return errCut }, shamir.NotApplied, true},
+		"within the reply to a write": {"write", func(a *asked) error {
+			// The length of a frame, and not all of it.
+			_ = a.WriteRaw(append(binary.BigEndian.AppendUint32(nil, 100), 0x93, 0x01))
+			a.Cut()
+			return errCut
+		}, shamir.OutcomeUnknown, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newDatabase("name")
+			var requests atomic.Int32
+			d.answer = func(a *asked) error {
+				if requests.Add(1) == 1 {
+					return test.cut(a)
+				}
+				return a.reply(batch(m(1, []any{})))
+			}
+			client, server := start(t, d)
+			_, err := client.Execute(patient(t), "app", inBatch[test.request])
+			failure := wantError(t, name, err, shamir.ErrConnection, test.outcome)
+			if failure.Retryable != test.again {
+				t.Errorf("retryable is %v", failure.Retryable)
+			}
+			if sent := requests.Load(); sent != 1 {
+				t.Errorf("the request was sent %d times", sent)
+			}
+			// The next one opens another connection and continues the session.
+			if _, err := client.Execute(patient(t), "app", inBatch[test.request]); err != nil {
+				t.Fatal(err)
+			}
+			if got := server.Events(); len(got) != 2 || got[1] != "reconnect" {
+				t.Errorf("the server saw %q", got)
+			}
+			// The names are those of before.
+			wantSeen(t, d, "read main")
+		})
+	}
+}
+
+var errCut = errors.New("cut")
+
+// A connection that breaks while the names are learned leaves nothing of the request.
+func TestACutWhileLearning(t *testing.T) {
+	d := newDatabase("name")
+	var cut atomic.Bool
+	d.before = func(a *asked, _ string) error {
+		if cut.Swap(true) {
+			return nil
+		}
+		a.Cut()
+		return errCut
+	}
+	d.answer = func(a *asked) error {
+		d.note("request")
+		return a.reply(batch(m(1, []any{})))
+	}
+	client, _ := start(t, d)
+	_, err := client.Execute(patient(t), "app", inBatch["write"])
+	failure := wantError(t, "a cut while the names are read", err, shamir.ErrConnection, shamir.NotApplied)
+	if !failure.Retryable || !strings.Contains(failure.Message, `"main"`) {
+		t.Errorf("the error is %+v", failure)
+	}
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Fatal(err)
+	}
+	wantSeen(t, d, "read main", "request")
+}
+
+func TestTheEndOfAContext(t *testing.T) {
+	d := newDatabase("name")
+	reached, release := make(chan struct{}, 2), make(chan struct{})
+	d.answer = func(a *asked) error {
+		if a.batchID() == 1 {
+			reached <- struct{}{}
+			<-release
+		}
+		return a.reply(batch(m(1, []any{})))
+	}
+	client, server := start(t, d)
+	// Learned before, so that the request itself is what waits.
+	if _, err := client.Execute(patient(t), "app", inBatch["read"].ID(2)); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := client.Execute(ctx, "app", inBatch["write"])
+		failed <- err
+	}()
+	<-reached
+	cancel()
+	err := <-failed
+	wantError(t, "a write that nobody waits for", err, shamir.ErrCanceled, shamir.OutcomeUnknown)
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("the cause is lost: %v", err)
+	}
+	// The same connection goes on, and the late reply hurts nobody.
+	close(release)
+	if _, err := client.Execute(patient(t), "app", inBatch["read"].ID(2)); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.Events(); len(got) != 1 {
+		t.Errorf("the server saw %q", got)
+	}
+	_, err = client.Execute(ctx, "app", inBatch["write"])
+	wantError(t, "a context that has ended", err, shamir.ErrCanceled, shamir.NotApplied)
+}
+
+// A request without a deadline gets the one of the client.
+func TestTheDeadlineOfTheClient(t *testing.T) {
+	d := newDatabase("name")
+	release := make(chan struct{})
+	d.answer = func(a *asked) error {
+		<-release
+		return a.reply(batch(m(1, []any{})))
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Request: 300 * time.Millisecond}))
+	defer close(release)
+	_, err := client.Execute(context.Background(), "app", inBatch["read"])
+	wantError(t, "a request that takes too long", err, shamir.ErrCanceled, shamir.NotApplied)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("the cause is lost: %v", err)
+	}
+}
+
+func TestRetries(t *testing.T) {
+	d := newDatabase("name")
+	var requests atomic.Int32
+	d.answer = func(a *asked) error {
+		switch requests.Add(1) {
+		case 1:
+			return a.reply(refusal(faultBusy))
+		case 2:
+			return a.Refuse(a.id, "rate_limited")
+		}
+		return a.reply(batch(m(1, []any{})))
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Retries: 2}))
+	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
+		t.Fatal(err)
+	}
+	if sent := requests.Load(); sent != 3 {
+		t.Errorf("the request was sent %d times", sent)
+	}
+	// The default is no second try.
+	requests.Store(0)
+	client, _ = start(t, d)
+	_, err := client.Execute(patient(t), "app", inBatch["write"])
+	if failure := wantError(t, "a server that is busy", err, shamir.ErrServerBusy, shamir.NotApplied); !failure.Retryable {
+		t.Error("the error does not say that another try may help")
+	}
+	if sent := requests.Load(); sent != 1 {
+		t.Errorf("the request was sent %d times", sent)
+	}
+}
+
+// A request that may have run is not sent again, whatever Retries says.
+func TestNoRetryOfWhatMayHaveRun(t *testing.T) {
+	d := newDatabase("name")
+	var requests atomic.Int32
+	d.answer = func(a *asked) error {
+		requests.Add(1)
+		return a.reply(refusal(faultConflict))
+	}
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Retries: 5}))
+	_, err := client.Execute(patient(t), "app", inBatch["writes"])
+	wantError(t, "two writes, one of which was refused", err, shamir.ErrTransactionConflict, shamir.OutcomeUnknown)
+	if sent := requests.Load(); sent != 1 {
+		t.Errorf("the request was sent %d times", sent)
+	}
+}

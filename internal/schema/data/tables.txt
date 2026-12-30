@@ -745,26 +745,26 @@ enum SchemaMigrationOp tag=operation content=payload
 - 16 rename_validator newtype | 0 0 Box<RenameValidatorOp>
 - 17 bind_validator newtype | 0 0 Box<BindValidatorOp>
 - 18 unbind_validator newtype | 0 0 Box<UnbindValidatorOp>
-enum SchemaMigrationOperationKind
-- 0 CreateTable unit
-- 1 DropTable unit
-- 2 RenameTable unit
-- 3 CreateIndex unit
-- 4 DropIndex unit
-- 5 RenameIndex unit
-- 6 SetTableSchema unit
-- 7 AddSchemaRule unit
-- 8 RemoveSchemaRule unit
-- 9 CreateFunction unit
-- 10 DropFunction unit
-- 11 RenameFunction unit
-- 12 CheckFunction unit
-- 13 AlterFunction unit
-- 14 CreateValidator unit
-- 15 DropValidator unit
-- 16 RenameValidator unit
-- 17 BindValidator unit
-- 18 UnbindValidator unit
+enum SchemaMigrationOperationKind bare
+- 1 create_table unit
+- 2 drop_table unit
+- 3 rename_table unit
+- 4 create_index unit
+- 5 drop_index unit
+- 6 rename_index unit
+- 7 set_table_schema unit
+- 8 add_schema_rule unit
+- 9 remove_schema_rule unit
+- 10 create_function unit
+- 11 drop_function unit
+- 12 rename_function unit
+- 13 check_function unit
+- 14 alter_function unit
+- 15 create_validator unit
+- 16 drop_validator unit
+- 17 rename_validator unit
+- 18 bind_validator unit
+- 19 unbind_validator unit
 struct SchemaMigrationPlanRequest | 0 protocol_version u16 | 1 target SchemaMigrationTarget | 2 expected_predecessor SchemaMigrationPredecessor | 3 migrations Vec<SchemaMigrationSubmission>
 struct SchemaMigrationPlanResult | 0 protocol_version u16 | 1 migration SchemaMigrationMetadata | 2 checksum [u8;32] | 3 predecessor SchemaMigrationPredecessor | 4 operations Vec<SchemaMigrationPlannedOperation> | 5 total_work_bound Option<u64> default;skip=Option::is_none | 6 warnings Vec<SchemaMigrationWarning> default;skip=Vec::is_empty | 7 recovery_summary Option<Vec<SchemaMigrationRecoveryAdvice>> default;skip=Option::is_none | 8 requires_server_wide_fence Option<bool> default;skip=Option::is_none
 struct SchemaMigrationPlannedOperation | 0 operation_index u32 | 1 operation_kind SchemaMigrationOperationKind | 2 target String | 3 work_bound Option<u64> default;skip=Option::is_none | 4 dependent_functions Vec<String> default;skip=Vec::is_empty | 5 affected_database_registrations Vec<String> default;skip=Vec::is_empty

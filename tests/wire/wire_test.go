@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/internal/schema"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 )
 
@@ -194,6 +197,63 @@ func TestSubscriptionBodies(t *testing.T) {
 		}
 		if _, err := test.decode(unhex(t, test.wrong)); err == nil {
 			t.Errorf("%s: a wrong body was accepted", name)
+		}
+	}
+}
+
+// A Reader remembers the members of a newer server, each once and not without end, and
+// leaves a stored row decoded.
+func TestReaderOfAReply(t *testing.T) {
+	entry := func(number int, value any) msgpack.Entry { return msgpack.Entry{Key: uint64(number), Value: value} }
+	row := msgpack.Map{entry(22, msgpack.Map{entry(0, []byte{0x81, 0xc4, 1, 1, 5}), entry(9, true)})}
+	result := msgpack.Map{entry(1, []any{row, row}), entry(77, true)}
+	var reader wire.Reader
+	read, err := reader.Read("QueryResult", result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := reader.Passed(), []string{"QueryRecord 9", "QueryResult 77"}; !slices.Equal(got, want) {
+		t.Errorf("passed over %q, want %q", got, want)
+	}
+	stored := msgpack.Packed{Value: msgpack.Map{{Key: []byte{1}, Value: uint64(5)}}}
+	record := msgpack.Map{entry(22, msgpack.Map{entry(0, stored)})}
+	if want := (msgpack.Map{entry(1, []any{record, record})}); !reflect.DeepEqual(read, want) {
+		t.Errorf("got %v, want %v", read, want)
+	}
+	// Whoever asks for the names once more gets the same.
+	if again, err := reader.Read("QueryResult", read); err != nil || !reflect.DeepEqual(again, read) {
+		t.Errorf("a second time: %v, %v", again, err)
+	}
+	newer := msgpack.Map{entry(1, []any{})}
+	for number := range 100 {
+		newer = append(newer, entry(100+number, true))
+	}
+	if _, err := reader.Read("QueryResult", newer); err != nil || len(reader.Passed()) != 32 {
+		t.Errorf("%d members were remembered, %v", len(reader.Passed()), err)
+	}
+	if _, err := reader.Read("QueryResult", msgpack.Map{}); err == nil {
+		t.Error("a result without its records was accepted")
+	}
+}
+
+// The operations of a migration have the numbers of the canonical tags, from 1 on.
+func TestKindsOfMigrationOperations(t *testing.T) {
+	tables, err := schema.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	kinds := tables.Type("SchemaMigrationOperationKind")
+	for number, want := range map[uint64]string{1: "create_table", 2: "drop_table", 13: "check_function", 19: "unbind_validator"} {
+		if kind := kinds.VariantAt(number); kind == nil || kind.Name != want {
+			t.Errorf("the kind %d is %+v, want %s", number, kind, want)
+		}
+		if _, err := wire.ReadTree("SchemaMigrationOperationKind", number); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, number := range []uint64{0, 20} {
+		if _, err := wire.ReadTree("SchemaMigrationOperationKind", number); err == nil {
+			t.Errorf("the kind %d was accepted", number)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package named_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -435,4 +436,129 @@ func TestGoValues(t *testing.T) {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}
+}
+
+// What the reply to an administrative operation leaves to the request is kept, too.
+func TestSubjectsOfOperations(t *testing.T) {
+	request := parse(t, batchOf(`{
+		"rules": {"get_table_schema": "t", "repo": "second"},
+		"list": {"list": "indexes", "table": "t"},
+		"names": {"interner_touch": "second", "names": ["a", "b"], "incarnation": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEA"}},
+		"whole": {"batch": {"id": 1, "transactional": true, "queries": {}}}
+	}`))
+	want := []named.Operation{
+		{Alias: "rules", Name: "get_table_schema", Repo: "second", Subject: "t"},
+		{Alias: "list", Name: "list", Repo: "main", Detail: "indexes", Subject: "t"},
+		{Alias: "names", Name: "interner_touch", Repo: "main", Subject: "second", Registers: []string{"a", "b"}},
+		{Alias: "whole", Name: "batch", Repo: "main", Transactional: true},
+	}
+	if got := request.Operations(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	record := parse(t, `{"op": "get_record", "db": "app", "repo": "second", "table": "t", "key": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEA"}}`)
+	if got := record.Operations(); !reflect.DeepEqual(got, []named.Operation{{Name: "from", Repo: "second"}}) {
+		t.Errorf("a point read: %+v", got)
+	}
+}
+
+func TestEntriesOfARequest(t *testing.T) {
+	request := parse(t, batchOf(`{
+		"a": {"from": "t"},
+		"b": {"batch": {"id": 1, "queries": {"c": {"drop_table": "t"}}}},
+		"d": {"over": [1], "bind_row": "r", "for_each": {"id": 1, "queries": {"e": {"delete_from": "t", "where": {"op": "exists", "field": ["x"]}}}}}
+	}`))
+	var names []string
+	for name, operation := range request.Entries() {
+		names = append(names, name)
+		if operation == nil {
+			t.Errorf("%s has no members", name)
+		}
+	}
+	if want := []string{"from", "batch", "drop_table", "for_each", "delete_from"}; !slices.Equal(names, want) {
+		t.Errorf("got %q, want %q", names, want)
+	}
+	for name := range request.Entries() {
+		if name == "batch" {
+			break
+		}
+		if name != "from" {
+			t.Errorf("%s comes after the end", name)
+		}
+	}
+	for name := range parse(t, `{"op": "ping"}`).Entries() {
+		t.Errorf("a ping has the operation %s", name)
+	}
+	if got := request.Get("batch", "queries", "a", "from"); got != "t" {
+		t.Errorf("got %v", got)
+	}
+	if got := request.Get("batch", "nothing", "a"); got != nil {
+		t.Errorf("got %v for what is not there", got)
+	}
+}
+
+// Only the word in the place of a tag becomes one, in a copy of the request.
+func TestConfirm(t *testing.T) {
+	request := parse(t, batchOf(`{
+		"a": {"drop_table": "t", "hmac": "confirm"},
+		"b": {"batch": {"id": 1, "queries": {
+			"c": {"over": [1], "bind_row": "r", "for_each": {"id": 1, "queries": {"d": {"drop_repo": "r", "hmac": "confirm"}}}}
+		}}},
+		"e": {"drop_user": "u", "hmac": "00ff"},
+		"f": {"insert_into": "t", "values": [{"hmac": "confirm"}]}
+	}`))
+	before := encode(t, batchOf(`{"a": {"insert_into": "t", "values": [{"hmac": "confirm"}]}}`), oneName("hmac"))
+	var asked []string
+	tag := func(db string, operation value.Object) (string, error) {
+		asked = append(asked, db+" "+operation[0].Name)
+		return fmt.Sprintf("tag %d", len(asked)), nil
+	}
+	signed, err := request.Confirm(tag)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"app drop_table", "app drop_repo"}; !slices.Equal(asked, want) {
+		t.Errorf("tags were asked for %q, want %q", asked, want)
+	}
+	for _, test := range []struct {
+		request *named.Request
+		want    []any
+	}{
+		{signed, []any{"tag 1", "tag 2", "00ff"}},
+		{request, []any{named.Confirmed, named.Confirmed, "00ff"}},
+	} {
+		got := []any{
+			test.request.Get("batch", "queries", "a", "hmac"),
+			test.request.Get("batch", "queries", "b", "batch", "queries", "c", "for_each", "queries", "d", "hmac"),
+			test.request.Get("batch", "queries", "e", "hmac"),
+		}
+		if !slices.Equal(got, test.want) {
+			t.Errorf("got %v, want %v", got, test.want)
+		}
+	}
+	if encoded, err := signed.Encode(oneName("hmac")); err != nil || !bytes.Contains(encoded.Body, []byte("tag 2")) {
+		t.Errorf("the tag is not in %x, %v", encoded.Body, err)
+	}
+
+	// A request that is no batch has no database, and one without the word stays itself.
+	asked = nil
+	kick, err := parse(t, `{"op": "kick_sessions", "user": "ann", "session": null, "hmac": "confirm"}`).Confirm(tag)
+	if err != nil || kick.Get("hmac") != "tag 1" || !slices.Equal(asked, []string{" op"}) {
+		t.Errorf("got %v, %v, %q", kick.Get("hmac"), err, asked)
+	}
+	plain := parse(t, batchOf(`{"a": {"insert_into": "t", "values": [{"hmac": "confirm"}]}}`))
+	same, err := plain.Confirm(func(string, value.Object) (string, error) { return "", errors.New("nobody asks") })
+	if err != nil || same != plain {
+		t.Errorf("got %v, %v", same, err)
+	}
+	if encoded, err := same.Encode(oneName("hmac")); err != nil || !bytes.Equal(encoded.Body, before) {
+		t.Errorf("a record has changed: %x, %v", encoded.Body, err)
+	}
+	refused := errors.New("no session")
+	if _, err := request.Confirm(func(string, value.Object) (string, error) { return "", refused }); !errors.Is(err, refused) {
+		t.Errorf("got %v", err)
+	}
+}
+
+func oneName(name string) named.Names {
+	return named.Names{"main": {Incarnation: filled(7), IDs: map[string]uint64{name: 1}}}
 }

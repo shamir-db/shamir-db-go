@@ -62,6 +62,9 @@ func (s *Session) requests() {
 	}
 }
 
+// Identity names the session. Tags on destructive operations are made with it.
+func (s *Session) Identity() []byte { return s.grant.Identity.Bytes() }
+
 // Echo answers with the body of the request.
 func Echo(s *Session, r Request) error { return s.Reply(r.ID, r.Body) }
 

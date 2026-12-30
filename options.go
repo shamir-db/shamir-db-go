@@ -1,0 +1,291 @@
+package shamir
+
+import (
+	"context"
+	"crypto/x509"
+	"fmt"
+	"time"
+
+	"github.com/shamir-db/shamir-db-go/internal/session/credential"
+	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
+	"github.com/shamir-db/shamir-db-go/internal/session/identity"
+	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/internal/transport/pinfile"
+)
+
+// Credentials prove who the user is: Password or Key. The zero value is none.
+type Credentials struct {
+	account string
+	// make gives credentials of its own to each client, and how to wipe them.
+	make func(account string) (link.Credentials, func())
+}
+
+// Password logs in with a password. The account may be left to the address,
+// shamir+tcp://alice@db.example.com: then it is empty here.
+//
+// The server counts wrong passwords and locks the account, so a password that it refuses is
+// not sent again: every further call fails with ErrLoginRefused until SetCredentials. When
+// the connection broke before the server had answered, nobody knows; then the password is
+// sent once more, but not before Error.NotBefore.
+func Password(account, password string) Credentials {
+	secret := crypto.NewSecret([]byte(password))
+	return Credentials{account: account, make: func(account string) (link.Credentials, func()) {
+		own := secret.Clone()
+		return link.Password{Account: account, Secret: own}, own.Wipe
+	}}
+}
+
+// Signer is an Ed25519 login key: in memory, in an agent or in a hardware module.
+type Signer interface {
+	// PublicKey gives the raw public key.
+	PublicKey() [32]byte
+	// Sign signs the message exactly as given. It may wait, until ctx ends.
+	Sign(ctx context.Context, message []byte) ([]byte, error)
+}
+
+// NewSigner keeps a login key in memory. seed has the 32 bytes that an Ed25519 key is made
+// of; the caller clears them afterwards.
+func NewSigner(seed []byte) (Signer, error) {
+	key, err := credential.NewEd25519(seed)
+	if err != nil {
+		return nil, invalid("the seed of a login key has 32 bytes", err)
+	}
+	return key, nil
+}
+
+// Key logs in with a key that was enrolled for the account; id is the name that the server
+// has given it. The pin of the server has to be known before.
+func Key(account, id string, signer Signer) Credentials {
+	return Credentials{account: account, make: func(account string) (link.Credentials, func()) {
+		return link.Key{Account: account, ID: id, Signer: signer}, func() {}
+	}}
+}
+
+// Format shows the account and nothing else, whatever the verb is.
+func (c Credentials) Format(state fmt.State, _ rune) {
+	_, _ = fmt.Fprintf(state, "shamir.Credentials{account: %q}", c.account)
+}
+
+// of makes the credentials for the account of the address, or for their own.
+func (c Credentials) of(account string) (link.Credentials, func(), error) {
+	switch {
+	case c.make == nil:
+		return nil, nil, invalid("the credentials are missing: use Password or Key", nil)
+	case account == "":
+		account = c.account
+	case c.account != "" && c.account != account:
+		return nil, nil, invalid("the address and the credentials name different accounts", nil)
+	}
+	if account == "" {
+		return nil, nil, invalid("neither the address nor the credentials name the account", nil)
+	}
+	with, wipe := c.make(account)
+	return with, wipe, nil
+}
+
+// Pin is SHA-256 of the public key of a server. The login proves that the server has that
+// key, on this very connection.
+type Pin [32]byte
+
+// String is the pin in hexadecimal.
+func (p Pin) String() string { return identity.Pin(p).String() }
+
+// ParsePin reads a pin in hexadecimal or in base64url.
+func ParsePin(text string) (Pin, error) {
+	pin, err := address.ParsePin(text)
+	if err != nil {
+		return Pin{}, invalid("a pin is 32 bytes in hexadecimal or base64url", err)
+	}
+	return Pin(*pin), nil
+}
+
+// PinStore keeps the pins of known servers, by the name of the server: host:port, or the
+// local address. Its methods are called by several goroutines.
+type PinStore interface {
+	// Pin gives the pin of a server, or nil for one that was never saved. An error is not
+	// the same: then the client does not connect.
+	Pin(ctx context.Context, server string) (*Pin, error)
+	// Save puts pin in the place of previous. When another one than previous is stored it
+	// changes nothing and returns ErrPinChanged.
+	Save(ctx context.Context, server string, previous *Pin, pin Pin) error
+}
+
+// ErrPinChanged says that the stored pin is not the one the caller has started from.
+const ErrPinChanged Code = "pin_store_changed"
+
+// pins gives a public store the types of the login.
+type pins struct{ store PinStore }
+
+func (p pins) Pin(ctx context.Context, server string) (*identity.Pin, error) {
+	pin, err := p.store.Pin(ctx, server)
+	return (*identity.Pin)(pin), err
+}
+
+func (p pins) Save(ctx context.Context, server string, previous *identity.Pin, pin identity.Pin) error {
+	return p.store.Save(ctx, server, (*Pin)(previous), Pin(pin))
+}
+
+// asked is a store that only a function answers for.
+type asked func(ctx context.Context, server string) (*Pin, error)
+
+func (f asked) Pin(ctx context.Context, server string) (*identity.Pin, error) {
+	pin, err := f(ctx, server)
+	return (*identity.Pin)(pin), err
+}
+
+// Save is never reached: such a client accepts neither a new server nor another key.
+func (asked) Save(context.Context, string, *identity.Pin, identity.Pin) error {
+	return invalid("a function can not keep the pin of a server", nil)
+}
+
+// Limits are the deadlines and numbers of a client. Zero is the default of each.
+type Limits struct {
+	// Connect bounds the opening of a connection, 10 seconds by default, and Login the
+	// whole way to a session, 30 seconds by default.
+	Connect, Login time.Duration
+	// Request bounds a request whose context has no deadline, 35 seconds by default: a
+	// little more than the server takes for a batch. A negative one is no bound. By default
+	// an operation that the server runs to its end whatever it takes, such as the build of
+	// an index or a migration, has none; a bound that is set here holds for it too.
+	Request time.Duration
+	// Write bounds the writing of one request, 30 seconds by default.
+	Write time.Duration
+	// Quiet is how long the server may say nothing before the client asks whether it is
+	// there, a minute by default, and Answer how long it may take to answer, 20 seconds by
+	// default. A connection without an answer is given up. A negative Quiet asks never;
+	// then the server ends a client that is idle.
+	Quiet, Answer time.Duration
+	// Requests is how many requests the server takes from one connection at once, 32 by
+	// default. The others wait here. Change it together with the setting of the server.
+	Requests int
+	// Retries is how often a request is sent again that certainly was not carried out and
+	// can succeed later, see Error.Retryable: 0 by default, and the caller decides. The
+	// pauses begin with a tenth of a second and grow. A request that may have run is never
+	// repeated.
+	Retries int
+}
+
+const defaultRequest = 35 * time.Second
+
+// Option changes how a client works.
+type Option func(*options)
+
+type options struct {
+	limits         Limits
+	store          identity.Store
+	stores         int
+	pin            *Pin
+	acceptNew      bool
+	acceptRotation bool
+	roots          *x509.CertPool
+	serverName     string
+	err            error
+}
+
+func (o *options) fail(err error) {
+	if o.err == nil {
+		o.err = err
+	}
+}
+
+func (o *options) keep(store identity.Store) {
+	o.store = store
+	o.stores++
+}
+
+// WithLimits changes limits.
+func WithLimits(limits Limits) Option {
+	return func(o *options) {
+		if min(limits.Connect, limits.Login, limits.Write, limits.Answer) < 0 || min(limits.Requests, limits.Retries) < 0 {
+			o.fail(invalid("a limit is negative: only Request and Quiet can be, for none", nil))
+		}
+		o.limits = limits
+	}
+}
+
+// WithPin expects the server with this pin. It can stand in the address too: ?pin=...
+func WithPin(pin Pin) Option {
+	return func(o *options) {
+		o.pin = &pin
+		o.stores++
+	}
+}
+
+// WithPinFile keeps the pins of servers in a file, which several programs may share. Whoever
+// can write it chooses which server is trusted, so on Unix a file or a directory is refused
+// that others may write; on Windows put it where only its user may write.
+func WithPinFile(path string) Option {
+	return func(o *options) {
+		store, err := pinfile.New(path)
+		if err != nil {
+			o.fail(invalid("the file for pins needs a path", err))
+			return
+		}
+		o.keep(store)
+	}
+}
+
+// WithPins keeps the pins of servers in a store of the caller.
+func WithPins(store PinStore) Option {
+	return func(o *options) {
+		if store == nil {
+			o.fail(invalid("the store of pins is nil", nil))
+			return
+		}
+		o.keep(pins{store})
+	}
+}
+
+// WithPinFunc asks a function for the pin of a server. It returns nil for a server that it
+// does not know, which is refused then: a function can not keep a new pin.
+func WithPinFunc(pin func(ctx context.Context, server string) (*Pin, error)) Option {
+	return func(o *options) {
+		if pin == nil {
+			o.fail(invalid("the function for pins is nil", nil))
+			return
+		}
+		o.keep(asked(pin))
+	}
+}
+
+// TrustNewServer accepts whatever server answers while there is no pin of it, and saves its
+// pin. The first connection is not protected against somebody who answers in its place.
+func TrustNewServer() Option { return func(o *options) { o.acceptNew = true } }
+
+// TrustRotation follows a change of the key of the server that its old key has signed, and
+// saves the new pin. Whoever has stolen the old key can sign such a change too.
+func TrustRotation() Option { return func(o *options) { o.acceptRotation = true } }
+
+// WithRoots also wants the TLS certificate of the server signed by one of these authorities
+// and made for its host. Without it the certificate is not looked at: the pin proves more.
+func WithRoots(roots *x509.CertPool) Option { return func(o *options) { o.roots = roots } }
+
+// WithServerName is the name in TLS where it is not the host of the address.
+func WithServerName(name string) Option { return func(o *options) { o.serverName = name } }
+
+// trust decides which server is accepted.
+func (o *options) trust(ctx context.Context, target address.Target) (link.Trust, error) {
+	trust := link.Trust{AcceptNew: o.acceptNew || target.AcceptNew, AcceptRotation: o.acceptRotation, Pins: o.store}
+	pin := (*identity.Pin)(o.pin)
+	if target.Pin != nil {
+		o.stores++
+		pin = target.Pin
+	}
+	if o.stores > 1 {
+		return trust, invalid("the pin of the server is given in more than one way", nil)
+	}
+	if _, isFunction := o.store.(asked); isFunction && (trust.AcceptNew || trust.AcceptRotation) {
+		return trust, invalid("a function can not keep a new pin: use WithPins or WithPinFile", nil)
+	}
+	if trust.Pins == nil {
+		// It lasts as long as the client: after a reconnect it is the same server.
+		trust.Pins = identity.NewMemoryStore()
+		if pin != nil {
+			if err := trust.Pins.Save(ctx, target.Endpoint.Authority(), nil, *pin); err != nil {
+				return trust, err
+			}
+		}
+	}
+	return trust, nil
+}
