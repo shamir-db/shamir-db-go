@@ -25,7 +25,7 @@ type Operation interface {
 type Batch struct {
 	first form.First
 	// id is 1 when it is not given.
-	id            any
+	id            form.Hidden[any]
 	name          string
 	entries       []form.Entry
 	transactional bool
@@ -117,7 +117,7 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	if s.abort {
 		add("abort_on_skip", true)
 	}
-	b.entries = append(slices.Clip(b.entries), form.Entry{Alias: alias, Members: members})
+	b.entries = append(slices.Clip(b.entries), form.Entry{Alias: alias, Members: form.Hide(members)})
 	return b
 }
 
@@ -154,14 +154,14 @@ func (b Batch) Switch(branches []Branch, otherwise Branch) Batch {
 
 // ID is a number of the caller that the reply repeats; it is 1 when it is not given.
 func (b Batch) ID(id uint64) Batch {
-	b.id = id
+	b.id = form.Hide[any](id)
 	return b
 }
 
 // TextID is an id that is no number. It stays with the caller: the server gets 0.
 func (b Batch) TextID(id string) Batch {
 	b.first.Note(form.Text(id), "TextID")
-	b.id = id
+	b.id = form.Hide[any](id)
 	return b
 }
 
@@ -388,13 +388,13 @@ func (b Batch) body() form.Part {
 	if b.indexes != "" && !b.transactional {
 		o.Fail(form.In(form.Refuse("only a transaction has it: add Transactional or Isolation"), "IndexVisibility"))
 	}
-	if b.id == nil {
-		b.id = uint64(1)
+	if b.id.IsEmpty() {
+		b = b.ID(1)
 	}
-	o.Set("id", b.id)
+	o.Set("id", b.id.Get())
 	queries := make(value.Object, len(b.entries))
 	for i, entry := range b.entries {
-		queries[i] = value.Member{Name: entry.Alias, Value: entry.Members}
+		queries[i] = value.Member{Name: entry.Alias, Value: entry.Members.Get()}
 	}
 	o.Set("queries", queries)
 	text := func(name, text string) {
@@ -428,12 +428,12 @@ func (b Batch) body() form.Part {
 // of those around it but what Bind gives it.
 type SubBatchOp struct {
 	first form.First
-	body  form.Part
-	binds value.Object
+	body  form.Hidden[form.Part]
+	binds form.Hidden[value.Object]
 }
 
 // SubBatch runs a batch as one operation of another one.
-func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: body.body()} }
+func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: form.Hide(body.body())} }
 
 // Bind gives a value to the batch inside, where Param(name) is that value.
 func (op SubBatchOp) Bind(name string, bound any) SubBatchOp {
@@ -441,26 +441,27 @@ func (op SubBatchOp) Bind(name string, bound any) SubBatchOp {
 	op.first.Note(form.Name(form.AliasOf(name), "a binding"), step)
 	part := form.Value(bound, form.Operand)
 	op.first.Note(part.Err, step)
-	op.binds = append(slices.Clip(op.binds), value.Member{Name: name, Value: part.Tree})
+	op.binds = form.Hide(append(slices.Clip(op.binds.Get()), value.Member{Name: name, Value: part.Tree}))
 	return op
 }
 
 // Format shows how many values are bound, and none of them.
 func (op SubBatchOp) Format(state fmt.State, _ rune) {
-	form.Show(state, "query.SubBatchOp", fmt.Sprintf("%d bindings", len(op.binds)))
+	form.Show(state, "query.SubBatchOp", fmt.Sprintf("%d bindings", len(op.binds.Get())))
 }
 
 // Operation is for the packages of this module.
 func (op SubBatchOp) Operation() form.Part {
-	if op.body.Tree == nil && op.body.Err == nil {
+	if op.body.IsEmpty() {
 		return form.Part{Err: form.Refuse("the batch inside is empty: a SubBatchOp is made by SubBatch")}
 	}
+	body, binds := op.body.Get(), op.binds.Get()
 	var o form.Object
-	o.Fail(op.body.Err)
+	o.Fail(body.Err)
 	o.Fail(op.first.Err)
-	o.Set("batch", op.body.Tree)
-	if len(op.binds) > 0 {
-		o.Set("bind", op.binds)
+	o.Set("batch", body.Tree)
+	if len(binds) > 0 {
+		o.Set("bind", binds)
 	}
 	return o.Part()
 }
@@ -468,9 +469,9 @@ func (op SubBatchOp) Operation() form.Part {
 // ForEachOp runs a batch for each item of a list.
 type ForEachOp struct {
 	first form.First
-	list  any
+	list  form.Hidden[any]
 	row   string
-	body  form.Part
+	body  form.Hidden[any]
 }
 
 // ForEach runs the batch once for each item of a list, which is worked out once before
@@ -478,12 +479,11 @@ type ForEachOp struct {
 // Result("open").Column(Field("number")).
 // In the batch the item is Param(row).
 func ForEach(list any, row string, body Batch) ForEachOp {
-	op := ForEachOp{row: row, body: body.body()}
-	part := form.Value(list, form.Operand)
+	part, inside := form.Value(list, form.Operand), body.body()
+	op := ForEachOp{list: form.Hide(part.Tree), row: row, body: form.Hide(inside.Tree)}
 	op.first.Note(part.Err, "list")
-	op.list = part.Tree
 	op.first.Note(form.Name(form.AliasOf(row), "the item"), "row")
-	op.first.Note(op.body.Err)
+	op.first.Note(inside.Err)
 	return op
 }
 
@@ -499,9 +499,9 @@ func (op ForEachOp) Operation() form.Part {
 	}
 	var o form.Object
 	o.Fail(op.first.Err)
-	o.Set("over", op.list)
+	o.Set("over", op.list.Get())
 	o.Set("bind_row", op.row)
-	o.Set("for_each", op.body.Tree)
+	o.Set("for_each", op.body.Get())
 	return o.Part()
 }
 
@@ -581,8 +581,9 @@ func (s Source) part() form.Part {
 // subscription, and the changes follow it one by one.
 type SubscribeOp struct {
 	first   form.First
-	sources []any
-	deliver any
+	sources form.Hidden[[]any]
+	// deliver may be a whole batch.
+	deliver form.Hidden[any]
 	from    *uint64
 
 	initial, incarnations bool
@@ -591,28 +592,30 @@ type SubscribeOp struct {
 // Subscribe watches one or more tables. A change is delivered once, when any of the
 // sources takes it.
 func Subscribe(sources ...Source) SubscribeOp {
-	op := SubscribeOp{sources: make([]any, len(sources))}
+	var op SubscribeOp
+	parts := make([]any, len(sources))
 	if len(sources) == 0 {
 		op.first.Note(form.Refuse("there is no table to watch"), "Subscribe")
 	}
 	for i, source := range sources {
 		part := source.part()
 		op.first.Note(part.Err, form.Quote("Watch", source.table.Name))
-		op.sources[i] = part.Tree
+		parts[i] = part.Tree
 	}
+	op.sources = form.Hide(parts)
 	return op
 }
 
 // DeliverRecords delivers each change with the record. It is what a subscription does by
 // itself; this step undoes another one of these.
 func (op SubscribeOp) DeliverRecords() SubscribeOp {
-	op.deliver = "records"
+	op.deliver = form.Hide[any]("records")
 	return op
 }
 
 // DeliverKeys delivers the keys of the changed records only.
 func (op SubscribeOp) DeliverKeys() SubscribeOp {
-	op.deliver = "keys"
+	op.deliver = form.Hide[any]("keys")
 	return op
 }
 
@@ -630,7 +633,7 @@ func (op SubscribeOp) DeliverCall(call CallOp) SubscribeOp {
 
 func (op SubscribeOp) deliverBy(kind, step string, part form.Part) SubscribeOp {
 	op.first.Note(part.Err, step)
-	op.deliver = value.Object{{Name: kind, Value: part.Tree}}
+	op.deliver = form.Hide[any](value.Object{{Name: kind, Value: part.Tree}})
 	return op
 }
 
@@ -656,19 +659,19 @@ func (op SubscribeOp) Incarnations() SubscribeOp {
 
 // Format shows how many tables are watched, and none of the values.
 func (op SubscribeOp) Format(state fmt.State, _ rune) {
-	form.Show(state, "query.SubscribeOp", fmt.Sprintf("%d sources", len(op.sources)))
+	form.Show(state, "query.SubscribeOp", fmt.Sprintf("%d sources", len(op.sources.Get())))
 }
 
 // Operation is for the packages of this module.
 func (op SubscribeOp) Operation() form.Part {
 	var o form.Object
 	o.Fail(op.first.Err)
-	if op.sources == nil {
+	if op.sources.IsEmpty() {
 		o.Fail(form.Refuse("the subscription is empty: a SubscribeOp is made by Subscribe"))
 	}
-	o.Set("subscribe", op.sources)
-	if op.deliver != nil {
-		o.Set("deliver", op.deliver)
+	o.Set("subscribe", op.sources.Get())
+	if !op.deliver.IsEmpty() {
+		o.Set("deliver", op.deliver.Get())
 	}
 	if op.initial {
 		o.Set("initial", true)

@@ -149,9 +149,10 @@ func (r FieldRule) OneOf(values ...any) FieldRule {
 	return r.put("OneOf", "one_of", part)
 }
 
-// Default is stored when an inserted record has no such field: a constant, or a function of
-// constants, such as query.Fn("datetime/now"), which gives milliseconds since 1970. It
-// works only for a field of the record itself, and in a migration only with a constant.
+// Default is stored when an inserted record has no such field: a constant, which may be a
+// list of constants, or a function of constants, such as query.Fn("datetime/now"), which
+// gives milliseconds since 1970. It works only for a field of the record itself, and in a
+// migration only with a constant.
 func (r FieldRule) Default(given any) FieldRule {
 	part := form.Value(given, form.Operand)
 	switch {
@@ -159,28 +160,37 @@ func (r FieldRule) Default(given any) FieldRule {
 	case part.Tree == nil:
 		part.Err = form.Refuse("null is no default: a missing field is read as null anyway")
 	default:
-		part.Err = noDefault(part.Tree, false)
+		part.Err = noDefault(part.Tree, "")
 	}
 	return r.put("Default", "default", part)
 }
 
+// Where a part of a default stands: an argument of a function, or an item of a list.
+const (
+	asArgument = "argument"
+	asItem     = "item"
+)
+
 // noDefault says why the server would refuse a default. All that it works out are functions
-// of constants.
-func noDefault(node any, isArgument bool) error {
+// of constants, and none inside of a list.
+func noDefault(node any, inside string) error {
 	switch node := node.(type) {
 	case []any:
-		if isArgument {
+		if inside == asArgument {
 			return form.Refuse("a function of a default takes no list")
 		}
-		return noDefaults(node, "item", false)
+		return noDefaults(node, asItem)
 	case value.Object:
 		if call, isCall := form.Single(node, "$fn"); isCall {
+			if inside == asItem {
+				return form.Refuse("a list that is a default has only constants, no function")
+			}
 			// Without arguments the call is only the name.
 			called, _ := tree.Get(call, "name")
 			given, _ := tree.Get(call, "args")
 			name, _ := called.(string)
 			items, _ := given.([]any)
-			return form.In(noDefaults(items, "argument", true), form.Quote("Fn", name))
+			return form.In(noDefaults(items, asArgument), form.Quote("Fn", name))
 		}
 		for _, member := range node {
 			switch member.Name {
@@ -193,10 +203,10 @@ func noDefault(node any, isArgument bool) error {
 	return nil
 }
 
-func noDefaults(items []any, what string, areArguments bool) error {
-	for i, item := range items {
-		if err := noDefault(item, areArguments); err != nil {
-			return form.In(err, form.Item(what, i))
+func noDefaults(parts []any, inside string) error {
+	for i, part := range parts {
+		if err := noDefault(part, inside); err != nil {
+			return form.In(err, form.Item(inside, i))
 		}
 	}
 	return nil
@@ -211,7 +221,8 @@ func (r FieldRule) ArrayOf(kind FieldType) FieldRule {
 // false to a value: `validate/is_ipv4`. When there is no such function every value is
 // refused.
 func (r FieldRule) Scalar(function string) FieldRule {
-	return r.put("Scalar", "scalar", form.Part{Tree: function, Err: form.Function(function)})
+	err := form.Function(function, "validate/is_ipv4", "cannot be asked here")
+	return r.put("Scalar", "scalar", form.Part{Tree: function, Err: err})
 }
 
 // TextFormat is a form that a text may have.

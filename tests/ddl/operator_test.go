@@ -26,6 +26,8 @@ func accessCases() []testCase {
 		operation("grant_role", admin.GrantRole("writer", "alice").Confirm(), `{"grant_role": "writer", "user": "alice", "hmac": "confirm"}`),
 		operation("go: grant_role without a confirmation", admin.GrantRole("writer", "alice"), `{"grant_role": "writer", "user": "alice"}`),
 		operation("revoke_role", admin.RevokeRole("writer", "alice").Confirm(), `{"revoke_role": "writer", "user": "alice", "hmac": "confirm"}`),
+		operation("go: revoke_role of a label that is no right", admin.RevokeRole("replicator", "alice").Confirm(),
+			`{"revoke_role": "replicator", "user": "alice", "hmac": "confirm"}`),
 		operation("chmod", admin.Chmod(admin.Table("app", "main", "users"), 0o640).Confirm(),
 			`{"chmod": {"table": ["app", "main", "users"]}, "mode": 416, "hmac": "confirm"}`),
 		chmod("Database", admin.Database("app"), `{"database": "app"}`),

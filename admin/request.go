@@ -73,8 +73,12 @@ func StatusRequest() Request { return Request{newRequest("StatusRequest", "statu
 // lost, or that a restart of the server has interrupted.
 func DDLOpStatusRequest(db, repo, table string, id value.RecordID) Request {
 	made := newRequest("DDLOpStatusRequest", "get_ddl_op_status", "db", "repo", "table", "op_id")
-	made = made.Put("db", draft.Name(db, "a database"), "db").Put("repo", draft.Name(repo, "a repository"), "repo")
-	return Request{made.Named("table", table, "a table").Note(draft.ID(id).Err, "id").Set("op_id", id.String())}
+	made = made.Put("db", draft.Name(db, "a database"), "db").Put("repo", draft.Name(repo, "a repository"), "repo").
+		Named("table", table, "a table").Set("op_id", id.String())
+	if id == (value.RecordID{}) {
+		made = made.Note(form.Refuse("the id is empty: it is the one given to RequestID, or the one in the reply"), "id")
+	}
+	return Request{made}
 }
 
 // CreateScramUserRequest makes a user that logs in with a password, for a superuser. It

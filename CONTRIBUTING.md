@@ -69,7 +69,9 @@ an operation, so that a refusal of `internal/named` is placed in them too. A pub
 request wraps `form.Request` and is made known to the client by `form.Register`. Neither a
 refusal nor `%v` of a builder shows a value: refusals quote names only, and each type has a
 `Format`. Package `fmt` does not ask it for a field without a capital letter, so a type that
-may hold a secret has its values in a `form.Hidden`, as `form.Request` and `draft.Object` do.
+may hold a secret has its values in a `form.Hidden`, as `form.Request`, `form.Entry` and
+`draft.Object` do. It holds a function, so two equal builders are never `reflect.DeepEqual`:
+tests compare the text of `Named`.
 
 Packages `ddl`, `admin` and `migration` build operations with many members of which most
 may be left out. Each of them is a `draft.Object` of `internal/named/draft`: the constructor

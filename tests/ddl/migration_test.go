@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -169,6 +170,30 @@ func TestChecksumOfMigration(t *testing.T) {
 	}
 }
 
+// Any migration that the database has may be left out: another client may have given it a
+// checksum that this one does not make.
+func TestPlanWithoutSomeAppliedOnes(t *testing.T) {
+	one, three := migration.New("one", 1, ""), migration.New("three", 3, "")
+	four, five := migration.New("four", 4, ""), migration.New("five", 5, "")
+	sum, _ := three.Checksum()
+	for _, row := range []struct {
+		given []migration.Migration
+		ids   []string
+	}{
+		{[]migration.Migration{one, three, four}, []string{"one", "three", "four"}},
+		{[]migration.Migration{one, four, five}, []string{"one", "four", "five"}},
+		{[]migration.Migration{three, four}, []string{"three", "four"}},
+		{[]migration.Migration{four, five}, []string{"four", "five"}},
+	} {
+		text := namedText(t, alone(migration.Plan(recordID, migration.LastApplied("three", 3, sum), row.given...)))
+		for _, id := range row.ids {
+			if !strings.Contains(text, `"metadata":{"id":"`+id+`"`) {
+				t.Errorf("%v: %s is missing in %s", row.ids, id, text)
+			}
+		}
+	}
+}
+
 // What a migration refuses, and where.
 func TestRefusalsOfMigration(t *testing.T) {
 	step := func(steps ...migration.Step) migration.Migration { return migration.New("m", 1, "", steps...) }
@@ -190,7 +215,7 @@ func TestRefusalsOfMigration(t *testing.T) {
 		"nil step":   {step(nothing), "query: step 0: the step is nil"},
 		"mistake":    {step(ddl.CreateTable("a"), ddl.CreateTable("")), "query: step 1: CreateTable: a table has no name"},
 		"empty step": {step(ddl.CreateTableOp{}), "query: step 0: it is empty: a variable of its type was never set"},
-		"confirmed":  {step(ddl.CreateFunction("f", code).Confirm()), "query: step 0: a step takes no Confirm: " + needsTag},
+		"confirmed":  {step(ddl.CreateFunction("f", code).Confirm()), "query: step 0: a step takes no Confirm, and this one needs none: leave it out"},
 		"replaced":   {step(ddl.CreateTable("a"), ddl.CreateFunction("f", code).Replace().Confirm()), "query: step 1: a step takes no Replace: " + needsTag},
 		"validator":  {step(ddl.CreateValidator("v", code).Replace()), "query: step 0: a step takes no Replace: " + needsTag},
 		"definer":    {step(ddl.CreateFunction("f", code).Security(ddl.Definer)), "query: step 0: a step takes no Security(Definer): " + needsTag},
@@ -235,6 +260,12 @@ func TestRefusalsOfMigration(t *testing.T) {
 			"Plan: the database has all of these migrations already, so there is nothing to plan"},
 		{migration.Plan(recordID, migration.LastApplied("m", 1, migration.Checksum{}), three),
 			"Plan: migration 0: it is number 3 and follows number 1: the numbers have no gaps"},
+		{migration.Plan(recordID, migration.LastApplied("three", 3, migration.Checksum{}), one, migration.New("five", 5, "")),
+			"Plan: migration 1: it is number 5 and follows number 3: the numbers have no gaps"},
+		{migration.Plan(recordID, migration.LastApplied("three", 3, migration.Checksum{}), three, one, migration.New("four", 4, "")),
+			"Plan: migration 1: it is number 1 and stands behind number 3: they are given in their order"},
+		{migration.Plan(recordID, migration.NoneApplied(), one, migration.New("other", 1, "")),
+			"Plan: migration 1: it is number 1 and stands behind number 1: they are given in their order"},
 		{migration.Apply(recordID, migration.NoneApplied(), 0, two), "Apply: next: it is number 2 and cannot follow number 0"},
 		{migration.Apply(recordID, migration.NoneApplied(), 0, rule(ddl.Rule(age, ddl.Int).Unique())),
 			"Apply: next: step 1: a new migration takes no rule with OneOf, ForeignKey or Unique: add it by an AddSchemaRule of its own"},

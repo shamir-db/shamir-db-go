@@ -63,7 +63,7 @@ func Moment(moment time.Time) form.Part {
 	return form.Part{Tree: uint64(since)}
 }
 
-// ID takes the id that a program or a reply has for an operation.
+// ID takes the new id that a program gives to an operation.
 func ID(id value.RecordID) form.Part {
 	if id == (value.RecordID{}) {
 		return form.Part{Err: form.Refuse("the id is empty: value.NewRecordID makes a new one")}
