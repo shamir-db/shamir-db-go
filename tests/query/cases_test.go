@@ -7,6 +7,7 @@ import (
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/query"
@@ -22,6 +23,26 @@ type testCase struct {
 	request query.Request
 	// want is the whole request; spaces do not count, the order of the members does.
 	want string
+	// refused says why the server takes no such request. The row is kept because the
+	// TypeScript client gives it too.
+	refused string
+}
+
+// refusedByServer marks a case that shows the form and not a use.
+func refusedByServer(why string, c testCase) testCase {
+	c.refused = why
+	return c
+}
+
+// notBuilt are the rows of named_vectors.json in the scope of this package that its
+// builders refuse or have no call for.
+var notBuilt = map[string]string{
+	"read the record id":                 "the server refuses every filter on the record id, so the builder does",
+	"read field":                         "the operator `field` is another name of `eq`, which Eq writes",
+	"read literal list":                  "a list is equal to nothing on the server, so the builder refuses it",
+	"batch with sync indexes":            "without a transaction the option has no effect, so the builder refuses it",
+	"batch with async indexes":           "without a transaction the option has no effect, so the builder refuses it",
+	"operation as it is written by hand": "it is no form of a builder",
 }
 
 // whole is a case of any request.
@@ -31,7 +52,7 @@ func whole(name string, request query.Request, want string) testCase {
 
 // batch is a case of `execute`; want is its batch.
 func batch(name string, body query.Batch, want string) testCase {
-	return whole(name, query.Execute("app", body), `{"op": "execute", "query_version": 5, "db": "app", "batch": `+want+`}`)
+	return whole(name, query.ExecuteRequest("app", body), `{"op": "execute", "query_version": 5, "db": "app", "batch": `+want+`}`)
 }
 
 // queries is a case of a batch without options; want are its operations.
@@ -85,7 +106,7 @@ func namedText(t testing.TB, request query.Request) string {
 
 func lower(t testing.TB, request query.Request) *named.Request {
 	t.Helper()
-	lowered, err := request.Lower()
+	lowered, err := form.Lower(request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -116,8 +137,14 @@ func TestCases(t *testing.T) {
 		if seen[c.name] {
 			t.Errorf("two cases have the name %q", c.name)
 		}
+		if why, excused := notBuilt[c.name]; excused {
+			t.Errorf("%q has a case, although %s", c.name, why)
+		}
 		seen[c.name] = true
 		t.Run(c.name, func(t *testing.T) {
+			if c.refused != "" {
+				t.Logf("the server refuses this request: %s", c.refused)
+			}
 			text := namedText(t, c.request)
 			if want := compact(t, c.want); text != want {
 				t.Fatalf("\ngot  %s\nwant %s", text, want)

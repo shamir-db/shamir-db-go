@@ -5,20 +5,29 @@
 //		Where(query.Field("age").Gte(18)).
 //		OrderBy(query.Field("name").Asc()).
 //		Limit(10)
-//	request := query.Execute("app", query.NewBatch().Add("adults", adults))
+//	request := query.ExecuteRequest("app", query.NewBatch().Add("adults", adults))
+//
+// The package only builds: a Request is given to the client, which sends it.
 //
 // # Values that do not change
 //
-// Every step gives a new value and leaves the old one as it was, so a query, a filter or
-// a batch may be kept, extended in several ways and used by many goroutines. What the
-// caller gives, a map or a slice, is copied at once.
+// Every step gives a new value and leaves the old one as it was, so its result has to be
+// kept, as that of append has:
+//
+//	adults = adults.Where(query.Field("active").Eq(true)) // not only adults.Where(…)
+//
+// A query, a filter or a batch may be extended in several ways and used by many
+// goroutines. What the caller gives, a map or a slice, is copied at once.
 //
 // # Mistakes
 //
 // A step never panics and returns no error. The first mistake is remembered with its
 // place, and Request.Named returns it as an *Error:
 //
-//	query: operation "adults": where: field "age": gte: a value of the Go type time.Time has no form in a request
+//	query: operation "adults": Where: field "age": Gte: a value of the Go type time.Time has no form in a request
+//
+// A word with a capital letter is the call of that name, one without is a parameter. How
+// a value is printed with %v shows what it is and never the values in it.
 //
 // # Values and expressions
 //
@@ -29,18 +38,25 @@
 //	int, int8 to int64               a 64-bit integer with a sign
 //	uint, uint8 to uint64            an unsigned one
 //	float32, float64                 a 64-bit float, never NaN or infinite
-//	*big.Int, big.Int                an integer; beyond 64 bits it can only be compared
+//	*big.Int, big.Int                an integer; beyond 64 bits only for Eq, Ne, In and NotIn
+//	json.Number                      an integer, or a float when it has a fraction or an exponent
 //	value.Decimal                    its exact text, without an exponent
 //	[]byte                           bytes
 //	value.RecordID                   the text of the id
-//	[]any, value.List                a list; List makes one of any other slice
+//	[]any, value.List, []string, []int, []int64, []float32, []float64, []bool,
+//	[]map[string]any                 a list; List makes one of any other slice
 //	map[string]any, value.Object     a map, only in a record; the second one has an order
 //	FieldPath, Expr, ResultRef, RowRef
 //	                                 what this package makes: a field, an expression, a result
 //
 // A Go integer stays an integer and a Go float a float: 5 and 5.0 are different values in
-// a record, and equal in a comparison. A type of the program that is based on one of
-// these has to be converted.
+// a record, and equal in a comparison. What json.Unmarshal puts into an any is a float
+// also where the text has an integer; json.Decoder.UseNumber keeps them apart. A type of
+// the program that is based on one of these has to be converted.
+//
+// The server has no decimals. A value.Decimal is stored and compared as its text, where
+// "9.5" comes after "10", so it is refused where numbers are put in an order or
+// calculated with.
 //
 // Data and expressions cannot be confused. A map is data whatever its keys are, `$fn`
 // included, and an expression comes only from a function of this package. The server
@@ -48,64 +64,19 @@
 package query
 
 import (
+	"fmt"
 	"slices"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// mainRepo is the repository of a table that names none.
-const mainRepo = "main"
-
-// table is a table in its repository.
-type table struct{ repo, name string }
-
-// part is its name in `main`, else [repository, table].
-func (t table) part() form.Part {
-	if t.name == "" {
-		return form.Part{Err: form.Refuse("no table is named")}
-	}
-	if t.repo == "" || t.repo == mainRepo {
-		return form.Part{Tree: t.name}
-	}
-	return form.Part{Tree: []any{t.repo, t.name}}
-}
-
-// mistake is the first error of a builder.
-type mistake struct{ err error }
-
-func (m *mistake) note(err error, steps ...string) {
-	if m.err == nil {
-		m.err = form.In(err, steps...)
-	}
-}
-
-// start names the table of a builder; member is where the request has it.
-func (m *mistake) start(name, member string) table {
-	m.note(form.Name(name, "a table"), member)
-	return table{name: name}
-}
-
-// add adds conditions to those of a builder; member is where the request has them.
-func (m *mistake) add(before *Filter, filters []Filter, member string) *Filter {
-	for _, filter := range filters {
-		before = joined("and", before, filter)
-		m.note(before.part().Err, member)
-	}
-	return before
-}
-
-// inRepo changes the repository of a table.
-func (m *mistake) inRepo(t *table, repo string) {
-	m.note(form.Name(repo, "a repository"), "repo")
-	t.repo = repo
-}
-
 // Query reads records of one table. It begins with From.
 type Query struct {
-	mistake
-	table    table
+	first    form.First
+	table    form.Table
 	columns  []any
 	selects  selects
 	distinct bool
@@ -130,30 +101,35 @@ const (
 // From reads a table of the repository `main`. Without Select it gives whole records.
 func From(name string) Query {
 	var q Query
-	q.table = q.start(name, "from")
+	q.table = q.first.Table(name, "From")
 	return q
 }
 
 // Repo reads the table of this name in another repository.
 func (q Query) Repo(name string) Query {
-	q.inRepo(&q.table, name)
+	q.table = q.first.InRepo(q.table, name)
 	return q
 }
+
+// Format shows the table, and none of the values.
+func (q Query) Format(state fmt.State, _ rune) { form.Show(state, "query.Query", q.table.String()) }
 
 // Select adds output columns: fields, aggregates, functions and arithmetic of fields. Two
 // columns of the same name are refused, so one of them needs As.
 func (q Query) Select(columns ...Selection) Query {
 	q.columns, q.selects = slices.Clip(q.columns), selectsColumns
 	if len(columns) == 0 {
-		q.note(form.Refuse("no column is selected"), "select")
+		q.first.Note(form.Refuse("no column is selected"), "Select")
 	}
-	for _, column := range columns {
-		if column == nil {
-			q.note(form.Refuse("a column is nil"), "select")
-			continue
+	for _, selected := range columns {
+		step := form.Item("column", len(q.columns))
+		var part form.Part
+		if form.IsNil(selected) {
+			part.Err = form.Refuse("the column is nil")
+		} else {
+			part = selected.column().part()
 		}
-		part := column.column().part()
-		q.note(part.Err, "select")
+		q.first.Note(part.Err, "Select", step)
 		q.columns = append(q.columns, part.Tree)
 	}
 	return q
@@ -171,16 +147,17 @@ func (q Query) Distinct() Query {
 	return q
 }
 
-// Where adds conditions: a row has to meet all that were given. OrWhere widens them.
+// Where adds conditions: a row has to meet all that were given. Without any it changes
+// nothing. OrWhere widens the conditions.
 func (q Query) Where(filters ...Filter) Query {
-	q.where = q.add(q.where, filters, "where")
+	q.where = joinedAll(&q.first, q.where, filters, "Where")
 	return q
 }
 
 // OrWhere takes also the rows that meet this filter, instead of the conditions before.
 func (q Query) OrWhere(filter Filter) Query {
 	q.where = joined("or", q.where, filter)
-	q.note(q.where.part().Err, "where")
+	q.first.Note(q.where.Condition().Err, "OrWhere")
 	return q
 }
 
@@ -188,22 +165,27 @@ func (q Query) OrWhere(filter Filter) Query {
 func (q Query) GroupBy(fields ...FieldPath) Query {
 	q.groups = slices.Clip(q.groups)
 	for _, field := range fields {
-		err := field.check()
-		if err == nil && field.identity {
-			err = form.Refuse("the record id makes no groups: every record has its own")
-		}
-		q.note(err, "group_by")
+		q.first.Note(field.field("the record id makes no groups: every record has its own"), "GroupBy")
 		q.groups = append(q.groups, field.tree())
 	}
 	return q
 }
 
 // Having adds conditions on the groups. A single name is a column of Select: its alias,
-// or `sum_total` for Sum(Field("total")) and `count` for CountAll.
+// or `sum_total` for Sum(Field("total")) and `count` for CountAll. A column is compared
+// with values, not with another column or field.
 func (q Query) Having(filters ...Filter) Query {
-	q.having = q.add(q.having, filters, "having")
+	q.having = joinedAll(&q.first, q.having, filters, "Having")
+	for _, filter := range filters {
+		if readsRecord(filter.members, maxDepth) {
+			q.first.Note(form.Refuse("a field is found only on the left side here, so a comparison with one finds nothing: compare the columns with values"), "Having")
+		}
+	}
 	return q
 }
+
+// maxDepth ends a walk into a tree that is refused for its depth anyway.
+const maxDepth = 256
 
 // Order is one key of the order of rows, made by FieldPath.Asc or FieldPath.Desc.
 type Order struct {
@@ -233,7 +215,7 @@ func (o Order) NullsLast() Order {
 func (q Query) OrderBy(keys ...Order) Query {
 	q.order = slices.Clip(q.order)
 	for _, key := range keys {
-		q.note(key.field.check(), "order_by")
+		q.first.Note(key.field.check(), "OrderBy")
 		item := value.Object{{Name: "field", Value: key.field.tree()}, {Name: "direction", Value: key.direction}}
 		if key.nulls != "" {
 			item = append(item, value.Member{Name: "nulls", Value: key.nulls})
@@ -278,8 +260,14 @@ func (q Query) After(key ...any) Query {
 	if len(key) == 0 {
 		part.Err = form.Refuse("the key is empty: it has the values that the last row has for OrderBy")
 	}
-	q.note(part.Err, "after")
+	q.first.Note(part.Err, "After")
 	q.page.key, _ = part.Tree.([]any)
+	for i, item := range q.page.key {
+		switch item.(type) {
+		case []any, value.Object:
+			q.first.Note(form.Refuse("a key has plain values, no lists and no maps; a slice is spread, After(values...)"), "After", form.Item("item", i))
+		}
+	}
 	q.page.keyed = true
 	return q
 }
@@ -300,14 +288,14 @@ func (p page) part() form.Part {
 	}
 	switch {
 	case p.numbered && (p.limit != nil || p.offset != nil || p.keyed):
-		return form.Part{Err: form.Refuse("Page stands alone, without Limit, Offset and After")}
+		return form.Part{Err: form.In(form.Refuse("it stands alone, without Limit, Offset and After"), "Page")}
 	case p.keyed && p.offset != nil:
-		return form.Part{Err: form.Refuse("After and Offset exclude each other")}
+		return form.Part{Err: form.In(form.Refuse("it excludes Offset"), "After")}
 	case p.afterID != nil && !p.keyed:
-		return form.Part{Err: form.Refuse("AfterID needs the key of the same row, see After")}
+		return form.Part{Err: form.In(form.Refuse("it needs the key of the same row, see After"), "AfterID")}
 	case p.numbered:
 		if p.number == 0 || p.size == 0 {
-			return form.Part{Err: form.Refuse("the first page is 1 and a page has at least one row, not page %d of %d rows", p.number, p.size)}
+			return form.Part{Err: form.In(form.Refuse("the first page is 1 and a page has at least one row, not page %d of %d rows", p.number, p.size), "Page")}
 		}
 		o.Set("mode", "Page")
 		o.Set("page", p.number)
@@ -373,7 +361,7 @@ func (q Query) AsOf(at At) Query {
 	var o form.Object
 	o.Set("kind", "as_of")
 	o.Put("at", at.part())
-	return q.at("as_of", o)
+	return q.at("AsOf", o)
 }
 
 // HistoryOption bounds or orders a history.
@@ -391,35 +379,36 @@ func Since(at At) HistoryOption { return func(h *history) { h.from = &at } }
 // Until ends a history at this moment.
 func Until(at At) HistoryOption { return func(h *history) { h.to = &at } }
 
-// AtMost gives only so many versions.
-func AtMost(versions uint64) HistoryOption { return func(h *history) { h.limit = &versions } }
+// MaxVersions gives only so many versions.
+func MaxVersions(versions uint64) HistoryOption { return func(h *history) { h.limit = &versions } }
 
 // NewestFirst turns the order of a history round; without it the oldest version is first.
 func NewestFirst() HistoryOption { return func(h *history) { h.order = "desc" } }
 
 // History gives the versions of the records instead of their present state, as far as the
-// table keeps them. Such a read has no order, groups, aggregates, After or Explain.
+// table keeps them. The server refuses such a read with an order, groups, aggregates,
+// Distinct, After, Explain or a search of vectors.
 func (q Query) History(options ...HistoryOption) Query {
 	h := history{order: "asc"}
-	apply(&h, options)
+	form.Apply(&h, options)
 	var o form.Object
 	o.Set("kind", "history")
 	o.Set("order", h.order)
 	if h.from != nil {
-		o.Put("from", h.from.part())
+		o.Put("from", h.from.part(), "Since")
 	}
 	if h.to != nil {
-		o.Put("to", h.to.part())
+		o.Put("to", h.to.part(), "Until")
 	}
 	if h.limit != nil {
 		o.Set("limit", *h.limit)
 	}
-	return q.at("history", o)
+	return q.at("History", o)
 }
 
 func (q Query) at(step string, o form.Object) Query {
 	part := o.Part()
-	q.note(part.Err, step)
+	q.first.Note(part.Err, step)
 	q.temporal, _ = part.Tree.(value.Object)
 	return q
 }
@@ -436,11 +425,39 @@ func (q Query) Explain() Query {
 	return q
 }
 
+// forCursor refuses what a cursor has no use for.
+func (q Query) forCursor() error {
+	const whole = "a cursor gives all rows, page by page, and the server would ignore this"
+	const moment = "a cursor reads the moment in which it was opened, and the server refuses this"
+	refuse := func(call, why string) error { return form.In(form.Refuse("%s", why), call) }
+	switch {
+	case q.page.numbered:
+		return refuse("Page", whole)
+	case q.page.keyed:
+		return refuse("After", whole)
+	case q.page.afterID != nil:
+		return refuse("AfterID", whole)
+	case q.page.offset != nil:
+		return refuse("Offset", whole)
+	case q.page.limit != nil:
+		return refuse("Limit", whole)
+	case q.temporal != nil && q.temporal[0].Value == any("history"):
+		return refuse("History", moment)
+	case q.temporal != nil:
+		return refuse("AsOf", moment)
+	case q.withVersion:
+		return refuse("WithVersion", moment)
+	case q.explain:
+		return refuse("Explain", moment)
+	}
+	return nil
+}
+
 // Operation is for the packages of this module.
 func (q Query) Operation() form.Part {
 	var o form.Object
-	o.Fail(q.err)
-	o.Put("from", q.table.part())
+	o.Fail(q.first.Err)
+	o.Put("from", q.table.Part(), "From")
 	if q.selects != 0 || q.distinct {
 		columns := q.columns
 		if q.selects != selectsColumns {
@@ -449,18 +466,18 @@ func (q Query) Operation() form.Part {
 		o.Set("select", value.Object{{Name: "items", Value: columns}, {Name: "distinct", Value: q.distinct}})
 	}
 	if q.where != nil {
-		o.Put("where", q.where.part())
+		o.Put("where", q.where.Condition())
 	}
 	switch {
 	case len(q.groups) > 0:
 		var group form.Object
 		group.Set("fields", q.groups)
 		if q.having != nil {
-			group.Put("having", q.having.part())
+			group.Put("having", q.having.Condition())
 		}
 		o.Put("group_by", group.Part())
 	case q.having != nil:
-		o.Fail(form.In(form.Refuse("Having is a condition on groups and needs GroupBy"), "having"))
+		o.Fail(form.In(form.Refuse("it is a condition on groups and needs GroupBy"), "Having"))
 	}
 	if len(q.order) > 0 {
 		o.Set("order_by", value.Object{{Name: "items", Value: q.order}})
@@ -506,6 +523,11 @@ func (c Column) As(alias string) Column {
 	return c
 }
 
+// Format shows the name, and none of the values.
+func (c Column) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.Column", tree.Quote(c.alias))
+}
+
 func (c Column) part() form.Part {
 	switch {
 	case c.err != nil:
@@ -532,24 +554,15 @@ func (e Expr) column() Column {
 	if part.Err != nil {
 		return Column{err: part.Err}
 	}
-	if call, isCall := memberOf(part.Tree, "$fn"); isCall {
+	if call, isCall := form.Single(part.Tree, "$fn"); isCall {
 		name, args := call, any([]any{})
 		if members, hasArgs := call.(value.Object); hasArgs {
 			name, args = members[0].Value, members[1].Value
 		}
 		return Column{item: value.Object{{Name: "type", Value: "function"}, {Name: "name", Value: name}, {Name: "args", Value: args}}}
 	}
-	tree, err := arithmetic(part.Tree, 0)
-	return Column{item: value.Object{{Name: "type", Value: "expr"}, {Name: "expr", Value: tree}}, err: err}
-}
-
-// memberOf is the value of an object that has only this member.
-func memberOf(node any, name string) (inner any, ok bool) {
-	object, _ := node.(value.Object)
-	if len(object) != 1 || object[0].Name != name {
-		return nil, false
-	}
-	return object[0].Value, true
+	expression, err := arithmetic(part.Tree, 0)
+	return Column{item: value.Object{{Name: "type", Value: "expr"}, {Name: "expr", Value: expression}}, err: err}
 }
 
 // maxArithmetic is how deep arithmetic of a column is nested; the server takes no more.
@@ -560,10 +573,10 @@ func arithmetic(node any, depth int) (any, error) {
 	if depth > maxArithmetic {
 		return nil, form.Refuse("arithmetic is nested deeper than %d levels", maxArithmetic)
 	}
-	if path, isField := memberOf(node, "$ref"); isField {
+	if path, isField := form.Single(node, "$ref"); isField {
 		return value.Object{{Name: "op", Value: "field"}, {Name: "path", Value: path}}, nil
 	}
-	expression, isExpression := memberOf(node, "$expr")
+	expression, isExpression := form.Single(node, "$expr")
 	if !isExpression {
 		switch node.(type) {
 		case nil, bool, string, int64, uint64, float64:
@@ -577,9 +590,6 @@ func arithmetic(node any, depth int) (any, error) {
 	case string(OpAdd), string(OpSub), string(OpMul), string(OpDiv):
 	default:
 		return nil, form.Refuse("the operator %q makes no column: only add, sub, mul and div do", op)
-	}
-	if len(args) != 2 {
-		return nil, form.Refuse("the operator %q takes 2 arguments, not %d", op, len(args))
 	}
 	left, err := arithmetic(args[0], depth+1)
 	if err != nil {
@@ -599,7 +609,9 @@ type Input interface {
 	input() (field, expression any, err error)
 }
 
-func (f FieldPath) input() (field, expression any, err error) { return f.tree(), nil, f.check() }
+func (f FieldPath) input() (field, expression any, err error) {
+	return f.tree(), nil, f.field("the record id has no aggregate: CountAll counts the records")
+}
 
 func (e Expr) input() (field, expression any, err error) {
 	part := form.Value(e, form.Operand)
@@ -634,19 +646,19 @@ func CountAll() Aggregate {
 }
 
 // Count counts the rows whose value is not null.
-func Count(of Input) Aggregate { return aggregate("count", of) }
+func Count(of Input) Aggregate { return aggregate("count", "Count", of) }
 
 // Sum adds up the values.
-func Sum(of Input) Aggregate { return aggregate("sum", of) }
+func Sum(of Input) Aggregate { return aggregate("sum", "Sum", of) }
 
 // Avg is the mean of the values.
-func Avg(of Input) Aggregate { return aggregate("avg", of) }
+func Avg(of Input) Aggregate { return aggregate("avg", "Avg", of) }
 
 // Min is the least value.
-func Min(of Input) Aggregate { return aggregate("min", of) }
+func Min(of Input) Aggregate { return aggregate("min", "Min", of) }
 
 // Max is the greatest value.
-func Max(of Input) Aggregate { return aggregate("max", of) }
+func Max(of Input) Aggregate { return aggregate("max", "Max", of) }
 
 // AggregateFn is an aggregate of the function library: `median`, `stddev`, or
 // `percentile` with 0.9 as its argument.
@@ -655,26 +667,27 @@ func AggregateFn(name string, of Input, args ...any) Aggregate {
 	o.Fail(form.Name(name, "an aggregate"))
 	o.Set("type", "aggregate_fn")
 	o.Set("name", name)
-	a := over(o, of, form.Quote("aggregate", name))
+	step := form.Quote("AggregateFn", name)
+	a := over(o, of, step)
 	items, err := form.Values(args, "argument")
 	if a.err == nil {
-		a.err = form.In(err, form.Quote("aggregate", name))
+		a.err = form.In(err, step)
 	}
 	a.head = append(a.head, value.Member{Name: "args", Value: items})
 	return a
 }
 
-func aggregate(function string, of Input) Aggregate {
+func aggregate(function, call string, of Input) Aggregate {
 	var o form.Object
 	o.Set("type", "aggregate")
 	o.Set("func", function)
-	return over(o, of, function)
+	return over(o, of, call)
 }
 
 // over adds what an aggregate works on.
 func over(o form.Object, of Input, step string) Aggregate {
 	var expression any
-	if of == nil {
+	if form.IsNil(of) {
 		o.Fail(form.Refuse("the input is nil: give a field, an expression or Star"))
 		o.Set("field", nil)
 	} else {
@@ -691,7 +704,7 @@ func over(o form.Object, of Input, step string) Aggregate {
 // Distinct takes equal values once.
 func (a Aggregate) Distinct() Aggregate {
 	if a.rows && a.err == nil {
-		a.err = form.Refuse("CountAll counts rows and cannot leave out equal ones: use Count of a field")
+		a.err = form.In(form.Refuse("it counts rows and cannot leave out equal ones: use Count of a field"), "CountAll")
 	}
 	a.distinct = true
 	return a
@@ -700,6 +713,18 @@ func (a Aggregate) Distinct() Aggregate {
 // As names the column. Without it the name is `count`, or `sum_total` for the sum of the
 // field `total`.
 func (a Aggregate) As(alias string) Column { return a.column().As(alias) }
+
+// Format shows the function, and none of the values.
+func (a Aggregate) Format(state fmt.State, _ rune) {
+	about := ""
+	for _, member := range a.head {
+		// `sum` stands after `aggregate`.
+		if text, isText := member.Value.(string); isText {
+			about = text
+		}
+	}
+	form.Show(state, "query.Aggregate", about)
+}
 
 func (a Aggregate) column() Column {
 	switch {

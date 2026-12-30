@@ -49,9 +49,15 @@ has the right one. The numeric codec (`internal/wire`) and the named requests
 
 Package `query` makes requests, and `internal/named/form` turns the values of a caller
 into parts of one; a package with more operations implements `query.Operation` and uses
-both. A case of `tests/query` has the name that the same request has in
+both. In the place of a mistake a word with a capital letter is the call of that name, one
+without is a parameter, and a name of the caller is quoted. `words.go` of that package
+says the refusals of `internal/named` in the same words, so a new operation adds its own
+there. `%v` of a builder never shows a value: each type has a `Format`.
+
+A case of `tests/query` has the name that the same request has in
 `named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
-names every operation, variant and member of the package's scope that no case uses.
+names every operation, variant and member of the package's scope that no case uses. A
+case that only shows a form which the server refuses is marked with the reason.
 
 ## Server contract drift
 

@@ -25,12 +25,16 @@ const (
 	leftOut  = "it is the default, which the bytes leave out"
 	noNamed  = "it has no named form yet: functions that take names of fields (NAMED_FORM.md, section 8)"
 	readOnly = "it stands only in such an argument"
+	sameAsEq = "it is another name of `eq`"
 )
 
 // without are the parts that no request of this package has, and why.
 var without = map[string]string{
 	"Pagination::None":                   leftOut,
 	"Temporal::latest":                   leftOut,
+	"Filter::field":                      sameAsEq,
+	"Filter::field.field":                sameAsEq,
+	"Filter::field.value":                sameAsEq,
 	"FilterValue::LiteralKey":            noNamed,
 	"FilterValue::LiteralKey.key":        noNamed,
 	"FilterValue::Navigation":            noNamed,
@@ -253,7 +257,7 @@ func (u usage) unpack(packed []byte) any {
 
 // What Limits writes for a limit that nobody has given is what the tables say.
 func TestDefaultLimits(t *testing.T) {
-	root, err := tree.Parse([]byte(namedText(t, query.Execute("app", query.NewBatch().Limits()))))
+	root, err := tree.Parse([]byte(namedText(t, query.ExecuteRequest("app", query.NewBatch().Limits()))))
 	if err != nil {
 		t.Fatal(err)
 	}

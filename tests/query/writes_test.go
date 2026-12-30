@@ -31,16 +31,15 @@ func changeCases() []testCase {
 			`{"insert_into": ["second", "users"], "values": [`+adaWant+`], "select": {"fields": ["age", {"identity": true}]}}`),
 		operation("go: insert returning whole records", query.Insert("users", ada).Returning(),
 			`{"insert_into": "users", "values": [`+adaWant+`], "select": {}}`),
-		operation("insert or select on conflict", query.Insert("users", ada).OnConflictSelect("name", "age"), `{
+		operation("insert or select on conflict", query.Insert("users", ada).OnConflictSelect(name, age), `{
 			"insert_into": "users",
 			"values": [`+adaWant+`],
 			"on_conflict": {"target": ["name", "age"], "action": "select"}
 		}`),
-		operation("update", query.Update("users", map[string]any{"name": "Ada"}).Where(adults),
+		operation("update", query.Update("users", map[string]any{"name": "Ada"}, adults),
 			`{"update": "users", "set": {"name": "Ada"}, "where": `+adultsWant+`}`),
-		operation("update returning all", query.Update("users", map[string]any{"name": "Ada"}).
+		operation("update returning all", query.Update("users", map[string]any{"name": "Ada"}, adults).
 			Repo("second").
-			Where(adults).
 			Returning(query.ReturnAll, name).
 			ExpectedVersion(math.MaxUint64), `{
 				"update": ["second", "users"],
@@ -49,20 +48,23 @@ func changeCases() []testCase {
 				"select": {"return_mode": "all", "fields": ["name"]},
 				"expected_version": {"$u64": "18446744073709551615"}
 			}`),
-		operation("update returning changed", query.Update("users", map[string]any{"name": "Ada"}).Returning(query.ReturnChanged),
+		operation("update returning changed", query.UpdateAll("users", map[string]any{"name": "Ada"}).Returning(query.ReturnChanged),
 			`{"update": "users", "set": {"name": "Ada"}, "select": {"return_mode": "changed"}}`),
-		operation("update returning unchanged", query.Update("users", map[string]any{"name": "Ada"}).Returning(query.ReturnUnchanged),
+		operation("update returning unchanged", query.UpdateAll("users", map[string]any{"name": "Ada"}).Returning(query.ReturnUnchanged),
 			`{"update": "users", "set": {"name": "Ada"}, "select": {"return_mode": "unchanged"}}`),
-		operation("go: update with two conditions", query.Update("users", ada).Where(adults).Where(name.Exists()), `{
+		operation("go: update with two conditions", query.Update("users", ada, query.And(adults, name.Exists())), `{
 			"update": "users",
 			"set": `+adaWant+`,
 			"where": {"op": "and", "filters": [`+adultsWant+`, {"op": "exists", "field": ["name"]}]}
 		}`),
 		operation("upsert", query.Upsert("users", map[string]any{"id": 1}, ordered("id", 1, "name", "Ada", "age", 37)),
 			`{"set": "users", "key": {"id": 1}, "value": {"id": 1, "name": "Ada", "age": 37}}`),
-		operation("upsert by a scalar key", query.Upsert("users", query.Literal("ada"), ada).Repo("second"),
-			`{"set": ["second", "users"], "key": "ada", "value": `+adaWant+`}`),
+		refusedByServer("a key is a map of fields", operation("upsert by a scalar key",
+			query.Upsert("users", query.Literal("ada"), ada).Repo("second"),
+			`{"set": ["second", "users"], "key": "ada", "value": `+adaWant+`}`)),
 		operation("delete", query.Delete("users", adults), `{"delete_from": "users", "where": `+adultsWant+`}`),
+		operation("go: delete everything", query.DeleteAll("users"),
+			`{"delete_from": "users", "where": {"op": "value_compare", "left": true, "cmp": "eq", "right": true}}`),
 		operation("delete returning fields", query.Delete("users", adults).Returning(name).ExpectedVersion(9),
 			`{"delete_from": "users", "where": `+adultsWant+`, "select": {"fields": ["name"]}, "expected_version": 9}`),
 		operation("delete returning records", query.Delete("users", adults).Repo("second").Returning(),
@@ -70,7 +72,7 @@ func changeCases() []testCase {
 		operation("call", query.Call("people.reindex", 37, "Ada", nil, query.Fn("NOW")),
 			`{"call": "people.reindex", "repo": "main", "params": [37, "Ada", null, {"$fn": "NOW"}]}`),
 		operation("call without arguments", query.Call("people.audit").Repo("second"), `{"call": "people.audit", "repo": "second"}`),
-		queries("call with a result", source.Add("audit", query.Call("people.audit", query.Result("source").Column("name"))), `{
+		queries("call with a result", source.Add("audit", query.Call("people.audit", query.Result("source").Column(name))), `{
 			"source": {
 				"from": "users",
 				"select": {"items": [{"type": "field", "path": ["name"]}], "distinct": false}
@@ -166,6 +168,11 @@ func storedCases() []testCase {
 				{"$map": {"$map": 1}}, {"$map": {"$fn": {"$map": {"$expr": 1}}}}
 			]`,
 		},
+		{
+			"go: the common slices",
+			[]any{[]string{"a", "b"}, []int{1}, []int64{2}, []float64{0.5}, []float32{0.25}, []bool{false}, []map[string]any{{"$fn": 1}, {}}},
+			`[["a", "b"], [1], [2], [0.5], [0.25], [false], [{"$map": {"$fn": 1}}, {}]]`,
+		},
 		{"go: a decimal and a record id", value.List{value.Decimal("0.10"), recordID}, `[{"$dec": "0.10"}, "` + recordText + `"]`},
 	} {
 		mark := ""
@@ -173,9 +180,12 @@ func storedCases() []testCase {
 			mark, stored.name = "go: ", inner
 		}
 		body := map[string]any{"body": stored.value}
-		cases = append(cases,
-			operation(mark+"insert "+stored.name, query.Insert("users", body), `{"insert_into": "users", "values": [{"body": `+stored.want+`}]}`),
-			operation(mark+"update to "+stored.name, query.Update("users", body), `{"update": "users", "set": {"body": `+stored.want+`}}`))
+		inserted := operation(mark+"insert "+stored.name, query.Insert("users", body), `{"insert_into": "users", "values": [{"body": `+stored.want+`}]}`)
+		if strings.Contains(stored.want, `{"$map": {"$`) {
+			inserted = refusedByServer("an inserted record cannot have a word of the server as a key", inserted)
+		}
+		cases = append(cases, inserted,
+			operation(mark+"update to "+stored.name, query.UpdateAll("users", body), `{"update": "users", "set": {"body": `+stored.want+`}}`))
 	}
 	return cases
 }

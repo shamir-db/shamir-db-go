@@ -11,7 +11,9 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -23,7 +25,8 @@ type Part struct {
 
 // Mistake is what a caller has given wrong, and in which of the calls.
 type Mistake struct {
-	// Steps lead to it from the outermost call.
+	// Steps lead to it from the outermost call. A word with a capital letter is the call
+	// of that name, one without is a parameter; names of the caller are quoted.
 	Steps  []string
 	Reason string
 }
@@ -53,6 +56,25 @@ func In(err error, steps ...string) error {
 	return &Mistake{Steps: append(slices.Clip(steps), inner.Steps...), Reason: inner.Reason}
 }
 
+// Quote gives a name of the caller for a step of a mistake: `operation "adults"`.
+func Quote(what, name string) string { return what + " " + tree.Quote(name) }
+
+// Text checks a text of the caller.
+func Text(text string) error {
+	if !utf8.ValidString(text) {
+		return Refuse("the text %s is not valid UTF-8", tree.Quote(text))
+	}
+	return nil
+}
+
+// Name checks the name that a caller gives to something.
+func Name(name, what string) error {
+	if name == "" {
+		return Refuse("%s has no name", what)
+	}
+	return Text(name)
+}
+
 // Object gathers the members of a part, in their order, and the first mistake in them.
 type Object struct {
 	members value.Object
@@ -64,9 +86,9 @@ func (o *Object) Set(name string, tree any) {
 	o.members = append(o.members, value.Member{Name: name, Value: tree})
 }
 
-// Put adds a member.
-func (o *Object) Put(name string, part Part) {
-	o.Fail(In(part.Err, name))
+// Put adds a member; steps say where a mistake in it was made.
+func (o *Object) Put(name string, part Part, steps ...string) {
+	o.Fail(In(part.Err, steps...))
 	o.Set(name, part.Tree)
 }
 

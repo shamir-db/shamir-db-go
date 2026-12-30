@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"math/big"
@@ -8,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -31,15 +33,15 @@ func check(t *testing.T, rows []refused) {
 			if mistake.Place != row.place || mistake.Reason != row.reason {
 				t.Errorf("\ngot  %q, %q\nwant %q, %q", mistake.Place, mistake.Reason, row.place, row.reason)
 			}
-			if lowered, again := row.request.Lower(); lowered != nil || again == nil || again.Error() != err.Error() {
-				t.Errorf("Lower gives %v, Named %v", again, err)
+			if lowered, again := form.Lower(row.request); lowered != nil || again == nil || again.Error() != err.Error() {
+				t.Errorf("the client gets %v, Named gives %v", again, err)
 			}
 		})
 	}
 }
 
 // in is an operation with the alias `a`.
-func in(op query.Operation) query.Request { return query.Execute("app", query.NewBatch().Add("a", op)) }
+func in(op query.Operation) query.Request { return of(query.NewBatch().Add("a", op)) }
 
 // filtered compares in the operation `a`.
 func filtered(filter query.Filter) query.Request { return in(users.Where(filter)) }
@@ -49,7 +51,24 @@ func inserted(stored any) query.Request {
 	return in(query.Insert("users", map[string]any{"body": stored}))
 }
 
-func of(body query.Batch) query.Request { return query.Execute("app", body) }
+func of(body query.Batch) query.Request { return query.ExecuteRequest("app", body) }
+
+// What several refusals say.
+const (
+	noForm      = "a value of the Go type struct {} has no form in a request"
+	noFilter    = "the filter is empty: a variable of the type Filter was never set"
+	notFinite   = "NaN and the infinities have no form in a request"
+	noMap       = "a map is no value here: only a record that is written holds maps"
+	noCopy      = "a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result"
+	noIdentity  = "the server has no filter on the record id"
+	noDecimal   = `a decimal has no order here, because it is stored and compared as text, where "9.5" comes after "10": keep such numbers as integers of a smaller unit, or compare with a float64`
+	noWide      = "an integer outside of int64 has no order here, because it is compared as text and finds no smaller number: compare with an int64 or a float64"
+	noList      = "a list is equal to nothing on the server: ask with In, ContainsAny or ContainsAll for its items"
+	ofRecordID  = "no field has this name: the record id is Identity()"
+	readsNoCol  = "a field is found only on the left side here, so a comparison with one finds nothing: compare the columns with values"
+	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
+	cursorTime  = "a cursor reads the moment in which it was opened, and the server refuses this"
+)
 
 func TestRefusedValues(t *testing.T) {
 	deep := any(1)
@@ -58,244 +77,352 @@ func TestRefusedValues(t *testing.T) {
 	}
 	own := map[string]any{}
 	own["own"] = own
+	var nilExpr *query.Expr
+	var nilField *query.FieldPath
+	type document map[string]any
 	const (
-		compared = `operation "a": where: field "age": eq`
+		compared = `operation "a": Where: field "age": Eq`
 		body     = `operation "a": record 0: "body"`
-		notFloat = "NaN and the infinities have no form in a request"
-		noMap    = "a map is no value here: only a record that is written holds maps"
 	)
 	check(t, []refused{
 		{"Go type without a form", filtered(age.Eq(time.Second)), compared, "a value of the Go type time.Duration has no form in a request"},
 		{"type of the program", filtered(age.Eq(query.Isolation("x"))), compared, "a value of the Go type query.Isolation has no form in a request"},
 		{"filter as a value", filtered(age.Eq(name.IsNull())), compared, "a value of the Go type query.Filter has no form in a request"},
+		{"slice of another type", inserted([]int32{1}), body, "a value of the Go type []int32 has no form in a request: make a list of it with query.List"},
+		{"map of another type", inserted(document{}), body, "a value of the Go type query_test.document has no form in a request: convert it to map[string]any"},
+		{"nil expression", filtered(age.Eq(nilExpr)), compared, "a nil *query.Expr is no value"},
+		{"nil field", filtered(age.Eq(nilField)), compared, "a nil *query.FieldPath is no value"},
 		{"map in a filter", filtered(age.Eq(map[string]any{})), compared, noMap},
-		{"ordered map in a filter", filtered(age.In(1, value.Object{})), `operation "a": where: field "age": in: value 1`, noMap},
-		{"NaN", filtered(age.Eq(math.NaN())), compared, notFloat},
-		{"stored infinity", inserted(float32(math.Inf(1))), body, notFloat},
+		{"ordered map in a filter", filtered(age.In(1, value.Object{})), `operation "a": Where: field "age": In: value 1`, noMap},
+		{"maps to loop over", in(query.ForEach([]map[string]any{{}}, "x", query.NewBatch())), `operation "a": list: item 0`, noMap},
+		{"NaN", filtered(age.Eq(math.NaN())), compared, notFinite},
+		{"stored infinity", inserted(float32(math.Inf(1))), body, notFinite},
 		{"stored set", inserted(value.Set{1}), body, "a request carries no sets: give a list"},
 		{"nil big integer", inserted((*big.Int)(nil)), body, "a nil *big.Int is no number"},
 		{"text that is not UTF-8", inserted("a\xff"), body, `the text "a\xff" is not valid UTF-8`},
 		{"decimal with an exponent", inserted(value.Decimal("1e5")), body, `"1e5" is not a decimal number: write its digits without an exponent`},
 		{"decimal of something else", inserted(value.Decimal("five")), body, `"five" is not a decimal number: write its digits without an exponent`},
-		{"mistake deep inside", inserted([]any{1, map[string]any{"at": struct{}{}}}), body + `: item 1: "at"`, "a value of the Go type struct {} has no form in a request"},
+		{"json.Number that is none", inserted(json.Number("05")), body, `"05" is no number of JSON`},
+		{"json.Number of a word", inserted(json.Number("true")), body, `"true" is no number of 64 bits`},
+		{"json.Number that is too large", inserted(json.Number("1e999")), body, `"1e999" is no number of 64 bits`},
+		{"mistake deep inside", inserted([]any{1, map[string]any{"at": struct{}{}}}), body + `: item 1: "at"`, noForm},
 		{"value deeper than any request", filtered(age.Eq(deep)), compared + strings.Repeat(": item 0", 257), "values are nested deeper than 256 levels"},
 		{"map that contains itself", inserted(own), body + strings.Repeat(`: "own"`, 256), "values are nested deeper than 256 levels"},
-		{"field of the record beside a function", inserted(age), body, "a field of the record can be read only by the arguments of a function here"},
-		{"field of the record in an operator that is stored", inserted(query.Apply(query.OpAdd, age, 1)),
-			`operation "a": values[0].body.$expr.args[0].$ref`, "a field of the record is readable only as an argument of $fn here"},
-		{"expression in the key of a page", in(users.After(query.Param("p"))), `operation "a": after: item 0`, "only data may stand here, not an expression"},
+		{"field of the record beside a function", inserted(age), body, noCopy},
+		{"field of the record in an operator that is stored", inserted(query.Apply(query.OpAdd, age, 1)), body, noCopy},
+		{"field of the record in a list of a function", inserted(query.Fn("f", []any{age})), body, noCopy},
+		{"field of the record in a choice that is stored", inserted([]any{query.Cond(query.Literal(1).Eq(1), age, 1)}), body + ": item 0", noCopy},
+		{"record id as a value", filtered(age.Eq(query.Identity())), compared,
+			"the record id is no value: the server gives it only to Select, OrderBy and Returning, and a Result has it"},
+		{"expression in the key of a page", in(users.After(query.Param("p"))), `operation "a": After: item 0`, "only data may stand here, not an expression"},
 		{"expression that nobody made", filtered(age.Eq(query.Expr{})), compared, "the expression is empty: a variable of the Go type query.Expr was never set"},
-		{"stored integer beyond 64 bits", inserted(power(64)), `operation "a": values[0].body`, "an integer beyond 64 bits has no form on the wire"},
-		{"argument beyond i64", in(query.Call("f", uint64(math.MaxUint64))), `operation "a": params[0]`,
+		{"stored integer beyond 64 bits", inserted(power(64)), body, "an integer beyond 64 bits has no form on the wire"},
+		{"argument beyond i64", in(query.Call("f", uint64(math.MaxUint64))), `operation "a": Call "f": argument 0`,
 			"an integer beyond i64 has no literal here: write it as a value of a record, or its decimal text to compare it"},
-		{"constant that is an expression", filtered(age.Eq(query.Literal(query.Fn("NOW")))), compared + ": literal", "only data may stand here, not an expression"},
+		{"constant that is an expression", filtered(age.Eq(query.Literal(query.Fn("NOW")))), compared + ": Literal", "only data may stand here, not an expression"},
 	})
 }
 
+// What the server would take and answer in another way than the call reads.
+func TestRefusedComparisons(t *testing.T) {
+	at := func(call string) string { return `operation "a": Where: field "age": ` + call }
+	spread := func(call string) string {
+		return "a list is equal to nothing: give its items, " + call + "(values...), or " + call + "(query.List(values)...) for a slice of another type"
+	}
+	decimal, wide, negative := value.Decimal("10"), uint64(math.MaxInt64)+1, new(big.Int).Neg(power(80))
+	rows := []refused{
+		{"In of a list", filtered(age.In([]any{1, 2})), at("In: value 0"), spread("In")},
+		{"NotIn of a list", in(query.Delete("sessions", age.NotIn(query.List([]int{1})))), `operation "a": where: field "age": NotIn: value 0`, spread("NotIn")},
+		{"NotIn of a slice", filtered(age.NotIn(1, []string{"a"})), at("NotIn: value 1"), spread("NotIn")},
+		{"ContainsAny of a list", filtered(age.ContainsAny([]string{"a"})), at("ContainsAny: value 0"), spread("ContainsAny")},
+		{"ContainsAll of a constant list", filtered(age.ContainsAll(query.Literal([]any{}))), at("ContainsAll: value 0"), spread("ContainsAll")},
+		{"Eq of a list", filtered(age.Eq([]string{"a"})), at("Eq"), noList},
+		{"Ne of a list", in(query.Delete("sessions", age.Ne([]any{1}))), `operation "a": where: field "age": Ne`, noList},
+		{"Contains of a list", filtered(age.Contains([]any{1})), at("Contains"), noList},
+		{"computed list", filtered(age.Computed("f").Ne([]any{1})), at("Computed"), noList},
+		{"condition on a list", filtered(query.Result("a").Column(age).Eq([]any{})), `operation "a": Where: Eq: right`, noList},
+		{"condition of a list", filtered(query.Literal([]any{}).Ne(1)), `operation "a": Where: Ne: left`, noList},
+		{"Between of decimals", filtered(age.Between(1, decimal)), at("Between: to"), noDecimal},
+		{"Between of integers", filtered(age.Between(negative, 1)), at("Between: from"), noWide},
+		{"computed decimal", filtered(age.Computed("f").Gte(decimal)), at("Computed"), noDecimal},
+		{"condition on a decimal", filtered(query.Param("x").Lt(decimal)), `operation "a": Where: Lt: right`, noDecimal},
+		{"filter on the record id", filtered(query.Identity().Ne("x")), `operation "a": Where: record id: Ne`, noIdentity},
+		{"computed record id", filtered(query.Identity().Computed("lower").Eq("x")), `operation "a": Where: record id: Computed`, noIdentity},
+		{"record id by its name", in(query.Delete("sessions", query.Field("_id").Ne("x"))), `operation "a": where: field "_id": Ne`, ofRecordID},
+		{"field inside of the record id", filtered(query.Path("_id", "x").Exists()), `operation "a": Where: field "_id"."x": Exists`, ofRecordID},
+		{"column of the record id by its name", in(users.Select(query.Field("_id"))), `operation "a": Select: column 0`, ofRecordID},
+		{"group compared with a column", in(users.GroupBy(age).Having(query.Field("spent").Gt(query.Field("cap")))), `operation "a": Having`, readsNoCol},
+		{"group compared with a function of a field",
+			in(users.GroupBy(age).Having(query.Or(score.Eq(1), query.Not(score.In(1, query.Fn("f", name)))))), `operation "a": Having`, readsNoCol},
+		{"group compared with a choice by a field", in(users.GroupBy(age).Having(score.Eq(query.Cond(name.Exists(), 1, 2)))), `operation "a": Having`, readsNoCol},
+		{"three numbers to add", filtered(age.Gt(query.Apply(query.OpAdd, 1, 2, 3))), at(`Gt: Apply "add"`), "the operator takes two arguments, not 3"},
+		{"two texts to trim", filtered(age.Ne(query.Apply(query.OpTrim, "a", "b"))), at(`Ne: Apply "trim"`), "the operator takes one argument, not 2"},
+		{"nothing to compare", filtered(age.Ne(query.Apply(query.OpLte))), at(`Ne: Apply "lte"`), "the operator takes two arguments, not 0"},
+		{"decimal to multiply", filtered(age.Ne(query.Apply(query.OpMul, age, decimal))), at(`Ne: Apply "mul": argument 1`),
+			"a decimal is a text for the server, which cannot calculate with it: give an integer or a float64"},
+		{"large integer to negate", filtered(age.Ne(query.Apply(query.OpNeg, wide))), at(`Ne: Apply "neg": argument 0`),
+			"an integer outside of int64 is a text for the server, which cannot calculate with it: give a float64"},
+		{"decimal in an operator for an order", filtered(age.Eq(query.Apply(query.OpGt, age, decimal))), at(`Eq: Apply "gt": argument 1`), noDecimal},
+		{"list in an operator", filtered(age.Ne(query.Apply(query.OpConcat, "a", []any{"b"}))), at(`Ne: Apply "concat": argument 1`), "no operator takes a list"},
+		{"update without a condition", in(query.Update("users", ada, query.Filter{})), `operation "a": where`, noFilter},
+		{"subscription without its condition", in(query.Subscribe(query.Watch("t").Where())), `operation "a": Watch "t": Where`,
+			"there is no filter: leave the call out to watch every change"},
+		{"index visibility without a transaction", of(query.NewBatch().IndexVisibility(query.IndexAsync)), "IndexVisibility",
+			"only a transaction has it: add Transactional or Isolation"},
+	}
+	for call, filter := range map[string]func(any) query.Filter{"Gt": age.Gt, "Gte": age.Gte, "Lt": age.Lt, "Lte": age.Lte} {
+		rows = append(rows,
+			refused{call + " of a decimal", filtered(filter(decimal)), at(call), noDecimal},
+			refused{call + " of a large integer", filtered(filter(wide)), at(call), noWide},
+			refused{call + " of a list", filtered(filter([]any{1})), at(call), noList})
+	}
+	for call, read := range map[string]query.Query{
+		"Limit": users.Limit(1), "Offset": users.Offset(1), "Page": users.Page(1, 1), "After": users.OrderBy(age.Asc()).After(1),
+	} {
+		rows = append(rows, refused{"cursor with " + call, query.CreateCursorRequest("app", read, 1), "query: " + call, wholeCursor})
+	}
+	for call, read := range map[string]query.Query{
+		"AsOf": users.AsOf(query.AtVersion(1)), "History": users.History(), "WithVersion": users.WithVersion(), "Explain": users.Explain(),
+	} {
+		rows = append(rows, refused{"cursor with " + call, query.CreateCursorRequest("app", read, 1), "query: " + call, cursorTime})
+	}
+	check(t, rows)
+}
+
 func TestRefusedReads(t *testing.T) {
-	const where, selected, from = `operation "a": where: `, `operation "a": select`, `operation "a": from`
-	const pages = "Page stands alone, without Limit, Offset and After"
+	const where, selected, from = `operation "a": Where: `, `operation "a": Select`, `operation "a": From`
 	sum := query.Apply(query.OpAdd, 1, 1)
 	for range 70 {
 		sum = query.Apply(query.OpAdd, sum, 1)
 	}
+	var nilField *query.FieldPath
+	const vectors = where + `field "tags": VectorSimilarity`
 	check(t, []refused{
 		{"table without a name", in(query.From("")), from, "a table has no name"},
 		{"query without a table", in(query.Query{}), from, "no table is named"},
-		{"repository without a name", in(users.Repo("")), `operation "a": repo`, "a repository has no name"},
-		{"field without a name", filtered(query.Field("").Eq(1)), where + `field "": eq`, "a field has no name"},
-		{"path of nothing", filtered(query.Path().Exists()), where + "field: exists", "a path names at least one field"},
-		{"path with a gap", filtered(query.Path("address", "").Exists()), where + `field "address"."": exists`, "a field has no name"},
-		{"field that nobody made", filtered(query.FieldPath{}.Exists()), where + "field: exists", "the field is empty: a FieldPath is made by Field, Path or Identity"},
-		{"filter that nobody made", filtered(query.Filter{}), `operation "a": where`, "the filter is empty: a variable of the type Filter was never set"},
-		{"filter that nobody made, after another one", in(users.Where(age.Eq(1)).Where(query.Filter{})), `operation "a": where`,
-			"the filter is empty: a variable of the type Filter was never set"},
-		{"first of two mistakes", in(users.Where(query.Field("").Eq(1)).Where(query.Filter{}).Select()), where + `field "": eq`, "a field has no name"},
-		{"nothing to combine", filtered(query.And()), where + "and", "there are no filters to combine"},
-		{"mistake inside of filters", filtered(query.Not(query.Or(age.Eq(1), age.Between(1, []any{struct{}{}})))),
-			where + `not: or: field "age": between: to: item 0`, "a value of the Go type struct {} has no form in a request"},
-		{"no neighbours", filtered(tags.VectorSimilarity([]float32{1}, 0)), where + `field "tags": vector_similarity`, "k is 0, which finds nothing"},
-		{"empty vector", filtered(tags.VectorSimilarity(nil, 1)), where + `field "tags": vector_similarity`, "the vector is empty"},
-		{"vector with NaN", filtered(tags.VectorSimilarity([]float32{float32(math.NaN())}, 1)), where + `field "tags": vector_similarity: query`,
-			"NaN and the infinities have no form in a request"},
-		{"width that the server cuts", filtered(tags.VectorSimilarity([]float32{1}, 1, query.EfSearch(10_001))), where + `field "tags": vector_similarity`,
-			"EfSearch is 10001, and the server takes at most 10000"},
-		{"factor that is no number", filtered(tags.VectorSimilarity([]float32{1}, 1, query.Oversample(float32(math.NaN())))),
-			where + `field "tags": vector_similarity: oversample`, "NaN and the infinities have no form in a request"},
-		{"computed without a function", filtered(age.Computed("").Eq(1)), where + `field "age": computed`, "a function has no name"},
-		{"computed with a wrong argument", filtered(age.Computed("mod", struct{}{}).Eq(1)), where + `field "age": computed: argument 0`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"function without a name", filtered(age.Eq(query.Fn(""))), where + `field "age": eq: function ""`, "a function has no name"},
-		{"wrong argument of a function", filtered(age.Eq(query.Fn("f", 1, struct{}{}))), where + `field "age": eq: function "f": argument 1`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"operator that is none", filtered(age.Eq(query.Apply("pow", 1, 2))), `operation "a": where.value.$expr.op`,
+		{"repository without a name", in(users.Repo("")), `operation "a": Repo`, "a repository has no name"},
+		{"field without a name", filtered(query.Field("").Eq(1)), where + `field "": Eq`, "a field has no name"},
+		{"path of nothing", filtered(query.Path().Exists()), where + "field: Exists", "a path names at least one field"},
+		{"path with a gap", filtered(query.Path("address", "").Exists()), where + `field "address"."": Exists`, "a field has no name"},
+		{"field that nobody made", filtered(query.FieldPath{}.Exists()), where + "field: Exists", "the field is empty: a FieldPath is made by Field, Path or Identity"},
+		{"filter that nobody made", filtered(query.Filter{}), `operation "a": Where`, noFilter},
+		{"filter that nobody made, after another one", in(users.Where(age.Eq(1)).Where(query.Filter{})), `operation "a": Where`, noFilter},
+		{"alternative that nobody made", in(users.OrWhere(query.Filter{})), `operation "a": OrWhere`, noFilter},
+		{"first of two mistakes", in(users.Where(query.Field("").Eq(1)).Where(query.Filter{}).Select()), where + `field "": Eq`, "a field has no name"},
+		{"nothing to combine", filtered(query.And()), where + "And", "there are no filters to combine"},
+		{"mistake inside of filters", filtered(query.Not(query.Or(age.Eq(1), age.Between(1, struct{}{})))), where + `field "age": Between: to`, noForm},
+		{"no neighbours", filtered(tags.VectorSimilarity([]float32{1}, 0)), vectors, "k is 0, which finds nothing"},
+		{"empty vector", filtered(tags.VectorSimilarity(nil, 1)), vectors, "the vector is empty"},
+		{"vector with NaN", filtered(tags.VectorSimilarity([]float32{1, float32(math.NaN())}, 1)), vectors + ": number 1", notFinite},
+		{"width that the server cuts", filtered(tags.VectorSimilarity([]float32{1}, 1, query.EfSearch(10_001))), vectors + ": EfSearch", "the server takes at most 10000, not 10001"},
+		{"factor that is no number", filtered(tags.VectorSimilarity([]float32{1}, 1, query.Oversample(float32(math.NaN())))), vectors + ": Oversample", notFinite},
+		{"computed without a function", filtered(age.Computed("").Eq(1)), where + `field "age": Computed`, "a function has no name"},
+		{"computed with a wrong argument", filtered(age.Computed("mod", struct{}{}).Eq(1)), where + `field "age": Computed: argument 0`, noForm},
+		{"function without a name", filtered(age.Eq(query.Fn(""))), where + `field "age": Eq: Fn ""`, "a function has no name"},
+		{"wrong argument of a function", filtered(age.Eq(query.Fn("f", 1, struct{}{}))), where + `field "age": Eq: Fn "f": argument 1`, noForm},
+		{"operator that is none", filtered(age.Eq(query.Apply("pow", 1, 2))), where + `field "age": Eq: Apply "pow"`,
 			`"pow" is not one of add, sub, mul, div, mod, neg, concat, lower, upper, trim, length, and, or, not, eq, ne, gt, gte, lt, lte`},
-		{"choice without a condition", filtered(age.Eq(query.Choose([]query.Choice{{If: age.Eq(1)}, {Then: 1}}, 2))),
-			where + `field "age": eq: choice 1: cond: if`, "the filter is empty: a variable of the type Filter was never set"},
-		{"last choice", filtered(age.Eq(query.Choose([]query.Choice{{If: age.Eq(1)}}, struct{}{}))), where + `field "age": eq: otherwise`,
-			"a value of the Go type struct {} has no form in a request"},
+		{"wrong condition of a value", filtered(age.Eq(query.Cond(query.Filter{}, 1, 2))), where + `field "age": Eq: Cond: condition`, noFilter},
+		{"choice without a condition", filtered(age.Eq(query.Choose([]query.Choice{{If: age.Eq(1)}, {Then: 1}}, 2))), where + `field "age": Eq: Choose: choice 1`, noFilter},
+		{"last choice", filtered(age.Eq(query.Choose([]query.Choice{{If: age.Eq(1)}}, struct{}{}))), where + `field "age": Eq: Choose: otherwise`, noForm},
 		{"no column", in(users.Select()), selected, "no column is selected"},
-		{"nil column", in(users.Select(nil)), selected, "a column is nil"},
-		{"column that nobody made", in(users.Select(query.Column{})), selected, "the column is empty: a variable of the type Column was never set"},
-		{"aggregate that nobody made", in(users.Select(query.Aggregate{})), selected, "the aggregate is empty: a variable of the type Aggregate was never set"},
-		{"column without a name", in(users.Select(age.As(""))), selected, "a column has no name"},
-		{"two columns of one name", in(users.Select(name, query.Path("address", "name"))), selected + ".items[1]", `two columns have the label "name": give one an alias`},
-		{"column of a parameter", in(users.Select(query.Param("p"))), selected,
+		{"nil column", in(users.Select(age, nil)), selected + ": column 1", "the column is nil"},
+		{"nil field as a column", in(users.Select(nilField)), selected + ": column 0", "the column is nil"},
+		{"column that nobody made", in(users.Select(query.Column{})), selected + ": column 0", "the column is empty: a variable of the type Column was never set"},
+		{"aggregate that nobody made", in(users.Select(query.Aggregate{})), selected + ": column 0", "the aggregate is empty: a variable of the type Aggregate was never set"},
+		{"column without a name", in(users.Select(age.As(""))), selected + ": column 0", "a column has no name"},
+		{"two columns of one name", in(users.Select(name).Select(query.Path("address", "name"))), selected + ": column 1", `two columns have the label "name": give one an alias`},
+		{"column of a parameter", in(users.Select(query.Param("p"))), selected + ": column 0",
 			"only fields, functions, arithmetic and plain constants make a column; give anything else to a function"},
-		{"column of another operator", in(users.Select(query.Apply(query.OpMod, age, 2))), selected, `the operator "mod" makes no column: only add, sub, mul and div do`},
-		{"column of too many arguments", in(users.Select(query.Apply(query.OpAdd, 1, 2, 3))), selected, `the operator "add" takes 2 arguments, not 3`},
-		{"column of deep arithmetic", in(users.Select(sum)), selected, "arithmetic is nested deeper than 64 levels"},
-		{"aggregate of nothing", in(users.Select(query.Sum(nil))), selected + ": sum", "the input is nil: give a field, an expression or Star"},
-		{"aggregate of null", in(users.Select(query.Max(query.Literal(nil)))), selected + ": max", "null has no aggregate"},
-		{"distinct rows", in(users.Select(query.CountAll().Distinct())), selected, "CountAll counts rows and cannot leave out equal ones: use Count of a field"},
-		{"wrong argument of an aggregate", in(users.Select(query.AggregateFn("percentile", age, struct{}{}))), selected + `: aggregate "percentile": argument 0`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"group of record ids", in(users.GroupBy(query.Identity())), `operation "a": group_by`, "the record id makes no groups: every record has its own"},
-		{"condition on groups that are not there", in(users.Having(age.Gt(1))), `operation "a": having`, "Having is a condition on groups and needs GroupBy"},
-		{"wrong condition on groups", in(users.GroupBy(age).Having(query.Filter{})), `operation "a": having`,
-			"the filter is empty: a variable of the type Filter was never set"},
-		{"order that nobody made", in(users.OrderBy(query.Order{})), `operation "a": order_by`, "the field is empty: a FieldPath is made by Field, Path or Identity"},
-		{"page 0", in(users.Page(0, 10)), `operation "a": pagination`, "the first page is 1 and a page has at least one row, not page 0 of 10 rows"},
-		{"page of nothing", in(users.Page(1, 0)), `operation "a": pagination`, "the first page is 1 and a page has at least one row, not page 1 of 0 rows"},
-		{"page and limit", in(users.Limit(1).Page(1, 1)), `operation "a": pagination`, pages},
-		{"page and key", in(users.Page(1, 1).After(1)), `operation "a": pagination`, pages},
-		{"key and offset", in(users.After(1).Offset(1)), `operation "a": pagination`, "After and Offset exclude each other"},
-		{"key of nothing", in(users.After()), `operation "a": after`, "the key is empty: it has the values that the last row has for OrderBy"},
-		{"record id without a key", in(users.AfterID(recordID)), `operation "a": pagination`, "AfterID needs the key of the same row, see After"},
-		{"moment that nobody made", in(users.AsOf(query.At{})), `operation "a": as_of: at`, "the moment is empty: an At is made by AtVersion or AtTime"},
-		{"moment before the first one", in(users.History(query.Since(query.AtTime(time.Unix(-1, 0))))), `operation "a": history: from`,
+		{"column of another operator", in(users.Select(query.Apply(query.OpMod, age, 2))), selected + ": column 0", `the operator "mod" makes no column: only add, sub, mul and div do`},
+		{"column of deep arithmetic", in(users.Select(sum)), selected + ": column 0", "arithmetic is nested deeper than 64 levels"},
+		{"result that is not there in a column", in(users.Select(query.Fn("f", 1, query.Result("b")))), selected + `: column 0: Fn "f": argument 1: Result "b"`, `there is no operation "b" here`},
+		{"aggregate of nothing", in(users.Select(query.Sum(nil))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
+		{"aggregate of a nil field", in(users.Select(query.Sum(nilField))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
+		{"aggregate of null", in(users.Select(query.Max(query.Literal(nil)))), selected + ": column 0: Max", "null has no aggregate"},
+		{"aggregate of the record id", in(users.Select(query.Count(query.Identity()))), selected + ": column 0: Count", "the record id has no aggregate: CountAll counts the records"},
+		{"distinct rows", in(users.Select(query.CountAll().Distinct())), selected + ": column 0: CountAll", "it counts rows and cannot leave out equal ones: use Count of a field"},
+		{"wrong argument of an aggregate", in(users.Select(query.AggregateFn("percentile", age, struct{}{}))), selected + `: column 0: AggregateFn "percentile": argument 0`, noForm},
+		{"group of record ids", in(users.GroupBy(query.Identity())), `operation "a": GroupBy`, "the record id makes no groups: every record has its own"},
+		{"condition on groups that are not there", in(users.Having(age.Gt(1))), `operation "a": Having`, "it is a condition on groups and needs GroupBy"},
+		{"wrong condition on groups", in(users.GroupBy(age).Having(query.Filter{})), `operation "a": Having`, noFilter},
+		{"order that nobody made", in(users.OrderBy(query.Order{})), `operation "a": OrderBy`, "the field is empty: a FieldPath is made by Field, Path or Identity"},
+		{"page 0", in(users.Page(0, 10)), `operation "a": Page`, "the first page is 1 and a page has at least one row, not page 0 of 10 rows"},
+		{"page of nothing", in(users.Page(1, 0)), `operation "a": Page`, "the first page is 1 and a page has at least one row, not page 1 of 0 rows"},
+		{"page and limit", in(users.Limit(1).Page(1, 1)), `operation "a": Page`, "it stands alone, without Limit, Offset and After"},
+		{"page and key", in(users.Page(1, 1).After(1)), `operation "a": Page`, "it stands alone, without Limit, Offset and After"},
+		{"key and offset", in(users.After(1).Offset(1)), `operation "a": After`, "it excludes Offset"},
+		{"list as a key", in(users.After(1, []any{2})), `operation "a": After: item 1`, "a key has plain values, no lists and no maps; a slice is spread, After(values...)"},
+		{"map as a key", in(users.After(map[string]any{"x": 1})), `operation "a": After: item 0`, "a key has plain values, no lists and no maps; a slice is spread, After(values...)"},
+		{"key of nothing", in(users.After()), `operation "a": After`, "the key is empty: it has the values that the last row has for OrderBy"},
+		{"record id without a key", in(users.AfterID(recordID)), `operation "a": AfterID`, "it needs the key of the same row, see After"},
+		{"moment that nobody made", in(users.AsOf(query.At{})), `operation "a": AsOf`, "the moment is empty: an At is made by AtVersion or AtTime"},
+		{"moment before the first one", in(users.History(query.Since(query.AtTime(time.Unix(-1, 0))))), `operation "a": History: Since`,
 			"the time 1969-12-31T23:59:59Z is before 1970"},
 	})
 }
 
 func TestRefusedWrites(t *testing.T) {
 	record := map[string]any{"name": "Ada"}
+	insert := query.Insert("users", record)
+	all := query.UpdateAll("users", record)
 	check(t, []refused{
-		{"insert of nothing", in(query.Insert[map[string]any]("users")), `operation "a"`, "there is no record to insert"},
-		{"insert into nothing", in(query.Insert("", record)), `operation "a": insert_into`, "a table has no name"},
-		{"second record", in(query.Insert("users", record, map[string]any{"x": struct{}{}})), `operation "a": record 1: "x"`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"conflict of nothing", in(query.Insert("users", record).OnConflictSelect()), `operation "a": on_conflict`, "it needs the fields of a unique index"},
-		{"conflict of a field without a name", in(query.Insert("users", record).OnConflictSelect("")), `operation "a": on_conflict`, "a field has no name"},
-		{"conflict of one field twice", in(query.Insert("users", record).OnConflictSelect("name", "name")), `operation "a": on_conflict`, `the field "name" is given twice`},
-		{"path in the returned fields", in(query.Insert("users", record).Returning(age, city)), `operation "a": returning: field "address"."city"`,
+		{"insert of nothing", in(query.Insert[map[string]any]("users")), `operation "a": Insert`, "there is no record to insert"},
+		{"insert into nothing", in(query.Insert("", record)), `operation "a": Insert`, "a table has no name"},
+		{"insert that nobody made", in(query.InsertOp{}), `operation "a": Insert`, "no table is named"},
+		{"second record", in(query.Insert("users", record, map[string]any{"x": struct{}{}})), `operation "a": record 1: "x"`, noForm},
+		{"conflict of nothing", in(insert.OnConflictSelect()), `operation "a": OnConflictSelect`, "it needs the fields of a unique index"},
+		{"conflict of a field without a name", in(insert.OnConflictSelect(query.Field(""))), `operation "a": OnConflictSelect: field ""`, "a field has no name"},
+		{"conflict of a path", in(insert.OnConflictSelect(city)), `operation "a": OnConflictSelect: field "address"."city"`,
 			"only a field of the record itself can stand here, not one inside of it"},
-		{"record given twice", in(query.Insert("users", ordered("name", 1, "name", 2))), `operation "a": values[0].name`, "the member is given twice"},
-		{"update to an unset expression", in(query.Update("users", query.Expr{})), `operation "a": set`,
+		{"conflict of the record id", in(insert.OnConflictSelect(query.Identity())), `operation "a": OnConflictSelect: record id`, "no unique index has it"},
+		{"conflict of one field twice", in(insert.OnConflictSelect(name, name)), `operation "a": OnConflictSelect: field "name"`, "the field is given twice"},
+		{"path in the returned fields", in(insert.Returning(age, city)), `operation "a": Returning: field "address"."city"`,
+			"only a field of the record itself can stand here, not one inside of it"},
+		{"field given twice", in(query.Insert("users", ordered("name", 1, "name", 2))), `operation "a": record 0: "name"`, "the member is given twice"},
+		{"update of nothing", in(query.UpdateAll("", record)), `operation "a": Update`, "a table has no name"},
+		{"update that nobody made", in(query.UpdateOp{}), `operation "a": Update`, "no table is named"},
+		{"update to an unset expression", in(query.UpdateAll("users", query.Expr{})), `operation "a": changes`,
 			"the expression is empty: a variable of the Go type query.Expr was never set"},
-		{"update with an unset filter", in(query.Update("users", record).Where(query.Filter{})), `operation "a": where`,
-			"the filter is empty: a variable of the type Filter was never set"},
-		{"update returning in no mode", in(query.Update("users", record).Returning("")), `operation "a": returning`,
-			"the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"},
-		{"update returning in another mode", in(query.Update("users", record).Returning("some")), `operation "a": select.return_mode`,
-			`"some" is not one of all, changed, unchanged`},
-		{"upsert by a wrong key", in(query.Upsert("users", map[string]any{"id": struct{}{}}, record)), `operation "a": key: "id"`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"upsert of a wrong value", in(query.Upsert("users", record, map[string]any{"id": struct{}{}})), `operation "a": value: "id"`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"delete without a filter", in(query.Delete("users", query.Filter{})), `operation "a": where`,
-			"the filter is empty: a variable of the type Filter was never set"},
-		{"call without a name", in(query.Call("")), `operation "a": call ""`, "a function has no name"},
-		{"call with a wrong argument", in(query.Call("f", struct{}{})), `operation "a": call "f": argument 0`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"call in no repository", in(query.Call("f").Repo("")), `operation "a": call "f": repo`, "a repository has no name"},
-		{"subscription to nothing", in(query.Subscribe()), `operation "a": subscribe`, "there is no table to watch"},
+		{"update that copies a field", in(query.UpdateAll("users", map[string]any{"old": name})), `operation "a": changes: "old"`, noCopy},
+		{"update with a counter", in(query.UpdateAll("users", map[string]any{"n": query.Apply(query.OpAdd, query.Field("n"), 1)})), `operation "a": changes: "n"`, noCopy},
+		{"update with a parameter that is not there", in(query.UpdateAll("users", map[string]any{"two words": []any{query.Fn("f", query.Param("p"))}})),
+			`operation "a": changes: "two words": item 0: Fn "f": argument 0: Param "p"`, `there is no binding "p" here`},
+		{"update returning in no mode", in(all.Returning("")), `operation "a": Returning`, "the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"},
+		{"update returning in another mode", in(all.Returning("some")), `operation "a": Returning`, `"some" is not one of all, changed, unchanged`},
+		{"upsert into nothing", in(query.Upsert("", record, record)), `operation "a": Upsert`, "a table has no name"},
+		{"upsert that nobody made", in(query.UpsertOp{}), `operation "a": Upsert`, "no table is named"},
+		{"upsert by a wrong key", in(query.Upsert("users", map[string]any{"id": struct{}{}}, record)), `operation "a": key: "id"`, noForm},
+		{"upsert of a wrong value", in(query.Upsert("users", record, map[string]any{"id": struct{}{}})), `operation "a": record: "id"`, noForm},
+		{"upsert by a parameter that is not there", in(query.Upsert("users", query.Param("p"), record)), `operation "a": key: Param "p"`, `there is no binding "p" here`},
+		{"upsert of a parameter that is not there", in(query.Upsert("users", record, map[string]any{"id": query.Param("p")})), `operation "a": record: "id": Param "p"`,
+			`there is no binding "p" here`},
+		{"delete without a filter", in(query.Delete("users", query.Filter{})), `operation "a": where`, noFilter},
+		{"delete that nobody made", in(query.DeleteOp{}), `operation "a": Delete`, "no table is named"},
+		{"delete with a parameter that is not there", in(query.Delete("users", query.And(age.Eq(1), age.Eq(query.Param("p"))))), `operation "a": where: field "age": Eq: Param "p"`,
+			`there is no binding "p" here`},
+		{"call without a name", in(query.Call("")), `operation "a": Call ""`, "a function has no name"},
+		{"call that nobody made", in(query.CallOp{}), `operation "a"`, "the call is empty: a CallOp is made by Call"},
+		{"call with a wrong argument", in(query.Call("f", struct{}{})), `operation "a": Call "f": argument 0`, noForm},
+		{"call in no repository", in(query.Call("f").Repo("")), `operation "a": Call "f": Repo`, "a repository has no name"},
+		{"subscription to nothing", in(query.Subscribe()), `operation "a": Subscribe`, "there is no table to watch"},
 		{"subscription that nobody made", in(query.SubscribeOp{}), `operation "a"`, "the subscription is empty: a SubscribeOp is made by Subscribe"},
-		{"subscription to a table without a name", in(query.Subscribe(query.Watch(""))), `operation "a": watch "": table`, "a table has no name"},
-		{"subscription to no change", in(query.Subscribe(query.Watch("t").On(""))), `operation "a": watch "t": events`, "the kind of change is empty"},
-		{"subscription to another change", in(query.Subscribe(query.Watch("t").On("touch"))), `operation "a": subscribe[0].events`,
-			`"touch" is not one of all, put, delete`},
-		{"subscription with a wrong call", in(query.Subscribe(query.Watch("t")).DeliverCall(query.Call(""))), `operation "a": deliver: call ""`, "a function has no name"},
+		{"subscription to a table without a name", in(query.Subscribe(query.Watch(""))), `operation "a": Watch ""`, "a table has no name"},
+		{"subscription to a source that nobody made", in(query.Subscribe(query.Source{})), `operation "a": Watch ""`, "no table is named"},
+		{"subscription to no change", in(query.Subscribe(query.Watch("t").On(""))), `operation "a": Watch "t": On`, "the kind of change is empty"},
+		{"subscription to another change", in(query.Subscribe(query.Watch("t").Repo("second").On("touch"))), `operation "a": Watch "t": On`, `"touch" is not one of all, put, delete`},
+		{"subscription with a parameter that is not there", in(query.Subscribe(query.Watch("t").Where(age.In(1, query.Param("p"))))),
+			`operation "a": Watch "t": Where: field "age": In: value 1: Param "p"`, `there is no binding "p" here`},
+		{"subscription with a wrong call", in(query.Subscribe(query.Watch("t")).DeliverCall(query.Call(""))), `operation "a": DeliverCall: Call ""`, "a function has no name"},
+		{"subscription with a call that nobody made", in(query.Subscribe(query.Watch("t")).DeliverCall(query.CallOp{})), `operation "a": DeliverCall`,
+			"the call is empty: a CallOp is made by Call"},
+		{"subscription with a wrong batch", in(query.Subscribe(query.Watch("t")).DeliverBatch(query.SubBatch(query.NewBatch().Add("b", waitsFor("c"))))),
+			`operation "a": DeliverBatch: operation "b": Where: field "age": Eq: Result "c"`, `there is no operation "c" here`},
 		{"end of no subscription", in(query.UnsubscribeOp{}), `operation "a"`, "the operation is empty: an UnsubscribeOp is made by Unsubscribe"},
 		{"part of an event that is none", in(query.Subscribe(query.Watch("t")).DeliverCall(query.Call("f", query.Event("time")))),
-			`operation "a": deliver.call.params[0].$event`, `"time" is not one of table, op, key, commit_version`},
+			`operation "a": DeliverCall: Call "f": argument 0: Event "time"`, `"time" is not one of table, op, key, commit_version`},
 	})
 }
 
+// waitsFor compares with the result of another operation.
+func waitsFor(alias string) query.Query { return users.Where(age.Eq(query.Result(alias))) }
+
 func TestRefusedBatches(t *testing.T) {
 	two := query.NewBatch().Add("a", users).Add("b", users)
-	waits := func(alias string) query.Query { return users.Where(age.Eq(query.Result(alias))) }
+	result := func(part query.Expr) query.Query { return users.Where(age.Eq(part)) }
+	a := query.Result("a")
+	var nilQuery *query.Query
+	const compared = `operation "c": Where: field "age": Eq`
 	check(t, []refused{
 		{"alias without a name", of(query.NewBatch().Add("", users)), `operation ""`, "an operation has no name"},
 		{"alias that is only a marker", of(query.NewBatch().Add("@", users)), `operation "@"`, "an operation has no name"},
 		{"alias that is a number", of(query.NewBatch().Add("0", users)), `operation "0"`, `"0" is a number: it would be taken for a slot, not for a name`},
 		{"alias given twice", of(two.Add("@b", users)), `operation "@b"`, "the alias is given twice; a leading `@` is no part of it"},
 		{"no operation", of(query.NewBatch().Add("a", nil)), `operation "a"`, "the operation is nil"},
-		{"dependency that is not there", of(two.Add("c", users, query.DependsOn("d"))), `operation "c": after[0]`, `there is no operation "d" here`},
-		{"dependency without a name", of(two.Add("c", users, query.DependsOn("@"))), `operation "c": after`, "an operation has no name"},
-		{"unset condition", of(two.Add("c", users, query.When(query.Filter{}))), `operation "c": when`,
-			"the filter is empty: a variable of the type Filter was never set"},
-		{"result that is not there", of(two.Add("c", waits("d"))), `operation "c": where.value.$query`, `there is no operation "d" here`},
-		{"result without an alias", of(two.Add("c", waits(""))), `operation "c": where: field "age": eq: result ""`, "an operation has no name"},
-		{"path that is broken off", of(two.Add("c", users.Where(age.Eq(query.Result("a").Path("[0"))))), `operation "c": where.value.path`, `the path is malformed at "[0"`},
-		{"path of nothing", of(two.Add("c", users.Where(age.Eq(query.Result("a").Path(""))))), `operation "c": where: field "age": eq: result "a"`, "the path is empty"},
-		{"path that is not UTF-8", of(two.Add("c", users.Where(age.Eq(query.Result("a").Path("\xff"))))), `operation "c": where: field "age": eq: result "a"`,
-			`the text "\xff" is not valid UTF-8`},
-		{"column of nothing", of(two.Add("c", users.Where(age.Eq(query.Result("a").Column())))), `operation "c": where: field "age": eq: result "a"`, "no field is named"},
-		{"column with a dot", of(two.Add("c", users.Where(age.Eq(query.Result("a").First().Field("x.y"))))), `operation "c": where: field "age": eq: result "a"`,
-			"the path of a result cannot name the field \"x.y\": it is empty or has one of `.`, `[`, `]`"},
-		{"operation that waits for itself", of(query.NewBatch().Add("a", waits("@a"))), `operation "a"`, "it waits for itself"},
+		{"nil query", of(query.NewBatch().Add("a", nilQuery)), `operation "a"`, "the operation is nil"},
+		{"dependency that is not there", of(two.Add("c", users, query.DependsOn("d"))), `operation "c": DependsOn`, `there is no operation "d" here`},
+		{"dependency without a name", of(two.Add("c", users, query.DependsOn("@"))), `operation "c": DependsOn`, "an operation has no name"},
+		{"unset condition", of(two.Add("c", users, query.When(query.Filter{}))), `operation "c": When`, noFilter},
+		{"condition on a result that is not there", of(two.Add("c", users, query.When(query.Result("d").Count().Gt(0)))), `operation "c": When: Gt: left: Result "d"`,
+			`there is no operation "d" here`},
+		{"result that is not there", of(two.Add("c", waitsFor("d"))), compared + `: Result "d"`, `there is no operation "d" here`},
+		{"result without an alias", of(two.Add("c", waitsFor(""))), compared + `: Result ""`, "the operation has no name"},
+		{"path that is broken off", of(two.Add("c", result(a.Path("[0")))), compared + `: Result "a"`, `the path is malformed at "[0"`},
+		{"path of nothing", of(two.Add("c", result(a.Path("")))), compared + `: Result "a"`, "the path is empty"},
+		{"path that is not UTF-8", of(two.Add("c", result(a.Path("\xff")))), compared + `: Result "a"`, `the text "\xff" is not valid UTF-8`},
+		{"column that nobody made", of(two.Add("c", result(a.Column(query.FieldPath{})))), compared + `: Result "a"`,
+			"the field is empty: a FieldPath is made by Field, Path or Identity"},
+		{"column with a dot", of(two.Add("c", result(a.First().Field(query.Field("x.y"))))), compared + `: Result "a"`,
+			"the path of a result cannot name the field \"x.y\": it has one of `.`, `[`, `]`"},
+		{"operation that waits for itself", of(query.NewBatch().Add("a", waitsFor("@a"))), `operation "a"`, "it waits for itself"},
 		{"operations that wait for each other", of(query.NewBatch().
 			Add("a", users, query.DependsOn("@c")).
-			Add("b", query.Insert("users", map[string]any{"x": []any{query.Fn("f", query.Result("a"))}})).
+			Add("b", query.Insert("users", map[string]any{"x": []any{query.Fn("f", a)}})).
 			Add("c", users, query.When(query.Result("b").Count().Gt(0)))), `operation "a"`, `it waits for "c", which waits for "b", which waits for it`},
-		{"loop over its own result", of(query.NewBatch().Add("a", query.ForEach(query.Result("a"), "x", two))), `operation "a"`, "it waits for itself"},
-		{"binding of its own result", of(query.NewBatch().Add("a", query.SubBatch(two).Bind("x", query.Result("a")))), `operation "a"`, "it waits for itself"},
-		{"result of the batch around", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", waits("a"))))),
-			`operation "c": operation "d": where.value.$query`, `there is no operation "a" here`},
-		{"parameter that is not bound", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", users.Where(age.Eq(query.Param("x"))))).Bind("y", 1))),
-			`operation "c": operation "d": where.value.$param`, `there is no binding "x" here`},
-		{"parameter without a name", filtered(age.Eq(query.Param(""))), `operation "a": where: field "age": eq`, "a parameter has no name"},
-		{"mistake in a nested batch", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", query.From(""))))), `operation "c": operation "d": from`, "a table has no name"},
-		{"mistake in a loop", of(two.Add("two words", query.ForEach([]any{1}, "x", query.NewBatch().Add("d e", waits("f"))))),
-			`operation "two words": operation "d e": where.value.$query`, `there is no operation "f" here`},
-		{"mistake in an operation with a long alias", of(two.Add(strings.Repeat("x", 70), waits("d"))),
-			`operation "` + strings.Repeat("x", 64) + `...": where.value.$query`, `there is no operation "d" here`},
-		{"binding without a name", of(two.Add("c", query.SubBatch(two).Bind("", 1))), `operation "c": bind ""`, "a binding has no name"},
-		{"binding of a wrong value", of(two.Add("c", query.SubBatch(two).Bind("x", struct{}{}))), `operation "c": bind "x"`,
-			"a value of the Go type struct {} has no form in a request"},
-		{"binding given twice", of(two.Add("c", query.SubBatch(two).Bind("x", 1).Bind("@x", 2))), `operation "c": bind.@x`,
+		{"loop over its own result", of(query.NewBatch().Add("a", query.ForEach(a, "x", two))), `operation "a"`, "it waits for itself"},
+		{"binding of its own result", of(query.NewBatch().Add("a", query.SubBatch(two).Bind("x", a))), `operation "a"`, "it waits for itself"},
+		{"result of the batch around", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", waitsFor("a"))))),
+			`operation "c": operation "d": Where: field "age": Eq: Result "a"`, `there is no operation "a" here`},
+		{"parameter that is not bound", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", result(query.Param("x")))).Bind("y", 1))),
+			`operation "c": operation "d": Where: field "age": Eq: Param "x"`, `there is no binding "x" here`},
+		{"parameter without a name", filtered(age.Eq(query.Param(""))), `operation "a": Where: field "age": Eq: Param`, "a parameter has no name"},
+		{"mistake in a nested batch", of(two.Add("c", query.SubBatch(query.NewBatch().Add("d", query.From(""))))), `operation "c": operation "d": From`, "a table has no name"},
+		{"mistake in a loop", of(two.Add("two words", query.ForEach([]any{1}, "x", query.NewBatch().Add("d e", waitsFor("f"))))),
+			`operation "two words": operation "d e": Where: field "age": Eq: Result "f"`, `there is no operation "f" here`},
+		{"mistake in an operation with a long alias", of(two.Add(strings.Repeat("x", 70), waitsFor("d"))),
+			`operation "` + strings.Repeat("x", 64) + `...": Where: field "age": Eq: Result "d"`, `there is no operation "d" here`},
+		{"nested batch that nobody made", of(two.Add("c", query.SubBatchOp{})), `operation "c"`, "the batch inside is empty: a SubBatchOp is made by SubBatch"},
+		{"loop that nobody made", of(two.Add("c", query.ForEachOp{})), `operation "c"`, "the loop is empty: a ForEachOp is made by ForEach"},
+		{"binding without a name", of(two.Add("c", query.SubBatch(two).Bind("", 1))), `operation "c": Bind ""`, "a binding has no name"},
+		{"binding of a wrong value", of(two.Add("c", query.SubBatch(two).Bind("x", struct{}{}))), `operation "c": Bind "x"`, noForm},
+		{"binding of a result that is not there", of(two.Add("c", query.SubBatch(two).Bind("x", []any{1, query.Result("d")}))), `operation "c": Bind "x": item 1: Result "d"`,
+			`there is no operation "d" here`},
+		{"binding given twice", of(two.Add("c", query.SubBatch(two).Bind("x", 1).Bind("@x", 2))), `operation "c": Bind "@x"`,
 			"\"x\" is given twice; a leading `@` is no part of the name"},
-		{"loop over a wrong value", of(two.Add("c", query.ForEach(struct{}{}, "x", two))), `operation "c": over`, "a value of the Go type struct {} has no form in a request"},
-		{"loop without a name for the item", of(two.Add("c", query.ForEach([]any{1}, "", two))), `operation "c": bind_row`, "the item has no name"},
-		{"switch without branches", of(two.Switch(nil, query.Branch{Alias: "c", Op: users})), "", "Switch has no branches"},
-		{"branch without a condition", of(two.Switch([]query.Branch{{Alias: "c", Op: users}}, query.Branch{Alias: "d", Op: users})), `operation "c": when`,
-			"the filter is empty: a variable of the type Filter was never set"},
+		{"loop over a wrong value", of(two.Add("c", query.ForEach(struct{}{}, "x", two))), `operation "c": list`, noForm},
+		{"loop over a result that is not there", of(two.Add("c", query.ForEach(query.Result("d"), "x", two))), `operation "c": list: Result "d"`, `there is no operation "d" here`},
+		{"loop without a name for the item", of(two.Add("c", query.ForEach([]any{1}, "", two))), `operation "c": row`, "the item has no name"},
+		{"switch without branches", of(two.Switch(nil, query.Branch{Alias: "c", Op: users})), "Switch", "there are no branches"},
+		{"branch without a condition", of(two.Switch([]query.Branch{{Alias: "c", Op: users}}, query.Branch{Alias: "d", Op: users})), `operation "c": When`, noFilter},
 		{"last branch with a condition", of(two.Switch([]query.Branch{{Alias: "c", If: age.Eq(1), Op: users}}, query.Branch{Alias: "d", If: age.Eq(2), Op: users})),
-			`operation "d"`, "the last branch of Switch has no condition"},
-		{"name that is empty", of(two.Name("")), "name", "the batch has no name"},
-		{"id that is not UTF-8", of(two.TextID("\xff")), "id", `the text "\xff" is not valid UTF-8`},
-		{"isolation of nothing", of(two.Isolation("")), "isolation", "the level is empty"},
-		{"isolation nobody knows", of(two.Isolation("none")), "batch.isolation", `"none" is not one of snapshot, serializable, pessimistic`},
-		{"durability of nothing", of(two.Durability("")), "durability", "the level is empty"},
-		{"index visibility of nothing", of(two.IndexVisibility("")), "index_visibility", "the kind is empty"},
-		{"wait of a negative time", of(two.WaitVisibleFor(-time.Second)), "visibility_wait", "-1s is not a number of whole milliseconds"},
-		{"wait of less than a millisecond", of(two.WaitVisibleFor(time.Microsecond)), "visibility_wait", "1µs is not a number of whole milliseconds"},
-		{"limit of a part of a second", of(two.Limits(query.MaxExecutionTime(time.Millisecond))), "limits: max_execution_time_secs", "1ms is not a number of whole seconds"},
-		{"result of an operation that is not there", of(two.ReturnOnly("a", "c")), "batch.return_only[1]", `there is no operation "c" here`},
-		{"result of an operation without a name", of(two.ReturnOnly("")), "return_only", "an operation has no name"},
+			`Switch: operation "d"`, "the last branch has no condition"},
+		{"name that is empty", of(two.Name("")), "Name", "the batch has no name"},
+		{"id that is not UTF-8", of(two.TextID("\xff")), "TextID", `the text "\xff" is not valid UTF-8`},
+		{"isolation of nothing", of(two.Isolation("")), "Isolation", "the level is empty"},
+		{"isolation nobody knows", of(two.Isolation("none")), "Isolation", `"none" is not one of snapshot, serializable, pessimistic`},
+		{"durability of nothing", of(two.Durability("")), "Durability", "the level is empty"},
+		{"index visibility of nothing", of(two.IndexVisibility("")), "IndexVisibility", "the kind is empty"},
+		{"wait of a negative time", of(two.WaitVisibleFor(-time.Second)), "WaitVisibleFor", "-1s is not a number of whole milliseconds"},
+		{"wait of less than a millisecond", of(two.WaitVisibleFor(time.Microsecond)), "WaitVisibleFor", "1µs is not a number of whole milliseconds"},
+		{"limit of a part of a second", of(two.Limits(query.MaxExecutionTime(time.Millisecond))), "Limits: MaxExecutionTime", "1ms is not a number of whole seconds"},
+		{"result of an operation that is not there", of(two.ReturnOnly("a", "c")), "ReturnOnly", `there is no operation "c" here`},
+		{"result of an operation without a name", of(two.ReturnOnly("")), "ReturnOnly", "an operation has no name"},
 	})
 }
 
 func TestRefusedRequests(t *testing.T) {
 	check(t, []refused{
-		{"batch in no database", query.Execute("", query.NewBatch()), "", "a database has no name"},
-		{"cursor in no database", query.CreateCursor("", users, 1), "", "a database has no name"},
-		{"cursor of empty pages", query.CreateCursor("app", users, 0), "page_size", "a page has at least one record"},
-		{"cursor with a mistake", query.CreateCursor("app", query.From(""), 1), "query: from", "a table has no name"},
-		{"cursor with a parameter", query.CreateCursor("app", users.Where(age.Eq(query.Param("x"))), 1), "query.where.value.$param", `there is no binding "x" here`},
-		{"request that nobody made", query.Request{}, "op", "a request names itself in this member"},
+		{"batch in no database", query.ExecuteRequest("", query.NewBatch()), "db", "the database has no name"},
+		{"cursor in no database", query.CreateCursorRequest("", users, 1), "db", "the database has no name"},
+		{"cursor of empty pages", query.CreateCursorRequest("app", users, 0), "pageSize", "a page has at least one record"},
+		{"cursor with a mistake", query.CreateCursorRequest("app", query.From(""), 1), "query: From", "a table has no name"},
+		{"cursor with a parameter", query.CreateCursorRequest("app", users.Where(age.Eq(query.Param("x"))), 1), `query: Where: field "age": Eq: Param "x"`,
+			`there is no binding "x" here`},
+		{"request that nobody made", query.Request{}, "", "the request is empty: a variable of the type Request was never set"},
 	})
+	if lowered, err := form.Lower(5); lowered != nil || err == nil || err.Error() != "query: a value of the Go type int is no request" {
+		t.Errorf("a number as a request: got %v, %v", lowered, err)
+	}
 }
 
 func TestTextOfAMistake(t *testing.T) {
 	_, err := filtered(age.Gte(time.Time{})).Named()
-	const want = `query: operation "a": where: field "age": gte: a value of the Go type time.Time has no form in a request`
+	const want = `query: operation "a": Where: field "age": Gte: a value of the Go type time.Time has no form in a request`
 	if err == nil || err.Error() != want {
 		t.Errorf("got  %v\nwant %s", err, want)
 	}
-	_, err = query.Execute("", query.NewBatch()).Named()
-	if err == nil || err.Error() != "query: a database has no name" {
+	_, err = query.Request{}.Named()
+	if err == nil || err.Error() != "query: the request is empty: a variable of the type Request was never set" {
 		t.Errorf("got %v", err)
 	}
 }

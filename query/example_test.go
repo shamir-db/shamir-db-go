@@ -10,7 +10,7 @@ import (
 
 // show prints the named form of a batch in the database `app`.
 func show(batch query.Batch) {
-	text, err := query.Execute("app", batch).Named()
+	text, err := query.ExecuteRequest("app", batch).Named()
 	if err != nil {
 		fmt.Println(err)
 		return
@@ -18,14 +18,14 @@ func show(batch query.Batch) {
 	fmt.Println(string(text))
 }
 
-// The first ten adults by name.
+// The first ten adults by name. The request is what the client sends.
 func ExampleFrom() {
 	adults := query.From("users").
 		Where(query.Field("age").Gte(18)).
 		Select(query.Field("name"), query.Path("address", "city").As("town")).
 		OrderBy(query.Field("name").Asc()).
 		Limit(10)
-	request := query.Execute("app", query.NewBatch().Add("adults", adults))
+	request := query.ExecuteRequest("app", query.NewBatch().Add("adults", adults))
 
 	text, err := request.Named()
 	if err != nil {
@@ -79,9 +79,9 @@ func ExampleInsert() {
 
 // A change of a record that nobody else has changed since version 41 was read.
 func ExampleUpdate() {
-	show(query.NewBatch().Add("rename", query.Update("users", map[string]any{"name": "Anna"}).
-		Where(query.Field("email").Eq("ann@example.com")).
-		ExpectedVersion(41)))
+	show(query.NewBatch().Add("rename", query.Update("users", map[string]any{"name": "Anna"},
+		query.Field("email").Eq("ann@example.com"),
+	).ExpectedVersion(41)))
 	// Output:
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"rename":{"update":"users","set":{"name":"Anna"},"where":{"op":"eq","field":["email"],"value":"ann@example.com"},"expected_version":41}}}}
 }
@@ -108,7 +108,7 @@ func ExampleResult() {
 	show(query.NewBatch().
 		Add("user", query.From("users").Where(query.Field("email").Eq("ann@example.com"))).
 		Add("orders", query.From("orders").Where(
-			query.Field("user_id").Eq(query.Result("user").First().Field("_id")),
+			query.Field("user_id").Eq(query.Result("user").First().Field(query.Identity())),
 		)))
 	// Output:
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"user":{"from":"users","where":{"op":"eq","field":["email"],"value":"ann@example.com"}},"orders":{"from":"orders","where":{"op":"eq","field":["user_id"],"value":{"$query":"user","path":"[0]._id"}}}}}}
@@ -116,7 +116,7 @@ func ExampleResult() {
 
 // A payment only if the account has enough, or nothing at all.
 func ExampleWhen() {
-	enough := query.Result("account").First().Field("balance").Gte(40)
+	enough := query.Result("account").First().Field(query.Field("balance")).Gte(40)
 	show(query.NewBatch().
 		Add("account", query.From("accounts").Where(query.Field("owner").Eq("ann"))).
 		Add("debit", query.Insert("ledger", map[string]any{"owner": "ann", "amount": -40}), query.When(enough), query.AbortOnSkip()).
@@ -130,7 +130,7 @@ func ExampleForEach() {
 	note := query.NewBatch().Add("note", query.Insert("audit", map[string]any{"order": query.Param("id"), "note": "checked"}))
 	show(query.NewBatch().
 		Add("open", query.From("orders").Where(query.Field("state").Eq("open"))).
-		Add("each", query.ForEach(query.Result("open").Column("number"), "id", note), query.NoResult()))
+		Add("each", query.ForEach(query.Result("open").Column(query.Field("number")), "id", note), query.NoResult()))
 	// Output:
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"open":{"from":"orders","where":{"op":"eq","field":["state"],"value":"open"}},"each":{"over":{"$query":"open","path":"[].number"},"bind_row":"id","for_each":{"id":1,"queries":{"note":{"insert_into":"audit","values":[{"note":"checked","order":{"$param":"id"}}]}}},"return_result":false}}}}
 }
@@ -154,9 +154,9 @@ func ExampleFieldPath_VectorSimilarity() {
 }
 
 // A large table, 500 records at a time and all of the same moment.
-func ExampleCreateCursor() {
+func ExampleCreateCursorRequest() {
 	all := query.From("orders").OrderBy(query.Field("total").Asc())
-	text, err := query.CreateCursor("app", all, 500).Named()
+	text, err := query.CreateCursorRequest("app", all, 500).Named()
 	fmt.Println(string(text), err)
 	// Output:
 	// {"op":"create_cursor","query_version":5,"db":"app","query":{"from":"orders","order_by":{"items":[{"field":["total"],"direction":"asc"}]}},"page_size":500} <nil>
@@ -165,8 +165,8 @@ func ExampleCreateCursor() {
 // A mistake is found when the request is made, and says where it is.
 func ExampleError() {
 	late := query.From("orders").Where(query.Field("paid_at").Lt(time.Unix(0, 0)))
-	_, err := query.Execute("app", query.NewBatch().Add("late", late)).Named()
+	_, err := query.ExecuteRequest("app", query.NewBatch().Add("late", late)).Named()
 	fmt.Println(err)
 	// Output:
-	// query: operation "late": where: field "paid_at": lt: a value of the Go type time.Time has no form in a request
+	// query: operation "late": Where: field "paid_at": Lt: a value of the Go type time.Time has no form in a request
 }

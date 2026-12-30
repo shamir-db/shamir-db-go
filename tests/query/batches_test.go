@@ -28,8 +28,10 @@ func batchCases() []testCase {
 		option("batch pessimistic", base.Isolation(query.Pessimistic), `"transactional": true, "isolation": "pessimistic"`),
 		option("batch buffered", base.Durability(query.Buffered), `"durability": "buffered"`),
 		option("batch synced", base.Durability(query.Synced), `"durability": "synced"`),
-		option("batch with sync indexes", base.IndexVisibility(query.IndexSync), `"index_visibility": "sync"`),
-		option("batch with async indexes", base.IndexVisibility(query.IndexAsync), `"index_visibility": "async"`),
+		option("go: transaction with sync indexes", base.Transactional().IndexVisibility(query.IndexSync),
+			`"transactional": true, "index_visibility": "sync"`),
+		option("go: transaction with async indexes", base.IndexVisibility(query.IndexAsync).Transactional(),
+			`"transactional": true, "index_visibility": "async"`),
 		option("batch that waits", base.WaitVisibleFor(250*time.Millisecond), `"visibility_wait": {"mode": "bounded", "timeout_ms": 250}`),
 		option("go: batch that waits as long as it takes", base.WaitVisible(), `"visibility_wait": {"mode": "strict"}`),
 		option("batch that returns nothing by itself", base.ReturnAll(false), `"return_all": false`),
@@ -60,10 +62,10 @@ func batchCases() []testCase {
 			"max_page_size": 8,
 			"max_offset": 9
 		}`),
-		queries("batch with conditions", base.
-			Add("silent", query.Update("users", map[string]any{"age": 38}), query.NoResult(), query.DependsOn("a")).
+		refusedByServer("a condition compares values, and only a transaction is aborted", queries("batch with conditions", base.
+			Add("silent", query.UpdateAll("users", map[string]any{"age": 38}), query.NoResult(), query.DependsOn("a")).
 			Add("guarded", query.Insert("users", ada), query.When(age.Gte(18)), query.AbortOnSkip(), query.DependsOn("@a", "silent")).
-			Add("referring", query.Insert("users", ada), query.When(query.Result("a").First().Field("age").Gte(18))), `{
+			Add("referring", query.Insert("users", ada), query.When(query.Result("a").First().Field(age).Gte(18))), `{
 				"a": `+insertAda+`,
 				"silent": {"update": "users", "set": {"age": 38}, "return_result": false, "after": ["a"]},
 				"guarded": {
@@ -78,8 +80,8 @@ func batchCases() []testCase {
 					"values": [`+adaWant+`],
 					"when": {"op": "value_compare", "left": {"$query": "a", "path": "[0].age"}, "cmp": "gte", "right": 18}
 				}
-			}`),
-		queries("batch with branches", query.NewBatch().Switch([]query.Branch{
+			}`)),
+		refusedByServer("a condition compares values", queries("batch with branches", query.NewBatch().Switch([]query.Branch{
 			{Alias: "old", If: age.Gte(65), Op: body("old")},
 			{Alias: "adult", If: age.Gte(18), Op: body("adult")},
 		}, query.Branch{Alias: "young", Op: body("young")}), `{
@@ -104,7 +106,7 @@ func batchCases() []testCase {
 					`+adultsWant+`
 				]}}
 			}
-		}`),
+		}`)),
 		queries("go: batch with three branches", query.NewBatch().Switch([]query.Branch{
 			{Alias: "a", If: query.Literal(1).Eq(1), Op: users},
 			{Alias: "b", If: query.Literal(2).Eq(2), Op: users},
@@ -137,7 +139,7 @@ func nestedCases() []testCase {
 			Add("nested", query.SubBatch(query.NewBatch().Add("add", query.Insert("users",
 				ordered("age", query.Param("years"), "name", query.Param("$who")),
 			))).
-				Bind("years", query.Result("source").First().Field("age")).
+				Bind("years", query.Result("source").First().Field(age)).
 				Bind("$who", "Ada"), query.DependsOn("source")), `{
 				"source": {
 					"from": "users",
@@ -169,7 +171,7 @@ func nestedCases() []testCase {
 		}}`),
 		queries("loop over a result", query.NewBatch().
 			Add("source", users.Select(age)).
-			Add("loop", query.ForEach(query.Result("source").Column("age"), "years", query.NewBatch().
+			Add("loop", query.ForEach(query.Result("source").Column(age), "years", query.NewBatch().
 				Add("save", query.Upsert("users",
 					map[string]any{"age": query.Param("years")}, map[string]any{"age": query.Param("years")},
 				), query.NoResult())), query.DependsOn("source")), `{
@@ -201,7 +203,7 @@ func nestedCases() []testCase {
 		queries("go: whole records of a loop", query.NewBatch().
 			Add("source", users).
 			Add("loop", query.ForEach(query.Result("source"), "row", query.NewBatch().
-				Add("change", query.Update("users", query.Param("row")).Where(age.Gte(18))))), `{
+				Add("change", query.Update("users", query.Param("row"), age.Gte(18))))), `{
 				"source": {"from": "users"},
 				"loop": {
 					"over": {"$query": "source"},
@@ -225,7 +227,7 @@ func nestedCases() []testCase {
 func subscriptionCases() []testCase {
 	return []testCase{
 		operation("subscribe", query.Subscribe(query.Watch("users")), `{"subscribe": [{"table": "users", "events": "all"}]}`),
-		operation("subscribe to two tables", query.Subscribe(
+		refusedByServer("all sources of a subscription are in one repository", operation("subscribe to two tables", query.Subscribe(
 			query.Watch("users").On(query.Puts).Where(age.Gte(18)),
 			query.Watch("users").Repo("second").On(query.Deletes).Where(query.Field("city").Exists()),
 		).DeliverKeys().DeliverRecords().Initial().FromVersion(1<<53+1).Incarnations(), `{
@@ -237,7 +239,7 @@ func subscriptionCases() []testCase {
 			"initial": true,
 			"from_version": {"$i64": "9007199254740993"},
 			"incarnations": true
-		}`),
+		}`)),
 		operation("subscribe to keys", query.Subscribe(query.Watch("users")).DeliverKeys(),
 			`{"subscribe": [{"table": "users", "events": "all"}], "deliver": "keys"}`),
 		operation("subscribe with a reaction", query.Subscribe(query.Watch("users")).DeliverBatch(
@@ -285,7 +287,7 @@ func subscriptionCases() []testCase {
 
 func requestCases() []testCase {
 	cursor := func(name string, read query.Query, want string) testCase {
-		return whole(name, query.CreateCursor("app", read, 25),
+		return whole(name, query.CreateCursorRequest("app", read, 25),
 			`{"op": "create_cursor", "query_version": 5, "db": "app", "query": `+want+`, "page_size": 25}`)
 	}
 	return []testCase{
@@ -295,8 +297,8 @@ func requestCases() []testCase {
 		cursor("create_cursor in another repository", users.Repo("second"), `{"from": ["second", "users"]}`),
 		cursor("create_cursor with an unknown name", users.Where(query.Field("never").Eq(7)),
 			`{"from": "users", "where": {"op": "eq", "field": ["never"], "value": 7}}`),
-		whole("fetch_next", query.FetchNext(17, 25), `{"op": "fetch_next", "cursor_id": 17, "page_size": 25}`),
-		whole("fetch_next of the same size", query.FetchNext(17, 0), `{"op": "fetch_next", "cursor_id": 17}`),
-		whole("cancel_cursor", query.CancelCursor(17), `{"op": "cancel_cursor", "cursor_id": 17}`),
+		whole("fetch_next", query.FetchNextRequest(17, 25), `{"op": "fetch_next", "cursor_id": 17, "page_size": 25}`),
+		whole("fetch_next of the same size", query.FetchNextRequest(17, 0), `{"op": "fetch_next", "cursor_id": 17}`),
+		whole("cancel_cursor", query.CancelCursorRequest(17), `{"op": "cancel_cursor", "cursor_id": 17}`),
 	}
 }

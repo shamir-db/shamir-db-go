@@ -4,6 +4,7 @@ import (
 	"fmt"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -20,28 +21,28 @@ type Change interface {
 
 // InsertOp adds records.
 type InsertOp struct {
-	mistake
-	table    table
+	first    form.First
+	table    form.Table
 	records  []any
 	fields   []any
 	returns  bool
 	conflict []any
 }
 
-// Insert adds records to a table of the repository `main`. Several Go records in a slice
-// are given as Insert("users", records...).
+// Insert adds records, at least one, to a table of the repository `main`. Several Go
+// records in a slice are given as Insert("users", records...).
 //
 // A FieldPath in a record can stand only in the arguments of a function, Fn: it reads a
 // field of the same new record.
 func Insert[R Record](into string, records ...R) InsertOp {
 	op := InsertOp{records: make([]any, len(records))}
-	op.table = op.start(into, "insert_into")
+	op.table = op.first.Table(into, "Insert")
 	if len(records) == 0 {
-		op.note(form.Refuse("there is no record to insert"))
+		op.first.Note(form.Refuse("there is no record to insert"), "Insert")
 	}
 	for i, record := range records {
 		part := form.Value(record, form.Stored)
-		op.note(part.Err, fmt.Sprintf("record %d", i))
+		op.first.Note(part.Err, form.Item("record", i))
 		op.records[i] = part.Tree
 	}
 	return op
@@ -49,43 +50,53 @@ func Insert[R Record](into string, records ...R) InsertOp {
 
 // Repo takes the table of this name in another repository.
 func (op InsertOp) Repo(name string) InsertOp {
-	op.inRepo(&op.table, name)
+	op.table = op.first.InRepo(op.table, name)
 	return op
 }
 
 // Returning gives back only these fields of each new record. Without it, and without
 // fields, a record comes back whole.
 func (op InsertOp) Returning(fields ...FieldPath) InsertOp {
-	op.fields, op.returns = op.returned(fields), true
+	op.fields, op.returns = returned(&op.first, fields), true
 	return op
 }
 
 // OnConflictSelect makes the insert a get-or-create: where a record with the same values
 // of these fields exists already, that one is given back and nothing is written. They are
 // exactly the fields of one unique index, and every new record has them.
-func (op InsertOp) OnConflictSelect(target ...string) InsertOp {
-	const step = "on_conflict"
+func (op InsertOp) OnConflictSelect(target ...FieldPath) InsertOp {
+	const step = "OnConflictSelect"
 	if len(target) == 0 {
-		op.note(form.Refuse("it needs the fields of a unique index"), step)
+		op.first.Note(form.Refuse("it needs the fields of a unique index"), step)
 	}
 	op.conflict = make([]any, len(target))
 	seen := map[string]bool{}
-	for i, name := range target {
-		op.note(form.Name(name, "a field"), step)
-		if seen[name] {
-			op.note(form.Refuse("%s is given twice", form.Quote("the field", name)), step)
+	for i, field := range target {
+		name, err := field.single()
+		switch {
+		case field.identity:
+			err = form.Refuse("no unique index has it")
+		case err == nil && seen[field.names[0]]:
+			err = form.Refuse("the field is given twice")
+		case err == nil:
+			seen[field.names[0]] = true
 		}
-		seen[name] = true
+		op.first.Note(err, step, field.step())
 		op.conflict[i] = name
 	}
 	return op
 }
 
+// Format shows the table, and none of the values.
+func (op InsertOp) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.InsertOp", op.table.String())
+}
+
 // Operation is for the packages of this module.
 func (op InsertOp) Operation() form.Part {
 	var o form.Object
-	o.Fail(op.err)
-	o.Put("insert_into", op.table.part())
+	o.Fail(op.first.Err)
+	o.Put("insert_into", op.table.Part(), "Insert")
 	o.Set("values", op.records)
 	if op.returns {
 		o.Set("select", selected(op.fields))
@@ -97,11 +108,11 @@ func (op InsertOp) Operation() form.Part {
 }
 
 // returned are the fields that a write gives back.
-func (m *mistake) returned(fields []FieldPath) []any {
+func returned(first *form.First, fields []FieldPath) []any {
 	names := make([]any, len(fields))
 	for i, field := range fields {
 		name, err := field.single()
-		m.note(err, "returning", field.step())
+		first.Note(err, "Returning", field.step())
 		names[i] = name
 	}
 	return names
@@ -122,7 +133,7 @@ type ReturnMode string
 const (
 	// ReturnChanged gives the records that the update has changed.
 	ReturnChanged ReturnMode = "changed"
-	// ReturnUnchanged gives those that Where has chosen and that had the values already.
+	// ReturnUnchanged gives those that were chosen and that had the values already.
 	ReturnUnchanged ReturnMode = "unchanged"
 	// ReturnAll gives both.
 	ReturnAll ReturnMode = "all"
@@ -130,37 +141,44 @@ const (
 
 // UpdateOp changes records.
 type UpdateOp struct {
-	mistake
-	table   table
+	first   form.First
+	table   form.Table
 	changes any
+	// where is nil when every record is changed.
 	where   *Filter
 	mode    ReturnMode
 	fields  []any
 	version *uint64
 }
 
-// Update sets fields of the records that Where chooses and keeps their other fields. A
-// map or a list is one value: the new one replaces the old one whole.
+// Update sets fields of the records that the filter chooses and keeps their other fields.
+// A map or a list is one value: the new one replaces the old one whole.
 //
-// Without Where every record of the table is changed.
-func Update[C Change](name string, changes C) UpdateOp {
+// Fields in the changes are not those of the stored record. A FieldPath can stand only in
+// the arguments of Fn, and reads what this very call sets: {"name": "New", "old":
+// Fn("strings/lower", Field("name"))} stores "new" as `old`. To go on from a stored value,
+// such as a counter, read the record first: take the value from its Result in the same
+// batch, or calculate and write with ExpectedVersion.
+func Update[C Change](name string, changes C, where Filter) UpdateOp {
+	op := UpdateAll(name, changes)
+	op.where = &where
+	op.first.Note(where.Condition().Err, "where")
+	return op
+}
+
+// UpdateAll is Update for every record of the table.
+func UpdateAll[C Change](name string, changes C) UpdateOp {
 	var op UpdateOp
-	op.table = op.start(name, "update")
+	op.table = op.first.Table(name, "Update")
 	part := form.Value(changes, form.Stored)
-	op.note(part.Err, "set")
+	op.first.Note(part.Err, "changes")
 	op.changes = part.Tree
 	return op
 }
 
 // Repo takes the table of this name in another repository.
 func (op UpdateOp) Repo(name string) UpdateOp {
-	op.inRepo(&op.table, name)
-	return op
-}
-
-// Where adds conditions: a record has to meet all that were given.
-func (op UpdateOp) Where(filters ...Filter) UpdateOp {
-	op.where = op.add(op.where, filters, "where")
+	op.table = op.first.InRepo(op.table, name)
 	return op
 }
 
@@ -168,9 +186,9 @@ func (op UpdateOp) Where(filters ...Filter) UpdateOp {
 // record comes back whole.
 func (op UpdateOp) Returning(mode ReturnMode, fields ...FieldPath) UpdateOp {
 	if mode == "" {
-		op.note(form.Refuse("the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"), "returning")
+		op.first.Note(form.Refuse("the mode is empty: give ReturnChanged, ReturnUnchanged or ReturnAll"), "Returning")
 	}
-	op.mode, op.fields = mode, op.returned(fields)
+	op.mode, op.fields = mode, returned(&op.first, fields)
 	return op
 }
 
@@ -181,14 +199,19 @@ func (op UpdateOp) ExpectedVersion(version uint64) UpdateOp {
 	return op
 }
 
+// Format shows the table, and none of the values.
+func (op UpdateOp) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.UpdateOp", op.table.String())
+}
+
 // Operation is for the packages of this module.
 func (op UpdateOp) Operation() form.Part {
 	var o form.Object
-	o.Fail(op.err)
-	o.Put("update", op.table.part())
+	o.Fail(op.first.Err)
+	o.Put("update", op.table.Part(), "Update")
 	o.Set("set", op.changes)
 	if op.where != nil {
-		o.Put("where", op.where.part())
+		o.Put("where", op.where.Condition())
 	}
 	if op.mode != "" {
 		o.Set("select", append(value.Object{{Name: "return_mode", Value: string(op.mode)}}, selected(op.fields)...))
@@ -199,48 +222,54 @@ func (op UpdateOp) Operation() form.Part {
 	return o.Part()
 }
 
-// SetOp changes the record of a key, or adds it.
-type SetOp struct {
-	mistake
-	table      table
-	key, value any
+// UpsertOp changes the record of a key, or adds it.
+type UpsertOp struct {
+	first       form.First
+	table       form.Table
+	key, record any
 }
 
 // Upsert sets the fields of the record whose fields are equal to those of the key, and
 // adds a new record when there is none. The key is not added to the new record by itself.
-// Without a unique index on the key two of these at once may add two records.
-func Upsert[K, V Change](name string, key K, record V) SetOp {
-	var op SetOp
-	op.table = op.start(name, "set")
+// Without a unique index on the key two of these at once may add two records. For fields
+// in the key and in the record the same holds as for the changes of Update.
+func Upsert[K, V Change](name string, key K, record V) UpsertOp {
+	var op UpsertOp
+	op.table = op.first.Table(name, "Upsert")
 	part := form.Value(key, form.Stored)
-	op.note(part.Err, "key")
+	op.first.Note(part.Err, "key")
 	op.key = part.Tree
 	part = form.Value(record, form.Stored)
-	op.note(part.Err, "value")
-	op.value = part.Tree
+	op.first.Note(part.Err, "record")
+	op.record = part.Tree
 	return op
 }
 
 // Repo takes the table of this name in another repository.
-func (op SetOp) Repo(name string) SetOp {
-	op.inRepo(&op.table, name)
+func (op UpsertOp) Repo(name string) UpsertOp {
+	op.table = op.first.InRepo(op.table, name)
 	return op
 }
 
+// Format shows the table, and none of the values.
+func (op UpsertOp) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.UpsertOp", op.table.String())
+}
+
 // Operation is for the packages of this module.
-func (op SetOp) Operation() form.Part {
+func (op UpsertOp) Operation() form.Part {
 	var o form.Object
-	o.Fail(op.err)
-	o.Put("set", op.table.part())
+	o.Fail(op.first.Err)
+	o.Put("set", op.table.Part(), "Upsert")
 	o.Set("key", op.key)
-	o.Set("value", op.value)
+	o.Set("value", op.record)
 	return o.Part()
 }
 
 // DeleteOp removes records.
 type DeleteOp struct {
-	mistake
-	table   table
+	first   form.First
+	table   form.Table
 	where   Filter
 	fields  []any
 	returns bool
@@ -250,20 +279,24 @@ type DeleteOp struct {
 // Delete removes the records of a table that the filter chooses.
 func Delete(from string, where Filter) DeleteOp {
 	op := DeleteOp{where: where}
-	op.table = op.start(from, "delete_from")
-	op.note(where.part().Err, "where")
+	op.table = op.first.Table(from, "Delete")
+	op.first.Note(where.Condition().Err, "where")
 	return op
 }
 
+// DeleteAll is Delete for every record of the table. The request always has a filter, so
+// this one compares a constant with itself.
+func DeleteAll(from string) DeleteOp { return Delete(from, Literal(true).Eq(true)) }
+
 // Repo takes the table of this name in another repository.
 func (op DeleteOp) Repo(name string) DeleteOp {
-	op.inRepo(&op.table, name)
+	op.table = op.first.InRepo(op.table, name)
 	return op
 }
 
 // Returning gives the removed records back, whole or only these fields of them.
 func (op DeleteOp) Returning(fields ...FieldPath) DeleteOp {
-	op.fields, op.returns = op.returned(fields), true
+	op.fields, op.returns = returned(&op.first, fields), true
 	return op
 }
 
@@ -274,12 +307,17 @@ func (op DeleteOp) ExpectedVersion(version uint64) DeleteOp {
 	return op
 }
 
+// Format shows the table, and none of the values.
+func (op DeleteOp) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.DeleteOp", op.table.String())
+}
+
 // Operation is for the packages of this module.
 func (op DeleteOp) Operation() form.Part {
 	var o form.Object
-	o.Fail(op.err)
-	o.Put("delete_from", op.table.part())
-	o.Put("where", op.where.part())
+	o.Fail(op.first.Err)
+	o.Put("delete_from", op.table.Part(), "Delete")
+	o.Put("where", op.where.Condition())
 	if op.returns {
 		o.Set("select", selected(op.fields))
 	}
@@ -291,37 +329,53 @@ func (op DeleteOp) Operation() form.Part {
 
 // CallOp calls a stored function.
 type CallOp struct {
-	mistake
-	name, repo string
-	args       []any
+	first form.First
+	name  string
+	// repo is empty for `main`.
+	repo string
+	args []any
 }
 
 // Call runs a stored procedure with these arguments. The functions that are built in,
 // such as `strings/upper`, are called by Fn inside of a query.
 func Call(name string, args ...any) CallOp {
-	op := CallOp{name: name, repo: mainRepo}
-	op.note(form.Name(name, "a function"))
+	op := CallOp{name: name}
+	op.first.Note(form.Name(name, "a function"))
 	items, err := form.Values(args, "argument")
-	op.note(err)
+	op.first.Note(err)
 	op.args = items
 	return op
 }
 
 // Repo is the repository in which the function works, `main` without it.
 func (op CallOp) Repo(name string) CallOp {
-	op.note(form.Name(name, "a repository"), "repo")
+	op.first.Note(form.Name(name, "a repository"), "Repo")
 	op.repo = name
 	return op
 }
 
+// Format shows the function, and none of the values.
+func (op CallOp) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.CallOp", tree.Quote(op.name))
+}
+
 // Operation is for the packages of this module.
 func (op CallOp) Operation() form.Part {
+	if op.name == "" && op.first.Err == nil {
+		return form.Part{Err: form.Refuse("the call is empty: a CallOp is made by Call")}
+	}
 	var o form.Object
-	o.Fail(form.In(op.err, form.Quote("call", op.name)))
+	o.Fail(form.In(op.first.Err, form.Quote("Call", op.name)))
 	o.Set("call", op.name)
+	if op.repo == "" {
+		op.repo = mainRepo
+	}
 	o.Set("repo", op.repo)
 	if len(op.args) > 0 {
 		o.Set("params", op.args)
 	}
 	return o.Part()
 }
+
+// mainRepo is the repository of what names none.
+const mainRepo = "main"

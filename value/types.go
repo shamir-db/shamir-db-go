@@ -81,9 +81,8 @@ type List []any
 type Set []any
 
 // Object is an object whose members have an order: the form of a request, and of its
-// parts. In a record it is a map of field names, like map[string]any, but it is read as
-// a tag or an expression when its names say so: `$i64`, `$fn`. A map[string]any is
-// always data.
+// parts. A record that is given to package query may be one: then it is a map of field
+// names like map[string]any, and always data, whatever its names are.
 type Object []Member
 
 // Member is one member of an Object.

@@ -1,6 +1,7 @@
 package query_test
 
 import (
+	"encoding/json"
 	"math"
 	"math/big"
 	"time"
@@ -44,7 +45,6 @@ func filterCases() []testCase {
 		where("read is_not_null", name.IsNotNull(), `{"op": "is_not_null", "field": ["name"]}`),
 		where("read exists", name.Exists(), `{"op": "exists", "field": ["name"]}`),
 		where("read not_exists", email.NotExists(), `{"op": "not_exists", "field": ["email"]}`),
-		where("read the record id", query.Identity().Exists(), `{"op": "exists", "field": {"identity": true}}`),
 		where("read contains", tags.Contains("blue"), `{"op": "contains", "field": ["tags"], "value": "blue"}`),
 		where("read contains_any", tags.ContainsAny("blue", "green"), `{"op": "contains_any", "field": ["tags"], "values": ["blue", "green"]}`),
 		where("read contains_all", tags.ContainsAll("blue", "green"), `{"op": "contains_all", "field": ["tags"], "values": ["blue", "green"]}`),
@@ -64,8 +64,8 @@ func filterCases() []testCase {
 				"k": 1,
 				"oversample": 1.5
 			}`),
-		where("read computed", age.Computed("mod", 2).Eq(1),
-			`{"op": "computed", "expr_op": "mod", "field": ["age"], "cmp": "eq", "value": 1, "expr_args": [2]}`),
+		refusedByServer("a computed comparison takes no further arguments", where("read computed", age.Computed("mod", 2).Eq(1),
+			`{"op": "computed", "expr_op": "mod", "field": ["age"], "cmp": "eq", "value": 1, "expr_args": [2]}`)),
 		where("go: computed with every comparison", query.And(
 			name.Computed("lower").Ne("ada"), name.Computed("length").Gt(1), name.Computed("length").Gte(2),
 			name.Computed("length").Lt(9), name.Computed("length").Lte(8),
@@ -76,7 +76,7 @@ func filterCases() []testCase {
 			{"op": "computed", "expr_op": "length", "field": ["name"], "cmp": "lt", "value": 9},
 			{"op": "computed", "expr_op": "length", "field": ["name"], "cmp": "lte", "value": 8}
 		]}`),
-		where("read field", name.FieldEq(email), `{"op": "field", "field": ["name"], "value": {"$ref": ["email"]}}`),
+		where("go: two fields", name.Eq(email), `{"op": "eq", "field": ["name"], "value": {"$ref": ["email"]}}`),
 		where("read and, or, not", query.And(query.Or(age.Eq(30), age.Eq(31)), query.Not(name.IsNull())), `{
 			"op": "and",
 			"filters": [
@@ -122,6 +122,11 @@ func literal(name string, given any, want string) testCase {
 	return where(name, score.Eq(given), `{"op": "eq", "field": ["score"], "value": `+want+`}`)
 }
 
+// arguments gives several values to a function, whose result is compared.
+func arguments(name string, given []any, want string) testCase {
+	return literal(name, query.Fn("f", given...), `{"$fn": {"name": "f", "args": `+want+`}}`)
+}
+
 func literalCases() []testCase {
 	beyond := new(big.Int).Add(power(64), big.NewInt(1))
 	return []testCase{
@@ -133,21 +138,28 @@ func literalCases() []testCase {
 		literal("read literal float", 1.25, `1.25`),
 		literal("read literal bytes", []byte{1, 2, 3}, `{"$bin": "AQID"}`),
 		literal("read literal text", "Ada", `"Ada"`),
-		literal("read literal list", []any{nil, true, 3, []any{1.5}}, `[null, true, 3, [1.5]]`),
 		literal("read literal text of the greatest u64", uint64(math.MaxUint64), `{"$u64": "18446744073709551615"}`),
 		literal("read literal text of an integer beyond 64 bits", beyond, `{"$big": "18446744073709551617"}`),
-		literal("go: literal of every integer type",
+		arguments("go: literal of a list", []any{[]any{nil, true, 3, []any{1.5}}}, `[[null, true, 3, [1.5]]]`),
+		arguments("go: literal of the common slices",
+			[]any{[]string{"a"}, []int{1}, []int64{2}, []float64{0.5}, []bool{true}, []string(nil)},
+			`[["a"], [1], [2], [0.5], [true], []]`),
+		arguments("go: literal of a number that json has read",
+			[]any{json.Number("5"), json.Number("-0"), json.Number("0.5"), json.Number("1e3"), json.Number("9223372036854775808"), json.Number("18446744073709551616")},
+			`[5, 0, 0.5, {"$f64": "1000"}, {"$u64": "9223372036854775808"}, {"$big": "18446744073709551616"}]`),
+		arguments("go: literal of every integer type",
 			[]any{int8(-8), int16(-16), int32(-32), int64(-64), uint(1), uint8(8), uint16(16), uint32(32), uint64(64)},
 			`[-8, -16, -32, -64, 1, 8, 16, 32, 64]`),
-		literal("go: literal of floats",
+		arguments("go: literal of floats",
 			[]any{float32(0.5), 5.0, math.Copysign(0, -1), 1e21, 1e-7, -0.25},
 			`[0.5, {"$f64": "5"}, {"$f64": "-0"}, {"$f64": "1e+21"}, 1e-7, -0.25]`),
-		literal("go: literal of big integers",
+		arguments("go: literal of big integers",
 			[]any{*big.NewInt(7), big.NewInt(-7), power(63), new(big.Int).Neg(power(64))},
 			`[7, -7, {"$u64": "9223372036854775808"}, {"$big": "-18446744073709551616"}]`),
 		literal("go: literal of a decimal", value.Decimal("-0.10"), `{"$dec": "-0.10"}`),
 		literal("go: literal of a record id", recordID, `"`+recordText+`"`),
-		literal("go: literal of a list value", value.List{1, "x"}, `[1, "x"]`),
+		arguments("go: literal of a list value", []any{value.List{1, "x"}}, `[[1, "x"]]`),
+		literal("go: literal of an integer beyond i64", power(63), `{"$u64": "9223372036854775808"}`),
 		literal("go: literal of a constant expression", query.Literal("x"), `"x"`),
 	}
 }
@@ -215,20 +227,20 @@ const leastWant = `{"id": 1, "queries": {"found": {
 func referenceCases() []testCase {
 	source := query.Result("@source")
 	return []testCase{
-		reference("of a field of a row", users, source.Row(0).Field("age"),
+		reference("of a field of a row", users, source.Row(0).Field(age),
 			`{"from": "users"}`, `{"$query": "@source", "path": "[0].age"}`),
-		reference("of a column", users.Select(age.As("years")), source.Column("years"),
+		reference("of a column", users.Select(age.As("years")), source.Column(query.Field("years")),
 			`{"from": "users", "select": {"items": [{"type": "field", "path": ["age"], "alias": "years"}], "distinct": false}}`,
 			`{"$query": "@source", "path": "[].years"}`),
-		reference("of the record ids", users, source.Column("_id"), `{"from": "users"}`, `{"$query": "@source", "path": "[]._id"}`),
+		reference("of the record ids", users, source.Column(query.Identity()), `{"from": "users"}`, `{"$query": "@source", "path": "[]._id"}`),
 		reference("of the number of records", users, source.Count(), `{"from": "users"}`, `{"$query": "@source", "path": "count"}`),
 		reference("of records by their long name", users, source.Path("records[1].score"),
 			`{"from": "users"}`, `{"$query": "@source", "path": "records[1].score"}`),
 		reference("of everything", users, source, `{"from": "users"}`, `{"$query": "@source"}`),
-		reference("of another repository", users.Repo("second"), source.First().Field("age"),
+		reference("of another repository", users.Repo("second"), source.First().Field(age),
 			`{"from": ["second", "users"]}`, `{"$query": "@source", "path": "[0].age"}`),
 		queries("go: $query of a whole row and of a nested field", query.NewBatch().
-			Add("reader", users.Where(tags.In(query.Result("source").Row(2), query.Result("source").Row(0).Field("address", "city")))).
+			Add("reader", users.Where(tags.In(query.Result("source").Row(2), query.Result("source").Row(0).Field(city)))).
 			Add("source", users), `{
 				"reader": {
 					"from": "users",
@@ -387,7 +399,7 @@ func clauseCases() []testCase {
 		clause("go: limit alone", users.Limit(0), `"pagination": {"mode": "LimitOffset", "offset": 0, "limit": 0}`),
 		clause("go: offset alone", users.Offset(5), `"pagination": {"mode": "LimitOffset", "offset": 5}`),
 		clause("read page", users.Page(2, 25), `"pagination": {"mode": "Page", "page": 2, "page_size": 25}`),
-		clause("read after a key", users.
+		refusedByServer("a key has one value for each key of the order", clause("read after a key", users.
 			OrderBy(age.Asc()).
 			After(30, "Ada", nil, 1.5, int64(1<<53+1)).
 			AfterID(recordID).
@@ -398,7 +410,7 @@ func clauseCases() []testCase {
 				"key": [30, "Ada", null, 1.5, {"$i64": "9007199254740993"}],
 				"limit": 10,
 				"after_id": "`+recordText+`"
-			}`),
+			}`)),
 		clause("go: after a key alone", users.OrderBy(age.Asc()).After(uint64(1<<63)), `
 			"order_by": {"items": [{"field": ["age"], "direction": "asc"}]},
 			"pagination": {"mode": "After", "key": [{"$u64": "9223372036854775808"}]}`),
@@ -406,7 +418,7 @@ func clauseCases() []testCase {
 			`"temporal": {"kind": "as_of", "at": {"version": {"$i64": "9007199254740993"}}}`),
 		clause("read as of a time", users.AsOf(query.AtTime(moment)), `"temporal": {"kind": "as_of", "at": {"timestamp": 1700000000000}}`),
 		clause("read history", users.History(
-			query.Since(query.AtVersion(10)), query.Until(query.AtTime(moment)), query.AtMost(50), query.NewestFirst(),
+			query.Since(query.AtVersion(10)), query.Until(query.AtTime(moment)), query.MaxVersions(50), query.NewestFirst(),
 		), `"temporal": {
 			"kind": "history",
 			"order": "desc",
@@ -441,7 +453,7 @@ func clauseCases() []testCase {
 			`{"nested": {"batch": `+leastWant+`, "bind": {"least": 18}}}`),
 		queries("read in a loop", query.NewBatch().
 			Add("source", users.Select(age)).
-			Add("loop", query.ForEach(query.Result("source").Column("age"), "least", least())), `{
+			Add("loop", query.ForEach(query.Result("source").Column(age), "least", least())), `{
 				"source": {
 					"from": "users",
 					"select": {"items": [{"type": "field", "path": ["age"]}], "distinct": false}
@@ -455,7 +467,7 @@ func clauseCases() []testCase {
 		where("read unknown names", query.Field("never").Eq(7), `{"op": "eq", "field": ["never"], "value": 7}`),
 		queries("read unknown names in two repositories", query.NewBatch().
 			Add("source", users.Repo("second")).
-			Add("reader", users.Where(query.Path("never", "deeper").Eq(query.Result("source").First().Field("there")))), `{
+			Add("reader", users.Where(query.Path("never", "deeper").Eq(query.Result("source").First().Field(query.Field("there"))))), `{
 				"source": {"from": ["second", "users"]},
 				"reader": {
 					"from": "users",

@@ -1,8 +1,8 @@
 package query
 
 import (
+	"fmt"
 	"slices"
-	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
@@ -13,34 +13,43 @@ import (
 // outside in. It also stands for the record id, see Identity.
 //
 // Where a value is given, in a filter or as an argument of a function, a FieldPath is
-// the field of the same record. In Having and OrderBy a single name is first looked up
-// among the output columns of the query.
+// the field of the same record. In OrderBy, and on the left side of Having, a single name
+// is first looked up among the output columns of the query.
 type FieldPath struct {
 	names    []string
 	identity bool
 	err      error
 }
 
+// identityName is the name under which replies carry the record id.
+const identityName = "_id"
+
 // Field names a field of a record. The name is taken as it is: `address.city` is a field
 // with a dot in its name, see Path for a field inside of another one.
 func Field(name string) FieldPath { return Path(name) }
 
-// Path names a field inside of others: Path("address", "city").
+// Path names a field inside of others: Path("address", "city"). The record id, which
+// replies carry as `_id`, is no field: it is Identity.
 func Path(names ...string) FieldPath {
 	f := FieldPath{names: slices.Clone(names)}
 	if len(names) == 0 {
 		f.err = form.Refuse("a path names at least one field")
 	}
-	for _, name := range names {
-		if err := form.Name(name, "a field"); err != nil && f.err == nil {
+	for i, name := range names {
+		err := form.Name(name, "a field")
+		if i == 0 && name == identityName {
+			err = form.Refuse("no field has this name: the record id is Identity()")
+		}
+		if f.err == nil {
 			f.err = err
 		}
 	}
 	return f
 }
 
-// Identity is the record id. It can be selected, returned by a write and used for the
-// order; the server has no filter on it.
+// Identity is the record id, which replies carry as `_id`. It can be selected, returned
+// by a write, used for the order and taken from a Result. The server has no filter on it
+// and no value of it for a function.
 func Identity() FieldPath { return FieldPath{identity: true} }
 
 func (f FieldPath) check() error {
@@ -48,6 +57,14 @@ func (f FieldPath) check() error {
 		return form.Refuse("the field is empty: a FieldPath is made by Field, Path or Identity")
 	}
 	return f.err
+}
+
+// field is the check of a place that takes no record id; why says so.
+func (f FieldPath) field(why string) error {
+	if f.identity {
+		return form.Refuse("%s", why)
+	}
+	return f.check()
 }
 
 // tree is the field as an array of its names.
@@ -76,24 +93,17 @@ func (f FieldPath) single() (any, error) {
 }
 
 // step names the field in a mistake.
-func (f FieldPath) step() string {
-	if f.identity {
-		return "record id"
-	}
-	if len(f.names) == 0 {
-		return "field"
-	}
-	names := make([]string, len(f.names))
-	for i, name := range f.names {
-		names[i] = tree.Quote(name)
-	}
-	return "field " + strings.Join(names, ".")
+func (f FieldPath) step() string { return form.FieldStep(f.tree()) }
+
+// Expression is for the packages of this module: the field as a value.
+func (f FieldPath) Expression() (form.Part, form.Kind) {
+	err := f.field("the record id is no value: the server gives it only to Select, OrderBy and Returning, and a Result has it")
+	return form.Part{Tree: value.Object{{Name: "$ref", Value: f.tree()}}, Err: err}, form.Field
 }
 
-// Expression is for the packages of this module.
-func (f FieldPath) Expression() (form.Part, form.Kind) {
-	return form.Part{Tree: value.Object{{Name: "$ref", Value: f.tree()}}, Err: f.check()}, form.Field
-}
+// Target is for the packages of this module: the field as an address, an array of names
+// or the record id.
+func (f FieldPath) Target() form.Part { return form.Part{Tree: f.tree(), Err: f.check()} }
 
 // Filter is a condition: on the fields of a record, on output columns, or on values
 // alone. It does not change, so it may be used in many requests.
@@ -108,132 +118,156 @@ func filterOf(part form.Part) Filter {
 	return Filter{members: members, err: part.Err}
 }
 
-// part gives the filter to what holds it.
-func (f Filter) part() form.Part {
+// Condition is for the packages of this module.
+func (f Filter) Condition() form.Part {
 	if f.err == nil && f.members == nil {
 		return form.Part{Err: form.Refuse("the filter is empty: a variable of the type Filter was never set")}
 	}
 	return form.Part{Tree: f.members, Err: f.err}
 }
 
-// given is a value of the caller for a member of a filter.
-type given struct {
-	member string
-	value  any
+// Format shows which condition it is, and none of its values.
+func (f Filter) Format(state fmt.State, _ rune) {
+	about := ""
+	if len(f.members) > 0 {
+		about, _ = f.members[0].Value.(string)
+	}
+	form.Show(state, "query.Filter", about)
 }
 
-// filter makes a filter on this field.
-func (f FieldPath) filter(op string, values ...given) Filter {
+func (f FieldPath) filtered() error { return f.field("the server has no filter on the record id") }
+
+// begin starts a filter on this field.
+func (f FieldPath) begin(op string) form.Object {
 	var o form.Object
-	o.Fail(f.check())
+	o.Fail(f.filtered())
 	o.Set("op", op)
 	o.Set("field", f.tree())
-	for _, given := range values {
-		part := form.Value(given.value, form.Operand)
-		if given.member == "value" {
-			// The only one: the operator says enough.
-			o.Fail(part.Err)
-			o.Set(given.member, part.Tree)
-			continue
-		}
-		o.Put(given.member, part)
-	}
-	return f.placed(o, op)
+	return o
 }
 
-// placed ends a filter: a mistake in it is that of the operator on this field.
-func (f FieldPath) placed(o form.Object, op string) Filter {
+// end finishes a filter: a mistake in it is that of the call on this field.
+func (f FieldPath) end(op string, o form.Object) Filter {
 	part := o.Part()
-	part.Err = form.In(part.Err, f.step(), op)
+	part.Err = form.In(part.Err, f.step(), form.CallOf(op))
 	return filterOf(part)
 }
 
+// bare is a filter that needs no value.
+func (f FieldPath) bare(op string) Filter { return f.end(op, f.begin(op)) }
+
+func (f FieldPath) matches(op, pattern string) Filter {
+	o := f.begin(op)
+	o.Put("pattern", form.Part{Tree: pattern, Err: form.Text(pattern)})
+	return f.end(op, o)
+}
+
+func (f FieldPath) compare(op string, other any) Filter {
+	o := f.begin(op)
+	o.Put("value", compared(op, other))
+	return f.end(op, o)
+}
+
+// compared is a value to compare with. The operators for an order refuse those that the
+// server would order as texts.
+func compared(op string, other any) form.Part {
+	part := form.Value(other, form.Operand)
+	if part.Err == nil {
+		part.Err = form.Comparable(part.Tree, slices.Contains(orders, op))
+	}
+	return part
+}
+
+// orders are the operators that ask for more than equal or not.
+var orders = []string{"gt", "gte", "lt", "lte", "between"}
+
+// among asks for one of several values.
 func (f FieldPath) among(op string, values []any) Filter {
-	var o form.Object
-	o.Fail(f.check())
-	o.Set("op", op)
-	o.Set("field", f.tree())
+	o := f.begin(op)
 	items, err := form.Values(values, "value")
 	o.Fail(err)
+	for i, item := range items {
+		if _, isList := item.([]any); isList {
+			call := form.CallOf(op)
+			o.Fail(form.In(form.Refuse("a list is equal to nothing: give its items, %s(values...), or %s(query.List(values)...) for a slice of another type", call, call), form.Item("value", i)))
+		}
+	}
 	o.Set("values", items)
-	return f.placed(o, op)
+	return f.end(op, o)
 }
 
-// Eq asks for a field that is equal to a value. Numbers are compared by value.
-func (f FieldPath) Eq(other any) Filter { return f.filter("eq", given{"value", other}) }
+// Eq asks for a field that is equal to a value. An integer and a float are equal when
+// their numbers are. A value.Decimal is equal only to the same text, "10" neither to
+// "10.0" nor to the number 10; an integer outside of int64 is equal to the same integer.
+// A list is refused, because the server finds it equal to nothing. Eq(nil) finds a null
+// that was written, but no missing field: IsNull finds both.
+func (f FieldPath) Eq(other any) Filter { return f.compare("eq", other) }
 
-// Ne asks for a field that is not equal to a value.
-func (f FieldPath) Ne(other any) Filter { return f.filter("ne", given{"value", other}) }
+// Ne asks for a field that is not equal to a value, in the sense of Eq. It holds for a
+// record without the field too, also as Ne(nil): see IsNotNull.
+func (f FieldPath) Ne(other any) Filter { return f.compare("ne", other) }
 
-// Gt asks for a field greater than a value.
-func (f FieldPath) Gt(other any) Filter { return f.filter("gt", given{"value", other}) }
+// Gt asks for a field greater than a value. Numbers are ordered by value and texts as
+// texts; a value.Decimal or an integer outside of int64, which the server would order as
+// a text, is refused here and in Gte, Lt, Lte and Between.
+func (f FieldPath) Gt(other any) Filter { return f.compare("gt", other) }
 
-// Gte asks for a field that is a value or greater.
-func (f FieldPath) Gte(other any) Filter { return f.filter("gte", given{"value", other}) }
+// Gte asks for a field that is a value or greater, see Gt.
+func (f FieldPath) Gte(other any) Filter { return f.compare("gte", other) }
 
-// Lt asks for a field less than a value.
-func (f FieldPath) Lt(other any) Filter { return f.filter("lt", given{"value", other}) }
+// Lt asks for a field less than a value, see Gt.
+func (f FieldPath) Lt(other any) Filter { return f.compare("lt", other) }
 
-// Lte asks for a field that is a value or less.
-func (f FieldPath) Lte(other any) Filter { return f.filter("lte", given{"value", other}) }
+// Lte asks for a field that is a value or less, see Gt.
+func (f FieldPath) Lte(other any) Filter { return f.compare("lte", other) }
 
-// FieldEq is Eq under the name that the wire has for its short form, `field`.
-func (f FieldPath) FieldEq(other any) Filter { return f.filter("field", given{"value", other}) }
-
-// Between asks for a field from one value to another, both included.
+// Between asks for a field from one value to another, both included, see Gt.
 func (f FieldPath) Between(from, to any) Filter {
-	return f.filter("between", given{"from", from}, given{"to", to})
+	const op = "between"
+	o := f.begin(op)
+	o.Put("from", compared(op, from), "from")
+	o.Put("to", compared(op, to), "to")
+	return f.end(op, o)
 }
 
-// In asks for a field that is one of the values. Values that are a Go slice already are
-// given as `In(query.List(ids)...)`.
+// In asks for a field that is one of the values, in the sense of Eq; without values it
+// finds nothing. A slice is spread: In(ids...) for a []any, In(query.List(ids)...) for any
+// other one.
 func (f FieldPath) In(values ...any) Filter { return f.among("in", values) }
 
-// NotIn asks for a field that is none of the values.
+// NotIn asks for a field that is none of the values, or missing; without values it finds
+// every record. A slice is spread as in In.
 func (f FieldPath) NotIn(values ...any) Filter { return f.among("not_in", values) }
 
-// Contains asks for a list that holds the value.
-func (f FieldPath) Contains(item any) Filter { return f.filter("contains", given{"value", item}) }
+// Contains asks for a list that holds the value, or for a text that has it as a part.
+func (f FieldPath) Contains(item any) Filter { return f.compare("contains", item) }
 
-// ContainsAny asks for a list that holds one of the values.
+// ContainsAny asks for a list that holds one of the values. A slice is spread as in In.
 func (f FieldPath) ContainsAny(items ...any) Filter { return f.among("contains_any", items) }
 
-// ContainsAll asks for a list that holds all of the values.
+// ContainsAll asks for a list that holds all of the values. A slice is spread as in In.
 func (f FieldPath) ContainsAll(items ...any) Filter { return f.among("contains_all", items) }
 
 // Like asks for a text of this pattern: `%` is any text, `_` one character.
-func (f FieldPath) Like(pattern string) Filter { return f.filter("like", given{"pattern", pattern}) }
+func (f FieldPath) Like(pattern string) Filter { return f.matches("like", pattern) }
 
 // ILike is Like without a difference between capital and small letters.
-func (f FieldPath) ILike(pattern string) Filter {
-	return f.filter("i_like", given{"pattern", pattern})
-}
+func (f FieldPath) ILike(pattern string) Filter { return f.matches("i_like", pattern) }
 
 // Regex asks for a text that a regular expression matches.
-func (f FieldPath) Regex(pattern string) Filter {
-	return f.filter("regex", given{"pattern", pattern})
-}
+func (f FieldPath) Regex(pattern string) Filter { return f.matches("regex", pattern) }
 
 // IsNull asks for a field that is null or missing.
-func (f FieldPath) IsNull() Filter { return f.filter("is_null") }
+func (f FieldPath) IsNull() Filter { return f.bare("is_null") }
 
 // IsNotNull asks for a field that is there and not null.
-func (f FieldPath) IsNotNull() Filter { return f.filter("is_not_null") }
+func (f FieldPath) IsNotNull() Filter { return f.bare("is_not_null") }
 
 // Exists asks for a field that is there, null included.
-func (f FieldPath) Exists() Filter { return f.filter("exists") }
+func (f FieldPath) Exists() Filter { return f.bare("exists") }
 
 // NotExists asks for a field that is not there.
-func (f FieldPath) NotExists() Filter { return f.filter("not_exists") }
-
-// apply changes settings by the options of a call; nil is none.
-func apply[Settings any, Option ~func(*Settings)](settings *Settings, options []Option) {
-	for _, option := range options {
-		if option != nil {
-			option(settings)
-		}
-	}
-}
+func (f FieldPath) NotExists() Filter { return f.bare("not_exists") }
 
 // TextOption changes a full-text search.
 type TextOption func(*textSearch)
@@ -253,13 +287,16 @@ func TextLimit(records uint32) TextOption {
 
 // FTS searches the words of a text. An index of the kind `fts` ranks what it finds.
 func (f FieldPath) FTS(words string, options ...TextOption) Filter {
+	const op = "fts"
 	search := textSearch{mode: "and"}
-	apply(&search, options)
-	values := []given{{"query", words}, {"mode", search.mode}}
+	form.Apply(&search, options)
+	o := f.begin(op)
+	o.Put("query", form.Part{Tree: words, Err: form.Text(words)})
+	o.Set("mode", search.mode)
 	if search.limit != nil {
-		values = append(values, given{"limit", *search.limit})
+		o.Set("limit", uint64(*search.limit))
 	}
-	return f.filter("fts", values...)
+	return f.end(op, o)
 }
 
 // VectorOption tunes a search of similar vectors.
@@ -289,18 +326,15 @@ func Oversample(times float32) VectorOption {
 func (f FieldPath) VectorSimilarity(vector []float32, k uint32, options ...VectorOption) Filter {
 	const op = "vector_similarity"
 	var search vectorSearch
-	apply(&search, options)
-	var o form.Object
-	o.Fail(f.check())
-	o.Set("op", op)
-	o.Set("field", f.tree())
+	form.Apply(&search, options)
+	o := f.begin(op)
 	if len(vector) == 0 {
 		o.Fail(form.Refuse("the vector is empty"))
 	}
 	numbers := make([]any, len(vector))
 	for i, number := range vector {
 		node, err := form.Number(number)
-		o.Fail(form.In(err, "query"))
+		o.Fail(form.In(err, form.Item("number", i)))
 		numbers[i] = node
 	}
 	o.Set("query", numbers)
@@ -310,16 +344,16 @@ func (f FieldPath) VectorSimilarity(vector []float32, k uint32, options ...Vecto
 	o.Set("k", uint64(k))
 	if width := search.efSearch; width != nil {
 		if *width > maxEfSearch {
-			o.Fail(form.Refuse("EfSearch is %d, and the server takes at most %d", *width, maxEfSearch))
+			o.Fail(form.In(form.Refuse("the server takes at most %d, not %d", maxEfSearch, *width), "EfSearch"))
 		}
 		o.Set("ef_search", uint64(*width))
 	}
 	if times := search.oversample; times != nil {
 		node, err := form.Number(*times)
-		o.Fail(form.In(err, "oversample"))
+		o.Fail(form.In(err, "Oversample"))
 		o.Set("oversample", node)
 	}
-	return f.placed(o, op)
+	return f.end(op, o)
 }
 
 // ComputedField is a function of a field, to be compared.
@@ -344,31 +378,34 @@ func (f FieldPath) Computed(function string, args ...any) ComputedField {
 	return c
 }
 
+// Format shows the function, and none of its values.
+func (c ComputedField) Format(state fmt.State, _ rune) {
+	form.Show(state, "query.ComputedField", tree.Quote(c.function))
+}
+
 func (c ComputedField) compare(cmp string, other any) Filter {
 	const op = "computed"
 	var o form.Object
-	o.Fail(c.field.check())
+	o.Fail(c.field.filtered())
 	o.Fail(c.err)
 	o.Set("op", op)
 	o.Set("expr_op", c.function)
 	o.Set("field", c.field.tree())
 	o.Set("cmp", cmp)
-	part := form.Value(other, form.Operand)
-	o.Fail(part.Err)
-	o.Set("value", part.Tree)
+	o.Put("value", compared(cmp, other))
 	if len(c.args) > 0 {
 		o.Set("expr_args", c.args)
 	}
-	return c.field.placed(o, op)
+	return c.field.end(op, o)
 }
 
-// Eq asks for a result that is equal to a value.
+// Eq asks for a result that is equal to a value, see FieldPath.Eq.
 func (c ComputedField) Eq(other any) Filter { return c.compare("eq", other) }
 
-// Ne asks for a result that is not equal to a value.
+// Ne asks for a result that is not equal to a value, see FieldPath.Ne.
 func (c ComputedField) Ne(other any) Filter { return c.compare("ne", other) }
 
-// Gt asks for a result greater than a value.
+// Gt asks for a result greater than a value, see FieldPath.Gt.
 func (c ComputedField) Gt(other any) Filter { return c.compare("gt", other) }
 
 // Gte asks for a result that is a value or greater.
@@ -381,31 +418,29 @@ func (c ComputedField) Lt(other any) Filter { return c.compare("lt", other) }
 func (c ComputedField) Lte(other any) Filter { return c.compare("lte", other) }
 
 // And holds when all of the filters hold.
-func And(filters ...Filter) Filter { return combined("and", filters) }
+func And(filters ...Filter) Filter { return combined("and", "And", filters) }
 
 // Or holds when one of the filters holds.
-func Or(filters ...Filter) Filter { return combined("or", filters) }
+func Or(filters ...Filter) Filter { return combined("or", "Or", filters) }
 
 // Not holds when the filter does not.
 func Not(filter Filter) Filter {
 	var o form.Object
 	o.Set("op", "not")
-	part := filter.part()
-	o.Fail(form.In(part.Err, "not"))
-	o.Set("filter", part.Tree)
+	o.Put("filter", filter.Condition())
 	return filterOf(o.Part())
 }
 
-func combined(op string, filters []Filter) Filter {
+func combined(op, call string, filters []Filter) Filter {
 	var o form.Object
 	o.Set("op", op)
 	if len(filters) == 0 {
-		o.Fail(form.In(form.Refuse("there are no filters to combine"), op))
+		o.Fail(form.In(form.Refuse("there are no filters to combine"), call))
 	}
 	items := make([]any, len(filters))
 	for i, filter := range filters {
-		part := filter.part()
-		o.Fail(form.In(part.Err, op))
+		part := filter.Condition()
+		o.Fail(part.Err)
 		items[i] = part.Tree
 	}
 	o.Set("filters", items)
@@ -416,21 +451,30 @@ func combined(op string, filters []Filter) Filter {
 // takes it in, so a chain of calls makes one flat list.
 func joined(op string, before *Filter, filter Filter) *Filter {
 	switch {
-	case before != nil && before.part().Err != nil:
+	case before != nil && before.Condition().Err != nil:
 		return before
-	case before == nil, filter.part().Err != nil:
-		// Whoever holds a filter asks for its part, and gets the mistake there.
+	case before == nil, filter.Condition().Err != nil:
+		// Whoever holds a filter asks for its condition, and gets the mistake there.
 		return &filter
 	}
 	list, isList := before.listOf(op)
 	if !isList {
-		both := combined(op, []Filter{*before, filter})
+		both := combined(op, "", []Filter{*before, filter})
 		return &both
 	}
 	return &Filter{members: value.Object{
 		{Name: "op", Value: op},
 		{Name: "filters", Value: append(slices.Clip(list), any(filter.members))},
 	}}
+}
+
+// joinedAll adds conditions to those of a builder and notes a mistake in them.
+func joinedAll(first *form.First, before *Filter, filters []Filter, call string) *Filter {
+	for _, filter := range filters {
+		before = joined("and", before, filter)
+		first.Note(before.Condition().Err, call)
+	}
+	return before
 }
 
 // listOf gives the filters that op combines, if this is such a filter.
@@ -440,4 +484,31 @@ func (f Filter) listOf(op string) (list []any, ok bool) {
 	}
 	list, ok = f.members[1].Value.([]any)
 	return list, ok
+}
+
+// readsRecord reports whether a value of the filter, and not only its left side, reads a
+// field.
+func readsRecord(filter any, depth int) bool {
+	members, _ := filter.(value.Object)
+	for _, member := range members {
+		switch member.Name {
+		case "op", "field":
+		case "filter":
+			if depth > 0 && readsRecord(member.Value, depth-1) {
+				return true
+			}
+		case "filters":
+			list, _ := member.Value.([]any)
+			for _, inner := range list {
+				if depth > 0 && readsRecord(inner, depth-1) {
+					return true
+				}
+			}
+		default:
+			if form.ReadsRecord(member.Value) {
+				return true
+			}
+		}
+	}
+	return false
 }
