@@ -5,3 +5,10 @@
 ### Added
 - Initial Go module and package documentation, plus contributor and security
   policy guidance.
+- Internal codec of the numeric wire, driven by tables that are generated from the
+  server's wire dictionary.
+- Internal lowering of named requests, from JSON text or Go values.
+- `value.Object`, an object whose members have an order.
+- `value.Reflected` and `value.Computed` for the two values of a document that only the
+  server makes.
+- `value.ToWire` writes a `big.Int` that fits into 64 bits as that integer.

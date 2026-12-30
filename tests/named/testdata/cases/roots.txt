@@ -1,0 +1,304 @@
+# Named requests and the tree they become; cases_test.go says how to read them.
+
+=== vector | dbrequest-ping
+{
+    "op": "ping"
+}
+---
+
+=== vector | dbrequest-status
+{
+    "op": "status"
+}
+---
+
+=== vector | dbrequest-logout-all
+{
+    "op": "logout",
+    "other_sessions": true
+}
+---
+
+=== vector | dbrequest-kick-sessions-one
+{
+    "op": "kick_sessions",
+    "user": "alice",
+    "session": 7,
+    "hmac": "00"
+}
+---
+
+=== vector | dbrequest-kick-sessions-all
+{
+    "op": "kick_sessions",
+    "user": "bob",
+    "session": null
+}
+---
+
+=== vector | dbrequest-open-rest-session
+{
+    "op": "open_rest_session",
+    "authority": "db.example.com:8443"
+}
+---
+
+=== vector | dbrequest-issue-rest-nonces
+{
+    "op": "issue_rest_nonces",
+    "count": 4
+}
+---
+
+=== vector | dbrequest-repl-frame-hello
+{
+    "op": "repl",
+    "variant": "hello",
+    "proto_ver": 1,
+    "node_id": "n"
+}
+---
+
+=== request | repl pull
+{
+    "op": "repl",
+    "variant": "pull",
+    "db": "app",
+    "repo": "main",
+    "from_version": {"$i64": "9007199254740993"},
+    "limit": 100,
+    "wait_ms": 250,
+    "capabilities": ["identity_fence"]
+}
+---
+{8: {1: {0: "app", 1: "main", 2: 9007199254740993, 3: 100, 4: 250, 5: ["identity_fence"]}}}
+
+=== request | wait_for_visibility
+{
+    "op": "wait_for_visibility",
+    "query_version": 5,
+    "db": "db0",
+    "repo": "main",
+    "version": 42,
+    "visibility_wait": {"mode": "bounded", "timeout_ms": 250}
+}
+---
+{1: {0: 5, 1: "db0", 2: "main", 3: 42, 4: {1: {0: 250}}}}
+
+=== request | tx_begin
+{
+    "op": "tx_begin",
+    "query_version": 5,
+    "db": "db0",
+    "repo": "main",
+    "isolation": "serializable"
+}
+---
+{4: {0: 5, 1: "db0", 2: "main", 3: 1}}
+
+=== request | tx_commit
+{
+    "op": "tx_commit",
+    "query_version": 5,
+    "db": "db0",
+    "tx_handle": 9,
+    "visibility_wait": {"mode": "strict"}
+}
+---
+{6: {0: 5, 1: 0, 2: "db0", 3: 9}}
+
+=== vector | dbrequest-tx-rollback
+{
+    "op": "tx_rollback",
+    "db": "db0",
+    "tx_handle": 9
+}
+---
+
+=== request | tx_execute
+{
+    "op": "tx_execute",
+    "query_version": 5,
+    "db": "app",
+    "tx_handle": {"$u64": "18446744073709551615"},
+    "batch": {
+        "id": 1,
+        "return_all": true,
+        "queries": {}
+    }
+}
+---
+{
+  5: {
+    0: 5,
+    1: "app",
+    2: 18446744073709551615,
+    3: {
+      0: 1,
+      2: false,
+      7: {},
+      8: true,
+      10: {0: 50, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000}
+    }
+  }
+}
+
+=== vector | dbrequest-get-ddl-op-status
+{
+    "op": "get_ddl_op_status",
+    "db": "db0",
+    "repo": "main",
+    "table": "users",
+    "op_id": "op-1"
+}
+---
+
+=== request | create_cursor
+{
+    "op": "create_cursor",
+    "query_version": 5,
+    "db": "app",
+    "query": {
+        "from": ["second", "users"],
+        "where": {"op": "eq", "field": ["age"], "value": 37}
+    },
+    "page_size": 25
+}
+---
+{
+  17: {
+    0: 5,
+    1: "app",
+    2: {0: ["second", "users"], 1: {0: [0], 1: false}, 2: {0: {0: [8589934595], 1: {2: 37}}}},
+    3: 25,
+    4: [["second", h'09090909090909090909090909090909']]
+  }
+}
+
+=== request | get_record
+{
+    "op": "get_record",
+    "db": "app",
+    "repo": "main",
+    "table": "users",
+    "key": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEA"}
+}
+---
+{
+  22: {
+    0: "app",
+    1: "main",
+    2: "users",
+    3: h'0102030405060708090a0b0c0d0e0f10',
+    4: [["main", h'07070707070707070707070707070707']]
+  }
+}
+
+=== vector | dbrequest-fetch-next
+{
+    "op": "fetch_next",
+    "cursor_id": 5,
+    "page_size": 7
+}
+---
+
+=== vector | dbrequest-fetch-next-none
+{
+    "op": "fetch_next",
+    "cursor_id": 5
+}
+---
+
+=== vector | dbrequest-cancel-cursor
+{
+    "op": "cancel_cursor",
+    "cursor_id": 5
+}
+---
+
+=== vector | dbrequest-create-scram-user
+{
+    "op": "create_scram_user",
+    "name": "alice",
+    "password": "pw",
+    "roles": ["reader"],
+    "hmac": "cafe"
+}
+---
+
+=== vector | dbrequest-create-scram-user-none
+{
+    "op": "create_scram_user",
+    "name": "alice",
+    "password": "pw"
+}
+---
+
+=== vector | dbrequest-set-superuser
+{
+    "op": "set_superuser",
+    "user": "bob",
+    "on": true,
+    "hmac": "beef"
+}
+---
+
+=== vector | dbrequest-set-replicator
+{
+    "op": "set_replicator",
+    "user": "carol",
+    "on": false
+}
+---
+
+=== vector | dbrequest-change-password-challenge
+{
+    "op": "change_password_challenge",
+    "client_nonce_cp": {"$bin": "AQID"}
+}
+---
+
+=== vector | dbrequest-change-password-verify-revoke-all
+{
+    "op": "change_password_verify",
+    "client_proof_old": {"$bin": "Ag"},
+    "new_salt": {"$bin": "Aw"},
+    "new_stored_key": {"$bin": "BA"},
+    "new_server_key": {"$bin": "BQ"},
+    "active_keys": "revoke_all"
+}
+---
+
+=== vector | dbrequest-list-auth-keys-self
+{
+    "op": "list_auth_keys"
+}
+---
+
+=== vector | dbrequest-begin-auth-key-enrollment-user
+{
+    "op": "begin_auth_key_enrollment",
+    "for_user": "bob",
+    "algorithm": "ed25519",
+    "public_key": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"},
+    "label": "lab"
+}
+---
+
+=== vector | dbrequest-add-auth-key-self
+{
+    "op": "add_auth_key",
+    "for_user": null,
+    "challenge_id": "ch-1",
+    "public_key": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"},
+    "signature": {"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"}
+}
+---
+
+=== vector | dbrequest-revoke-auth-key-user
+{
+    "op": "revoke_auth_key",
+    "for_user": "dave",
+    "kid": "k-1"
+}
+---

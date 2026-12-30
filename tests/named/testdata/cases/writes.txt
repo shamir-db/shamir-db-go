@@ -1,0 +1,645 @@
+# Named requests and the tree they become; cases_test.go says how to read them.
+
+=== operation [main] | insert
+{
+    "insert_into": "users",
+    "values": [
+        {"name": "Ada", "age": 37},
+        {"name": "Bob"}
+    ]
+}
+---
+{1: {0: "users", 2: [bin({#2: "Ada", #3: 37}), bin({#2: "Bob"})]}}
+
+=== operation [second] | insert into another repository, returning fields
+{
+    "insert_into": ["second", "users"],
+    "values": [{"name": "Ada", "age": 37}],
+    "select": {"fields": ["age", {"identity": true}]}
+}
+---
+{1: {0: ["second", "users"], 2: [bin({#8589934594: "Ada", #8589934595: 37})], 3: {0: [[8589934595], {1: nil}]}}}
+
+=== operation [main] | insert or select on conflict
+{
+    "insert_into": "users",
+    "values": [{"name": "Ada", "age": 37}],
+    "on_conflict": {
+        "target": ["name", "age"],
+        "action": "select"
+    }
+}
+---
+{1: {0: "users", 2: [bin({#2: "Ada", #3: 37})], 4: {0: [[2], [3]], 1: 0}}}
+
+=== operation [second] | update
+{
+    "update": ["second", "users"],
+    "set": {"name": "Ada"},
+    "where": {"op": "gte", "field": ["age"], "value": 18},
+    "select": {
+        "return_mode": "all",
+        "fields": ["name"]
+    },
+    "expected_version": 7
+}
+---
+{
+  2: {
+    0: ["second", "users"],
+    1: {3: {0: [8589934595], 1: {2: 18}}},
+    2: {#8589934594: "Ada"},
+    3: {0: 0, 1: [[8589934594]]},
+    4: 7
+  }
+}
+
+=== operation [main] | update with the default return mode
+{
+    "update": "users",
+    "set": {"name": "Ada"},
+    "select": {}
+}
+---
+{2: {0: "users", 2: {#2: "Ada"}, 3: {0: 1}}}
+
+=== operation [main] | set by a document key
+{
+    "set": "users",
+    "key": {"id": 1},
+    "value": {"id": 1, "name": "Ada"}
+}
+---
+{3: {0: "users", 1: {#1: 1}, 2: {#1: 1, #2: "Ada"}}}
+
+=== operation [second] | set by a scalar key in another repository
+{
+    "set": ["second", "users"],
+    "key": "ada",
+    "value": {"name": "Ada"}
+}
+---
+{3: {0: ["second", "users"], 1: "ada", 2: {#8589934594: "Ada"}}}
+
+=== operation [main] | delete
+{
+    "delete_from": "users",
+    "where": {"op": "gte", "field": ["age"], "value": 18},
+    "select": {"fields": ["name"]},
+    "expected_version": {"$u64": "18446744073709551615"}
+}
+---
+{4: {0: "users", 1: {3: {0: [3], 1: {2: 18}}}, 2: {0: [[2]]}, 3: 18446744073709551615}}
+
+=== operation [second] | delete returning whole records
+{
+    "delete_from": ["second", "users"],
+    "where": {"op": "gte", "field": ["age"], "value": 18},
+    "select": {}
+}
+---
+{4: {0: ["second", "users"], 1: {3: {0: [8589934595], 1: {2: 18}}}, 2: {}}}
+
+=== operation [main] | value of every scalar type
+{"insert_into": "users", "values": [{"body": [
+    null,
+    false,
+    9007199254740991,
+    {"$i64": "9007199254740993"},
+    {"$i64": "-9223372036854775808"},
+    {"$u64": "18446744073709551615"},
+    {"$u64": "5"},
+    {"$big": "9223372036854775808"},
+    1.25,
+    {"$f64": "5"},
+    {"$f64": "-0"},
+    {"$dec": "0.10"},
+    "text",
+    {"$bin": "AAF_gP8"}
+]}]}
+---
+{
+  1: {
+    0: "users",
+    2: [
+      bin({
+        #8: [
+          nil,
+          false,
+          9007199254740991,
+          9007199254740993,
+          -9223372036854775808,
+          18446744073709551615,
+          5,
+          9223372036854775808,
+          f64(1.25),
+          f64(5),
+          f64(-0),
+          "0.10",
+          "text",
+          h'00017f80ff'
+        ]
+      })
+    ]
+  }
+}
+
+=== operation [main] | value of nested maps
+{"insert_into": "users", "values": [{"body": {
+    "address": {"city": "Z", "zip": 1},
+    "tags": {"$i64": "no tag", "id": []}
+}}]}
+---
+{1: {0: "users", 2: [bin({#8: {#5: {#300: "Z", #70000: 1}, #6: {#10: "no tag", #1: []}}})]}}
+
+=== operation [main] | value of maps that look like tags and expressions
+{"insert_into": "users", "values": [{"body": [
+    {"$map": {"$i64": 5}},
+    {"$map": {"$fn": {"$map": {"$fn": "NOW"}}}}
+]}]}
+---
+{1: {0: "users", 2: [bin({#8: [{#10: 5}, {#9: {#9: "NOW"}}]})]}}
+
+=== operation [main] | value computed by the server
+{"insert_into": "users", "values": [{"body": [
+    {"$fn": "NOW"},
+    {
+        "$fn": {
+            "name": "coalesce",
+            "args": [{"$ref": "name"}, {"$ref": ["address", "city"]}, "x"]
+        }
+    },
+    {
+        "$cond": {
+            "if": {"op": "eq", "field": ["age"], "value": {"$ref": ["total"]}},
+            "then": 1,
+            "else": {"$expr": {"op": "neg", "args": [2]}}
+        }
+    }
+]}]}
+---
+{
+  1: {
+    0: "users",
+    2: [
+      bin({
+        #8: [
+          ext1({9: {0: {0: "NOW"}}}),
+          ext1({9: {0: {1: {0: "coalesce", 1: [{7: {0: [2]}}, {7: {0: [5, 300]}}, {5: "x"}]}}}}),
+          ext1({11: {0: {0: {0: {0: [3], 1: {7: {0: [7]}}}}, 1: {2: 1}, 2: {10: {0: {0: 5, 1: [{2: 2}]}}}}}})
+        ]
+      })
+    ]
+  }
+}
+
+=== operation [main] | update with maps that look like expressions with more keys
+{
+    "update": "users",
+    "set": {
+        "body": {"$map": {"$query": "adults", "path": "[0].name"}},
+        "tags": [{"$map": {"$fn": "x", "note": 1}}]
+    }
+}
+---
+{2: {0: "users", 2: {#8: {#16: "adults", #17: "[0].name"}, #6: [{#9: "x", #18: 1}]}}}
+
+=== operation [main] | set and update with computed values
+{
+    "update": "users",
+    "set": {
+        "age": {"$expr": {"op": "add", "args": [1, 2]}},
+        "address": {"city": {"$fn": "NOW"}}
+    }
+}
+---
+{2: {0: "users", 2: {#3: ext1({10: {0: {0: 0, 1: [{2: 1}, {2: 2}]}}}), #5: {#300: ext1({9: {0: {0: "NOW"}}})}}}}
+
+=== request | batch with every option
+{
+    "op": "execute",
+    "query_version": 5,
+    "db": "app",
+    "batch": {
+        "id": 41,
+        "name": "a local label",
+        "transactional": true,
+        "isolation": "serializable",
+        "durability": "synced",
+        "index_visibility": "async",
+        "visibility_wait": {"mode": "bounded", "timeout_ms": 250},
+        "queries": {
+            "all": {"from": "users"},
+            "@add": {
+                "insert_into": "users",
+                "values": [{"name": "Ada", "age": 37}],
+                "return_result": false,
+                "after": ["all"],
+                "when": {"op": "value_compare", "left": 1, "cmp": "eq", "right": 1},
+                "abort_on_skip": true
+            }
+        },
+        "return_only": ["add"],
+        "limits": {
+            "max_queries": 20,
+            "max_dependency_depth": 5,
+            "max_execution_time_secs": 6,
+            "max_result_size": 7000,
+            "max_nesting_depth": 2,
+            "max_iterations": 9,
+            "max_total_queries": 21,
+            "max_total_work": 22,
+            "max_page_size": 23,
+            "max_offset": 24
+        }
+    }
+}
+---
+{
+  2: {
+    0: 5,
+    1: "app",
+    2: {
+      0: 41,
+      2: true,
+      3: 1,
+      4: 1,
+      5: 1,
+      6: {1: {0: 250}},
+      7: {
+        0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+        1: {
+          0: {1: {0: "users", 2: [bin({#2: "Ada", #3: 37})]}},
+          1: false,
+          2: [0],
+          3: {23: {0: {2: 1}, 1: 0, 2: {2: 1}}},
+          4: true
+        }
+      },
+      8: false,
+      9: [1],
+      10: {0: 20, 1: 5, 2: 6, 3: 7000, 4: 2, 5: 9, 6: 21, 7: 22, 8: 23, 9: 24},
+      13: [["main", h'07070707070707070707070707070707']]
+    }
+  }
+}
+
+=== request | batch with the defaults
+{
+    "op": "execute",
+    "query_version": 5,
+    "db": "app",
+    "batch": {
+        "id": "setup",
+        "queries": {
+            "all": {"from": "users"}
+        },
+        "limits": {"max_queries": 20}
+    }
+}
+---
+{
+  2: {
+    0: 5,
+    1: "app",
+    2: {
+      0: 0,
+      2: false,
+      7: {0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true}},
+      8: false,
+      10: {0: 20, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000},
+      13: [["main", h'07070707070707070707070707070707']]
+    }
+  }
+}
+
+=== batch [main] | $query into records
+{
+    "source": {"from": "users"},
+    "whole": {
+        "from": "users",
+        "where": {"op": "in", "field": ["age"], "values": [{"$query": "source"}]}
+    },
+    "column": {
+        "from": "users",
+        "where": {"op": "eq", "field": ["age"], "value": {"$query": "@source", "path": "[].age"}}
+    },
+    "nested": {
+        "from": "users",
+        "where": {
+            "op": "eq",
+            "field": ["age"],
+            "value": {"$query": "source", "path": ".records[12].address.zip"}
+        }
+    },
+    "count": {
+        "from": "users",
+        "where": {"op": "eq", "field": ["age"], "value": {"$query": "source", "path": "count"}}
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+  1: {0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {11: {0: [3], 1: [{8: {0: 0, 1: []}}]}}}}, 1: true},
+  2: {0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {8: {0: 0, 1: [2, {0: 3}]}}}}}}, 1: true},
+  3: {
+    0: {
+      0: {
+        0: "users",
+        1: {0: [0], 1: false},
+        2: {0: {0: [3], 1: {8: {0: 0, 1: [{1: 12}, {0: 5}, {0: 70000}]}}}}
+      }
+    },
+    1: true
+  },
+  4: {0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {8: {0: 0, 1: [3]}}}}}}, 1: true}
+}
+
+=== batch [main, second] | $query into columns and ids of another repository
+{
+    "source": {
+        "from": "users",
+        "select": {"items": [{"type": "field", "path": ["name"]}]}
+    },
+    "by_column": {
+        "from": ["second", "users"],
+        "where": {"op": "eq", "field": ["id"], "value": {"$query": "source", "path": "[0].name"}}
+    },
+    "by_id": {
+        "from": ["second", "users"],
+        "where": {"op": "eq", "field": ["id"], "value": {"$query": "source", "path": "[0]._id"}}
+    },
+    "by_field": {
+        "from": ["second", "users"],
+        "where": {"op": "eq", "field": ["id"], "value": {"$query": "source", "path": "[0].age"}}
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [{1: {0: [2], 1: 0}}], 1: false}}}, 1: true},
+  1: {
+    0: {
+      0: {
+        0: ["second", "users"],
+        1: {0: [0], 1: false},
+        2: {0: {0: [8589934593], 1: {8: {0: 0, 1: [{1: 0}, {4: 0}]}}}}
+      }
+    },
+    1: true
+  },
+  2: {
+    0: {
+      0: {
+        0: ["second", "users"],
+        1: {0: [0], 1: false},
+        2: {0: {0: [8589934593], 1: {8: {0: 0, 1: [{1: 0}, 5]}}}}
+      }
+    },
+    1: true
+  },
+  3: {
+    0: {
+      0: {
+        0: ["second", "users"],
+        1: {0: [0], 1: false},
+        2: {0: {0: [8589934593], 1: {8: {0: 0, 1: [{1: 0}, {0: 3}]}}}}
+      }
+    },
+    1: true
+  }
+}
+
+=== batch [main, second] | $query in a written value and in a call
+{
+    "source": {"from": "users"},
+    "copy": {
+        "insert_into": "users",
+        "values": [{"age": {"$query": "source", "path": "[0].age"}}]
+    },
+    "done": {
+        "call": "report",
+        "params": [{"$query": "copy", "path": "count"}, 1],
+        "repo": "second"
+    },
+    "after": {
+        "call": "report",
+        "params": [{"$query": "done", "path": "total"}]
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+  1: {0: {1: {0: "users", 2: [bin({#3: ext1({8: {0: 0, 1: [{1: 0}, {0: 3}]}})})]}}, 1: true},
+  2: {0: {65: {0: "report", 1: [{8: {0: 1, 1: [3]}}, {2: 1}], 2: "second"}}, 1: true},
+  3: {0: {65: {0: "report", 1: [{8: {0: 2, 1: [{0: 8589934599}]}}], 2: "main"}}, 1: true}
+}
+
+=== batch [main] | nested batch and references into it
+{
+    "source": {"from": "users"},
+    "inner": {
+        "batch": {
+            "id": 1,
+            "queries": {
+                "first": {
+                    "from": "users",
+                    "where": {"op": "eq", "field": ["age"], "value": {"$param": "low"}}
+                },
+                "second": {
+                    "from": "users",
+                    "where": {"op": "eq", "field": ["age"], "value": {"$param": "@many"}}
+                }
+            }
+        },
+        "bind": {
+            "many": {"$query": "source", "path": "count"},
+            "low": 9
+        }
+    },
+    "of_inner": {
+        "from": "users",
+        "where": {"op": "eq", "field": ["age"], "value": {"$query": "inner", "path": "second[0].age"}}
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+  1: {
+    0: {
+      66: {
+        0: {
+          0: 1,
+          2: false,
+          7: {
+            0: {0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {12: {0: 1}}}}}}, 1: true},
+            1: {0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {12: {0: 0}}}}}}, 1: true}
+          },
+          8: false,
+          10: {0: 50, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000}
+        },
+        1: {0: {8: {0: 0, 1: [3]}}, 1: {2: 9}}
+      }
+    },
+    1: true
+  },
+  2: {
+    0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {8: {0: 1, 1: [{6: 1}, {1: 0}, {0: 3}]}}}}}},
+    1: true
+  }
+}
+
+=== batch [main] | loop and references into it
+{
+    "source": {"from": "users"},
+    "loop": {
+        "over": {"$query": "source", "path": "[].age"},
+        "bind_row": "row",
+        "for_each": {
+            "id": 1,
+            "queries": {
+                "add": {
+                    "insert_into": "users",
+                    "values": [{"age": {"$param": "row"}, "name": "seen"}]
+                }
+            }
+        }
+    },
+    "of_loop": {
+        "from": "users",
+        "where": {"op": "eq", "field": ["age"], "value": {"$query": "loop", "path": "[3].add.count"}}
+    }
+}
+---
+{
+  0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true},
+  1: {
+    0: {
+      67: {
+        0: {8: {0: 0, 1: [2, {0: 3}]}},
+        1: 0,
+        2: {
+          0: 1,
+          2: false,
+          7: {0: {0: {1: {0: "users", 2: [bin({#3: ext1({12: {0: 0}}), #2: "seen"})]}}, 1: true}},
+          8: false,
+          10: {0: 50, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000}
+        }
+      }
+    },
+    1: true
+  },
+  2: {
+    0: {0: {0: "users", 1: {0: [0], 1: false}, 2: {0: {0: [3], 1: {8: {0: 1, 1: [{1: 3}, {6: 0}, 3]}}}}}},
+    1: true
+  }
+}
+
+=== operation [main, second] | subscribe
+{
+    "subscribe": [
+        {
+            "table": "users",
+            "filter": {"op": "gte", "field": ["age"], "value": 18},
+            "events": "put"
+        },
+        {"table": ["second", "orders"], "events": "all"}
+    ],
+    "deliver": "keys",
+    "initial": true,
+    "from_version": 7,
+    "incarnations": true
+}
+---
+{
+  68: {
+    0: [{0: "users", 2: 1, 4: {3: {0: [3], 1: {2: 18}}}}, {0: ["second", "orders"], 2: 0}],
+    1: 1,
+    2: true,
+    3: 7,
+    4: true
+  }
+}
+
+=== operation [main] | subscribe with the defaults
+{
+    "subscribe": [{"table": "users", "events": "delete"}]
+}
+---
+{68: {0: [{0: "users", 2: 2}], 1: 0, 2: false}}
+
+=== operation [main] | subscribe with a reaction
+{
+    "subscribe": [
+        {
+            "table": "users",
+            "filter": {"op": "gte", "field": ["age"], "value": 18},
+            "events": "put"
+        }
+    ],
+    "deliver": {
+        "batch": {
+            "batch": {
+                "id": 1,
+                "queries": {
+                    "audit": {
+                        "insert_into": "users",
+                        "values": [{"name": {"$event": "table"}, "age": {"$param": "at"}}]
+                    }
+                }
+            },
+            "bind": {"at": {"$event": "commit_version"}}
+        }
+    }
+}
+---
+{
+  68: {
+    0: [{0: "users", 2: 1, 4: {3: {0: [3], 1: {2: 18}}}}],
+    1: {
+      2: {
+        0: {
+          0: 1,
+          2: false,
+          7: {0: {0: {1: {0: "users", 2: [bin({#2: ext1({16: {0: 0}}), #3: ext1({12: {0: 0}})})]}}, 1: true}},
+          8: false,
+          10: {0: 50, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000}
+        },
+        1: {0: {16: {0: 3}}}
+      }
+    },
+    2: false
+  }
+}
+
+=== operation [main, second] | subscribe with a call
+{
+    "subscribe": [
+        {
+            "table": "users",
+            "filter": {"op": "gte", "field": ["age"], "value": 18},
+            "events": "put"
+        }
+    ],
+    "deliver": {
+        "call": {
+            "call": "on_change",
+            "params": [{"$event": "op"}, {"$event": "key"}],
+            "repo": "second"
+        }
+    }
+}
+---
+{
+  68: {
+    0: [{0: "users", 2: 1, 4: {3: {0: [3], 1: {2: 18}}}}],
+    1: {3: {0: "on_change", 1: [{16: {0: 1}}, {16: {0: 2}}], 2: "second"}},
+    2: false
+  }
+}
+
+=== operation [] | unsubscribe
+{
+    "unsubscribe": 9
+}
+---
+{69: {0: 9}}

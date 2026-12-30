@@ -1,0 +1,431 @@
+package named_test
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"reflect"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/value"
+)
+
+// asked writes what a request wants: "main: age write, name read".
+func asked(request *named.Request) []string {
+	uses := map[named.Use]string{named.Read: " read", named.Write: " write"}
+	lines := []string{}
+	for _, repo := range request.Wanted() {
+		var names []string
+		for _, field := range repo.Fields {
+			names = append(names, field.Name+uses[field.Use])
+		}
+		slices.Sort(names)
+		lines = append(lines, repo.Repo+": "+strings.Join(names, ", "))
+	}
+	return lines
+}
+
+func parse(t *testing.T, text string) *named.Request {
+	t.Helper()
+	request, err := named.Parse([]byte(text))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func TestWantedNames(t *testing.T) {
+	for _, test := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"a request that only reads", batchOf(`{
+			"a": {
+				"from": ["second", "t"],
+				"where": {"op": "eq", "field": ["x", "y"], "value": {"$ref": "z"}},
+				"order_by": {"items": [{"field": "w"}]}
+			},
+			"b": {"from": "t"}
+		}`), []string{"second: w read, x read, y read, z read", "main: "}},
+		// One operation that writes makes every name one to register.
+		{"a request that writes", batchOf(`{
+			"a": {"from": "t", "where": {"op": "exists", "field": ["x"]}},
+			"b": {
+				"batch": {
+					"id": 1,
+					"queries": {
+						"c": {
+							"insert_into": ["second", "t"],
+							"values": [{"n": {"m": 1}, "f": {"$fn": {"name": "F", "args": [{"$ref": "r"}]}}}]
+						}
+					}
+				}
+			}
+		}`), []string{"main: x write", "second: f write, m write, n write, r write"}},
+		{"names of a subscription have to exist", batchOf(`{
+			"a": {"from": "t", "where": {"op": "exists", "field": ["x"]}},
+			"b": {"subscribe": [{"table": "t", "filter": {"op": "exists", "field": ["y"]}, "events": "all"}]}
+		}`), []string{"main: x read, y write"}},
+		{"a name that is read and has to exist", batchOf(`{
+			"a": {"from": "t", "where": {"op": "exists", "field": ["x"]}},
+			"b": {"subscribe": [{"table": "t", "filter": {"op": "exists", "field": ["x"]}, "events": "all"}]}
+		}`), []string{"main: x write"}},
+		// The rows of a full history have these members only when the names have ids.
+		{"a full history", entryOf(`{"from": "t", "temporal": {"kind": "history"}}`), []string{"main: _ts read, _version read"}},
+		{"a history of columns", entryOf(`{
+			"from": "t", "temporal": {"kind": "history"}, "select": {"items": [{"type": "field", "path": ["x"]}]}
+		}`), []string{"main: x read"}},
+		{"a repository that the request creates", batchOf(`{
+			"a": {"create_repo": "new"},
+			"b": {"create_table": "t", "repo": "new"}
+		}`), []string{"new: "}},
+		{"a delivery of a subscription", entryOf(`{
+			"subscribe": [{"table": ["second", "t"], "events": "all"}],
+			"deliver": {"batch": {"batch": {"id": 1, "queries": {"b": {"from": "t", "where": {"op": "exists", "field": ["x"]}}}}}}
+		}`), []string{"second: ", "main: x write"}},
+		{"a cursor", `{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": ["second", "t"]}, "page_size": 5}`, []string{"second: "}},
+		{"a cursor of main", `{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": "t"}, "page_size": 5}`, []string{"main: "}},
+		{"a point read", `{"op": "get_record", "db": "app", "repo": "second", "table": "t", "key": {"$bin": "AAAAAAAAAAAAAAAAAAAAAA"}}`, []string{"second: "}},
+		// The condition belongs to the repository of its operation, or to `main`.
+		{"a condition", batchOf(`{
+			"a": {"insert_into": ["second", "t"], "values": [{"n": 1}], "when": {"op": "exists", "field": ["x"]}},
+			"b": {"drop_user": "bob", "when": {"op": "exists", "field": ["y"]}}
+		}`), []string{"second: n write, x write", "main: y write"}},
+		// As an expression a map has no names of its own, with `$map` it is data.
+		{"a map that runs", batchOf(`{
+			"adults": {"from": "t"},
+			"a": {"update": "t", "set": {"x": {"$query": "adults", "path": "[0].name"}}}
+		}`), []string{"main: name write, x write"}},
+		{"a map that looks like one that runs", batchOf(`{
+			"adults": {"from": "t"},
+			"a": {"update": "t", "set": {"x": {"$map": {"$query": "adults", "path": "[0].name"}}}}
+		}`), []string{"main: $query write, path write, x write"}},
+		// Their replies have field ids, so `main` has to be declared.
+		{"a description of a table", entryOf(`{"describe_table": "t"}`), []string{"main: "}},
+		{"a schema of a table", entryOf(`{"get_table_schema": "t"}`), []string{"main: "}},
+		{"changes", entryOf(`{"changes_since": 7}`), []string{"main: "}},
+		{"another request", `{"op": "ping"}`, []string{}},
+	} {
+		if got := asked(parse(t, test.text)); !reflect.DeepEqual(got, test.want) {
+			t.Errorf("%s: got %q, want %q", test.name, got, test.want)
+		}
+	}
+}
+
+func TestRequestTellsWhatItIs(t *testing.T) {
+	request := parse(t, batchOf("{}"))
+	if db, ok := request.DB(); request.Op() != "execute" || db != "app" || !ok {
+		t.Errorf("got %q in %q", request.Op(), db)
+	}
+	if db, ok := parse(t, `{"op": "ping"}`).DB(); db != "" || ok {
+		t.Errorf("a ping is sent to %q", db)
+	}
+}
+
+func TestNamesWithoutIDs(t *testing.T) {
+	only := func(repo string, fields map[string]uint64) named.Names {
+		return named.Names{repo: {Incarnation: filled(3), IDs: fields}}
+	}
+	subscription := `{"subscribe": [{"table": "t", "filter": {"op": "exists", "field": ["y"]}, "events": "all"}]}`
+	for _, test := range []struct {
+		name, text  string
+		names       named.Names
+		path, words string
+	}{
+		{
+			"a name in a write", entryOf(`{"insert_into": "t", "values": [{"known": 1}, {"new": {"deep": 1}}]}`),
+			only("main", map[string]uint64{"known": 1, "new": 2}), "$.batch.queries.a.values[1].new.deep", `field "deep" of repository "main" is not registered`,
+		},
+		{"a name in a subscription", entryOf(subscription), only("main", nil), "$.batch.queries.a.subscribe[0].filter.field[0]", "subscription"},
+		{
+			"a repository without a dictionary", entryOf(`{"from": ["second", "t"], "where": {"op": "exists", "field": ["x"]}}`),
+			only("main", nil), "$.batch.queries.a.where.field[0]", `repository "second" has no dictionary`,
+		},
+		{
+			"the id 0", entryOf(`{"from": "t", "where": {"op": "exists", "field": "x"}}`),
+			only("main", map[string]uint64{"x": 0}), "$.batch.queries.a.where.field", "the id 0",
+		},
+		{
+			// A cursor cannot leave the declaration to the server.
+			"a cursor without a dictionary", `{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": ["second", "t"]}, "page_size": 5}`,
+			only("main", nil), "$.scopes", `repository "second" has no dictionary to declare`,
+		},
+	} {
+		_, err := parse(t, test.text).Encode(test.names)
+		var refused *named.Error
+		if !errors.As(err, &refused) || refused.Kind != named.KindName || refused.Path != test.path || !strings.Contains(refused.Message, test.words) {
+			t.Errorf("%s: got %v, want %s with %q", test.name, err, test.path, test.words)
+		}
+	}
+}
+
+// A write that names what no dictionary takes is refused before anything is registered. A
+// read registers nothing and may ask for any name.
+func TestNamesNoDictionaryTakes(t *testing.T) {
+	for name, taken := range map[string]bool{
+		"": false, "*": false, "**": true, "a\x00b": false, " ": true, "$x": true,
+		strings.Repeat("n", 256): true, strings.Repeat("n", 257): false,
+		// Two bytes each: the limit is one of bytes.
+		strings.Repeat("\u00e9", 128): true, strings.Repeat("\u00e9", 129): false,
+	} {
+		text, err := json.Marshal(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = named.Parse([]byte(entryOf(`{"insert_into": "t", "values": [{` + string(text) + `: 1, "y": 1}]}`)))
+		var refused *named.Error
+		if taken != (err == nil) || err != nil && (!errors.As(err, &refused) || refused.Kind != named.KindShape || !strings.Contains(refused.Message, "cannot name a field")) {
+			t.Errorf("%.20q: got %v", name, err)
+		}
+		request := parse(t, entryOf(`{"from": "t", "where": {"op": "exists", "field": [`+string(text)+`]}}`))
+		if wanted := request.Wanted(); len(wanted) != 1 || len(wanted[0].Fields) != 1 || wanted[0].Fields[0].Name != name {
+			t.Errorf("%.20q: a read wants %v", name, wanted)
+		}
+	}
+}
+
+// Every way of printing hides the values, among them passwords.
+func TestRequestIsPrintedWithoutValues(t *testing.T) {
+	request := parse(t, `{"op": "create_scram_user", "name": "alice", "password": "s3cret", "hmac": "cafe"}`)
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x", "%d"} {
+		for _, shown := range []any{request, *request} {
+			if text := fmt.Sprintf(verb, shown); text != `named.Request{op: "create_scram_user"}` {
+				t.Errorf("%s of %T is %q", verb, shown, text)
+			}
+		}
+	}
+	if text := fmt.Sprint(parse(t, batchOf("{}"))); text != `named.Request{op: "execute", db: "app"}` {
+		t.Errorf("got %q", text)
+	}
+}
+
+// What a request has numbered is kept, so that a reply can be read by names.
+func TestOperationsOfARequest(t *testing.T) {
+	request := parse(t, batchOf(`{
+		"new": {"create_repo": "new"},
+		"places": {
+			"from": ["second", "t"],
+			"select": {"items": [{"type": "field", "path": ["address", "city"], "alias": "place"}, {"type": "count_all"}]},
+			"group_by": {"fields": [["address", "city"], ["address", "zip"]]}
+		},
+		"@all": {"from": "t"},
+		"both": {"batch": {"id": 1, "queries": {"in": {"insert_into": "t", "values": []}}}},
+		"each": {"over": [1], "bind_row": "r", "for_each": {"id": 1, "queries": {"call": {"call": "f", "repo": "third"}}}},
+		"live": {
+			"subscribe": [{"table": "t", "events": "all"}],
+			"deliver": {"batch": {"batch": {"id": 1, "queries": {"now": {"from": "t"}}}}}
+		}
+	}`))
+	want := []named.Operation{
+		{Alias: "new", Name: "create_repo", Repo: "main"},
+		{Alias: "places", Name: "from", Repo: "second", Columns: []string{"place", "count", "zip"}},
+		{Alias: "all", Name: "from", Repo: "main"},
+		{Alias: "both", Name: "batch", Repo: "main", Operations: []named.Operation{{Alias: "in", Name: "insert_into", Repo: "main"}}},
+		{Alias: "each", Name: "for_each", Repo: "main", Operations: []named.Operation{{Alias: "call", Name: "call", Repo: "third"}}},
+		{Alias: "live", Name: "subscribe", Repo: "main", Operations: []named.Operation{{Alias: "now", Name: "from", Repo: "main"}}},
+	}
+	if got := request.Operations(); !reflect.DeepEqual(got, want) {
+		t.Errorf("got  %+v\nwant %+v", got, want)
+	}
+	// The slots are those of the table that was written: `new` has no dictionary.
+	encoded, err := request.Encode(named.Names{"main": {IDs: dictionaries()["main"].IDs}, "second": dictionaries()["second"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"second", "main"}; !slices.Equal(encoded.Repos, want) {
+		t.Errorf("the scope table is %q, want %q", encoded.Repos, want)
+	}
+	cursor := parse(t, `{"op": "create_cursor", "query_version": 5, "db": "app", "page_size": 5, "query": {
+		"from": "t", "select": {"items": [{"type": "field", "path": ["name"]}]}
+	}}`)
+	if got := cursor.Operations(); !reflect.DeepEqual(got, []named.Operation{{Name: "from", Repo: "main", Columns: []string{"name"}}}) {
+		t.Errorf("a cursor: %+v", got)
+	}
+	if got := parse(t, `{"op": "ping"}`).Operations(); len(got) != 0 {
+		t.Errorf("a ping: %+v", got)
+	}
+}
+
+// Requests, tables and dictionaries are read by many goroutines at once.
+func TestConcurrentUse(t *testing.T) {
+	text := []byte(batchOf(`{
+		"a": {"insert_into": "users", "values": [{"name": "Ada", "age": {"$fn": "NOW"}}]},
+		"b": {"from": ["second", "users"], "where": {"op": "eq", "field": ["address", "city"], "value": {"$query": "a", "path": "[0].name"}}}
+	}`))
+	names := dictionaries()
+	shared, err := named.Parse(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := shared.Encode(names)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workers sync.WaitGroup
+	for range 16 {
+		workers.Go(func() {
+			for range 20 {
+				own, err := named.Parse(text)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				for _, request := range []*named.Request{shared, own} {
+					encoded, err := request.Encode(names)
+					if err != nil || !slices.Equal(encoded.Body, want.Body) || !reflect.DeepEqual(request.Wanted(), shared.Wanted()) {
+						t.Errorf("got %x, %v, want %x", encoded.Body, err, want.Body)
+						return
+					}
+				}
+				if _, err := wire.DecodeRequest(want.Body); err != nil {
+					t.Error(err)
+					return
+				}
+			}
+		})
+	}
+	workers.Wait()
+}
+
+// queriesOf are the operations of a request, and its scope table.
+func queriesOf(t *testing.T, body []byte) (queries, scopes any) {
+	t.Helper()
+	decoded, err := wire.DecodeRequest(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	batch := member(member(decoded, 2), 2)
+	return member(batch, 7), member(batch, 13)
+}
+
+func TestUnknownNameOfAReadMatchesNothing(t *testing.T) {
+	text := entryOf(`{"from": "t", "where": {"op": "exists", "field": ["nowhere"]}}`)
+	queries, _ := queriesOf(t, encode(t, text, named.Names{"main": {}}))
+	want, err := parseNotation(`{0: {0: {0: {0: "t", 1: {0: [0], 1: false}, 2: {17: {0: [18446744073709551615]}}}}, 1: true}}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if render(queries) != render(want) {
+		t.Errorf("got %s, want %s", render(queries), render(want))
+	}
+}
+
+// One id for both would be one grouping key twice, and the server refuses that.
+func TestUnknownNamesOfAReadHaveDifferentIDs(t *testing.T) {
+	text := entryOf(`{"from": "t", "group_by": {"fields": [["x"], ["y"]]}}`)
+	queries, _ := queriesOf(t, encode(t, text, named.Names{"main": {}}))
+	for _, id := range []string{"18446744073709551615", "18446744073709551614"} {
+		if got := render(queries); !strings.Contains(got, id) {
+			t.Errorf("%s is not in %s", id, got)
+		}
+	}
+}
+
+// The table is that of the whole request, in the order the repositories are met; a
+// nested body inherits it.
+func TestScopeTable(t *testing.T) {
+	names := dictionaries()
+	nested := batchOf(`{
+		"a": {"batch": {"id": 1, "queries": {"b": {"from": ["second", "users"]}}}},
+		"c": {"from": "users"}
+	}`)
+	const main, second = `["main", h'07070707070707070707070707070707']`, `["second", h'09090909090909090909090909090909']`
+	for _, test := range []struct{ name, text, want string }{
+		{"two repositories", nested, "[" + second + ", " + main + "]"},
+		{"one without a dictionary", batchOf(`{"a": {"create_repo": "new"}, "b": {"create_table": "t", "repo": "new"}, "c": {"from": "t"}}`), "[" + main + "]"},
+		{"none", entryOf(`{"create_repo": "new"}`), "nil"},
+	} {
+		if _, scopes := queriesOf(t, encode(t, test.text, names)); render(scopes) != test.want {
+			t.Errorf("%s: got %s, want %s", test.name, render(scopes), test.want)
+		}
+	}
+}
+
+func object(pairs ...any) value.Object {
+	members := value.Object{}
+	for i := 0; i < len(pairs); i += 2 {
+		members = append(members, value.Member{Name: pairs[i].(string), Value: pairs[i+1]})
+	}
+	return members
+}
+
+// Two operations of a Go tree may share their first members. A path into one of them
+// must not see the columns of the other.
+func TestOperationsThatShareTheirMembers(t *testing.T) {
+	columns := object("from", "users", "select", object("items", []any{
+		object("type", "field", "path", []any{"city"}, "alias", "name"),
+	}))
+	const values = `[{"$query": "columns", "path": "[0].name"}, {"$query": "records", "path": "[0].name"}]`
+	read := func(name string) any { return object("$query", name, "path", "[0].name") }
+	request, err := named.New(object("op", "execute", "query_version", int64(5), "db", "app", "batch", object(
+		"id", int64(1), "return_all", true, "queries", object(
+			"columns", columns,
+			"records", columns[:1],
+			"reader", object("from", "users", "where", object(
+				"op", "in", "field", []any{"age"}, "values", []any{read("columns"), read("records")},
+			)),
+		),
+	)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := request.Encode(dictionaries())
+	want := encode(t, batchOf(`{
+		"columns": {"from": "users", "select": {"items": [{"type": "field", "path": ["city"], "alias": "name"}]}},
+		"records": {"from": "users"},
+		"reader": {"from": "users", "where": {"op": "in", "field": ["age"], "values": `+values+`}}
+	}`), dictionaries())
+	if err != nil || !slices.Equal(encoded.Body, want) {
+		t.Errorf("got %x, %v, want %x", encoded.Body, err, want)
+	}
+}
+
+// A Go map is data whatever its names say, and a Go value has a type of its own.
+func TestGoValues(t *testing.T) {
+	insert := func(stored any) value.Object {
+		return object("op", "execute", "query_version", int64(5), "db", "app", "batch", object(
+			"id", uint64(1), "return_all", true, "queries", object(
+				"a", object("insert_into", value.List{"second", "users"}, "values", []any{object("body", stored)}),
+			),
+		))
+	}
+	for _, test := range []struct {
+		name   string
+		stored any
+		text   string
+	}{
+		{"map", map[string]any{"zip": int64(1), "age": nil}, `{"age": null, "zip": 1}`},
+		{"map with the name of a function", map[string]any{"$fn": "NOW"}, `{"$map": {"$fn": "NOW"}}`},
+		{"map with the name of a tag", map[string]any{"$i64": "5"}, `{"$map": {"$i64": "5"}}`},
+		{"object with the name of a function", object("$fn", "NOW"), `{"$fn": "NOW"}`},
+		{"float", 5.0, `{"$f64": "5"}`},
+		{"integers", value.List{int64(-5), uint64(5), uint64(1 << 63), bigInt("7")}, `[-5, 5, {"$u64": "9223372036854775808"}, 7]`},
+		{"decimal", value.Decimal("0.10"), `{"$dec": "0.10"}`},
+		{"bytes", []byte{1, 2, 3}, `{"$bin": "AQID"}`},
+		{"record id", value.RecordID{15: 1}, `"1111111111111112"`},
+	} {
+		request, err := named.New(insert(test.stored))
+		if err != nil {
+			t.Errorf("%s: %v", test.name, err)
+			continue
+		}
+		encoded, err := request.Encode(dictionaries())
+		body, want := encoded.Body, encode(t, entryOf(`{"insert_into": ["second", "users"], "values": [{"body": `+test.text+`}]}`), dictionaries())
+		if err != nil || !slices.Equal(body, want) {
+			t.Errorf("%s: got %x, %v, want %x", test.name, body, err, want)
+		}
+	}
+	for name, stored := range map[string]any{
+		"set": value.Set{int64(1)}, "integer beyond 64 bits": bigInt("18446744073709551616"), "decimal with an exponent": value.Decimal("1e5"), "float32": float32(1), "int": 1,
+	} {
+		var refused *named.Error
+		if _, err := named.New(insert(stored)); !errors.As(err, &refused) || refused.Path != "$.batch.queries.a.values[0].body" {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}

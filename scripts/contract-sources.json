@@ -1,6 +1,8 @@
 {
   "repository": "https://github.com/shamir-db/shamir-db",
   "files": [
+    "crates/client/shamir-client-node/src/tests/golden/replies.txt",
+    "crates/client/shamir-client-node/src/tests/golden/requests.txt",
     "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json",
     "docs/guide-docs/client-server-protocol-spec/future-replies.txt",
     "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
