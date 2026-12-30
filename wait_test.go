@@ -11,6 +11,7 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/internal/session/frame"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -271,6 +272,11 @@ func indexes(names ...string) any {
 // The build is over when no request of the user makes an index in this database. The list of
 // indexes has it before that, so it is asked only then.
 func TestWaitIndex(t *testing.T) {
+	// The request for the list declares the repository (list_indexes in named_vectors.json), so
+	// the client needs its dictionary. The login brings it, and nothing else is asked for.
+	withNames := func(server *peer.Server) {
+		server.Dictionaries = []frame.Dictionary{{Database: "app", Repo: "main", Incarnation: [16]byte{1}, Complete: true}}
+	}
 	for name, test := range map[string]struct {
 		list any
 		code shamir.Code
@@ -299,7 +305,7 @@ func TestWaitIndex(t *testing.T) {
 					return test.list, nil
 				}
 				return nil, errCut
-			})
+			}, withNames)
 			err := client.WaitIndex(patient(t), "app", "main", "orders", "by_name", often)
 			if test.code == "" && err != nil {
 				t.Error(err)

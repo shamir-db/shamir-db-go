@@ -308,16 +308,6 @@ func faultOfCode(t *tables, code uint64) *wire.FaultError {
 	return &wire.FaultError{Code: code, Label: "unknown_fault", Unknown: true, WriteOutcomeUnknown: true}
 }
 
-// CodeOf is the word for the code of a fault that stands inside of an answer: there the named
-// form keeps its number.
-func CodeOf(number uint64) string {
-	t, err := load()
-	if err != nil {
-		return ""
-	}
-	return faultOfCode(t, number).Label
-}
-
 // Form says what Named makes.
 type Form uint8
 

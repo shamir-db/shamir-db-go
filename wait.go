@@ -219,9 +219,9 @@ func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id
 				case "in_progress":
 					return none, false, nil
 				case "failed":
-					code := naming.CodeOf(unsigned(fault["code"]))
-					failure := ended(OutcomeUnknown, "the change of the index has failed (%s)", code)
-					failure.Fault = &Fault{Code: Code(code)}
+					code := Code(text(fault["code"]))
+					failure := ended(OutcomeUnknown, "the change of the index has failed (%s)", string(code))
+					failure.Fault = &Fault{Code: code}
 					return none, true, failure
 				}
 			}

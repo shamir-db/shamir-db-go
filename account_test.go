@@ -52,11 +52,14 @@ func patient(t testing.TB) context.Context {
 	return ctx
 }
 
-// serve starts a server within the test, over TCP without TLS.
-func serve(t testing.TB, answer func(a *peer.Asked) (any, error)) (*peer.Server, string) {
+// serve starts a server within the test, over TCP without TLS. set changes it before that.
+func serve(t testing.TB, answer func(a *peer.Asked) (any, error), set ...func(server *peer.Server)) (*peer.Server, string) {
 	t.Helper()
 	server := peer.NewServer(t)
 	server.Handle = peer.Numeric(answer)
+	for _, change := range set {
+		change(server)
+	}
 	l := peer.Listen(t, peer.Kinds["plain"])
 	server.Serve(t, l)
 	return server, l.Endpoint.String()
@@ -73,9 +76,9 @@ func open(t testing.TB, server *peer.Server, addr string, with shamir.Credential
 }
 
 // startWithKey connects with the login key: no Argon2id where the password does not matter.
-func startWithKey(t testing.TB, answer func(a *peer.Asked) (any, error)) (*shamir.Client, *peer.Server) {
+func startWithKey(t testing.TB, answer func(a *peer.Asked) (any, error), set ...func(server *peer.Server)) (*shamir.Client, *peer.Server) {
 	t.Helper()
-	server, addr := serve(t, answer)
+	server, addr := serve(t, answer, set...)
 	return open(t, server, addr, shamir.Key(peer.Account, peer.KeyID, server.Signer())), server
 }
 
