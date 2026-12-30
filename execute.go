@@ -83,7 +83,7 @@ func unbuilt(err error) *Error {
 // the server puts the number and the time of each version. When the user may not register
 // them, the read goes on, and Result.Unnumbered says so.
 //
-// A subscription is refused: this version of the client has nothing to read it with.
+// A subscription is refused: Client.Subscribe makes one, and gives something to read it with.
 func (c *Client) Do(ctx context.Context, request Request) (*Reply, error) {
 	lowered, err := lower(request)
 	if err != nil {

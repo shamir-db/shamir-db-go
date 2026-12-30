@@ -72,16 +72,23 @@ func (c *Client) Cursor(ctx context.Context, db string, read query.Query, option
 	if err != nil {
 		return nil, err
 	}
+	// giveUp ends the cursor of a page that nobody gets. Its number is all that is needed.
+	giveUp := func(ctx context.Context, s sent, page []byte) {
+		if opened, err := s.plan.Open(page); err == nil {
+			unwanted := &Cursor{client: c, link: s.link, session: s.session}
+			unwanted.id, unwanted.more = opened.Page()
+			_ = unwanted.end(ctx)
+		}
+	}
+	unread := func(context.Context) {}
 	got, err := c.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
-		return c.exchange.DoLate(ctx, s.link, body, func(reply []byte) {
-			// Nobody waits for the cursor any more.
-			if opened, err := c.name(context.Background(), reply, s, naming.Values); err == nil && opened.Get("has_more") == true {
-				late := &Cursor{client: c, link: s.link, session: s.session, id: unsigned(opened.Get("cursor_id")), more: true}
-				_ = late.end(context.Background())
-			}
-		})
+		page, err := c.exchange.DoLate(ctx, s.link, body, func(page []byte) { giveUp(context.Background(), s, page) })
+		unread = func(ctx context.Context) { giveUp(ctx, s, page) }
+		return page, err
 	})
 	if err != nil {
+		// Mostly there is no page. But when its rows can not be named, there is a cursor.
+		unread(ctx)
 		return nil, storesNothing(err)
 	}
 	page := replyOf(got.reply, lowered, got.scope)
@@ -96,8 +103,9 @@ func (c *Client) Cursor(ctx context.Context, db string, read query.Query, option
 //
 // An error is the last thing that the loop gets, and rows are missing after it; but one case
 // goes on: records that the server could not read are told as an ErrDecode behind the others of
-// their page. When the connection breaks, the cursor goes on if the session does and no page
-// was lost.
+// their page. When the connection breaks between two pages, the cursor goes on if the session
+// does. A page that was asked for just then ends the loop, also when the server never got the
+// request, unless Limits.Retries lets the client ask again for such a one.
 func (cur *Cursor) Rows(ctx context.Context) iter.Seq2[Row, error] {
 	return func(yield func(Row, error) bool) {
 		if !cur.used.CompareAndSwap(false, true) {

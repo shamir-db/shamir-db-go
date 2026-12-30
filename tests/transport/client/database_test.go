@@ -442,9 +442,11 @@ func (a *asked) operation() (number uint64, members any) {
 // what it was asked: "begin 1", "batch in 1", "commit 1", "rollback 1".
 type ledger struct {
 	d *database
-	// batch and commit answer in its place, unless they give nil. An error ends the
-	// connection.
-	batch, commit func(a *asked) (any, error)
+	// begin, batch, commit and rollback answer in its place, unless they give nil. An error
+	// ends the connection, and a transaction that is open stays so.
+	begin, batch, commit, rollback func(a *asked) (any, error)
+	// occupied runs before a transaction is refused because of another one.
+	occupied func()
 
 	mu         sync.Mutex
 	last, open uint64
@@ -470,12 +472,15 @@ func (l *ledger) answer(a *asked) error {
 	switch a.kind {
 	case requestBegin:
 		if l.open != 0 {
+			if l.d.note("begin refused"); l.occupied != nil {
+				l.occupied()
+			}
 			return a.reply(refusal(faultTxOpen))
 		}
 		l.last++
 		l.open = l.last
-		l.d.note(fmt.Sprintf("begin %d", l.open))
-		return a.reply(m(replyOpened, m(0, l.open, 1, 40, 2, "snapshot")))
+		handle, word, own = l.open, "begin", l.begin
+		reply = m(replyOpened, m(0, l.open, 1, 40, 2, "snapshot"))
 	case requestInTx:
 		handle, word, own = number(2), "batch in", l.batch
 		reply = m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{row(someID, uint64(1), "Ada")})), 2, []any{[]any{uint64(0)}}, 4, 5)))
@@ -483,7 +488,7 @@ func (l *ledger) answer(a *asked) error {
 		handle, word, own = number(3), "commit", l.commit
 		reply = m(replyCommitted, m(0, committed(handle, 0)))
 	case requestRollback:
-		handle, word = number(1), "rollback"
+		handle, word, own = number(1), "rollback", l.rollback
 		reply = m(replyRolledBack, m(0, handle))
 	default:
 		return a.reply(batch(m(1, []any{})))
@@ -499,7 +504,7 @@ func (l *ledger) answer(a *asked) error {
 			reply = other
 		}
 	}
-	if a.kind != requestInTx && !isRefused(reply, faultRollbackOnly) {
+	if (a.kind == requestCommit || a.kind == requestRollback) && !isRefused(reply, faultRollbackOnly) {
 		l.open = 0
 	}
 	return a.reply(reply)

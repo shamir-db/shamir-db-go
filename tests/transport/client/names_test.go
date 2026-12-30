@@ -891,9 +891,9 @@ func TestTheJournal(t *testing.T) {
 			}
 		}
 	}
-	// A commit at which the loop was left is given again, and nothing is asked for twice.
+	// A commit at which the loop was left counts as handled, and nothing is asked for twice.
 	read(5)
-	if position := journal.Position(); position != 3 {
+	if position := journal.Position(); position != 5 {
 		t.Errorf("after the break the position is %d", position)
 	}
 	read(0)
@@ -901,7 +901,7 @@ func TestTheJournal(t *testing.T) {
 	if position := journal.Position(); position != 8 {
 		t.Errorf("at the end the position is %d", position)
 	}
-	want := []string{"3 put Ada delete <nil>", "5 put Ada", "5 put Ada", "8 delete <nil>"}
+	want := []string{"3 put Ada delete <nil>", "5 put Ada", "8 delete <nil>"}
 	if !slices.Equal(got, want) {
 		t.Errorf("read %q, want %q", got, want)
 	}

@@ -94,6 +94,9 @@ const (
 	ErrCursorExpired        Code = "cursor_expired"
 	ErrSessionExpired       Code = "session_expired"
 
+	// ErrRepositoryReplaced: the repository is another one now, under the same name. Versions
+	// and positions of the former one mean nothing in it.
+	ErrRepositoryReplaced Code = "repository_replaced"
 	// ErrTransactionRollbackOnly: a batch of the transaction was refused or has no answer, so
 	// only Tx.Rollback is left.
 	ErrTransactionRollbackOnly Code = "tx_rollback_only"
