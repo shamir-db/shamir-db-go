@@ -3,9 +3,11 @@ package named_test
 import (
 	"bytes"
 	"errors"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -51,8 +53,10 @@ func TestRefusedRequests(t *testing.T) {
 		// The reserved spelling of the dictionary is not that of the builders.
 		{`{"op": "repl", "repl_op": "hello", "proto_ver": 1, "node_id": "n"}`, ".variant", "missing; expected one of hello"},
 		{`{"op": "repl", "variant": 1}`, ".variant", "expected one of hello"},
-		{`{"op": "create_cursor", "db": "app", "query": {"from": "t"}, "page_size": 1, "scopes": []}`, ".scopes", "does not carry"},
-		{`{"op": "create_cursor", "db": "app", "query": [], "page_size": 1}`, ".query", "expected an object, found an array"},
+		{`{"op": "create_cursor", "query_version": 5, "db": "app", "query": {"from": "t"}, "page_size": 1, "scopes": []}`, ".scopes", "does not carry"},
+		{`{"op": "create_cursor", "query_version": 5, "db": "app", "query": [], "page_size": 1}`, ".query", "expected an object, found an array"},
+		// Leaving the session out must not end all of them.
+		{`{"op": "kick_sessions", "user": "bob"}`, ".session", "missing; write null"},
 		{`{"op": "issue_rest_nonces", "count": 4294967296}`, ".count", "from 0 to 4294967295"},
 		{`{"op": "change_password_challenge", "client_nonce_cp": "AQID"}`, ".client_nonce_cp", "$bin"},
 		{`{"op": "change_password_challenge", "client_nonce_cp": {"$bin": "AQ=="}}`, ".client_nonce_cp", "base64url"},
@@ -60,6 +64,18 @@ func TestRefusedRequests(t *testing.T) {
 	})
 	if _, err := named.Parse([]byte("7")); err == nil || err.Error() != "named: $: expected an object, found a number" {
 		t.Errorf("a number: got %v", err)
+	}
+}
+
+// A version that the server refuses is named before anything else of the request.
+func TestRefusedVersions(t *testing.T) {
+	for _, op := range []string{"execute", "tx_begin", "tx_execute", "tx_commit", "wait_for_visibility", "create_cursor"} {
+		checkRefusals(t, func(rest string) string { return `{"op": "` + op + `"` + rest + `}` }, "$.query_version", []refusal{
+			{"", "", "missing; expected 5"},
+			{`, "query_version": 4, "other": 1`, "", "expected version 5, found 4"},
+			{`, "query_version": "5"`, "", "expected an integer"},
+			{`, "query_version": 4294967296`, "", "from 0 to 4294967295"},
+		})
 	}
 }
 
@@ -84,7 +100,7 @@ func TestRefusedIntegers(t *testing.T) {
 
 func TestRefusedBatches(t *testing.T) {
 	checkRefusals(t, func(members string) string {
-		return `{"op": "execute", "db": "app", "batch": ` + members + `}`
+		return `{"op": "execute", "query_version": 5, "db": "app", "batch": ` + members + `}`
 	}, "$.batch", []refusal{
 		{`[]`, "", "expected an object"},
 		{`{"queries": {}}`, ".id", "missing"},
@@ -126,6 +142,8 @@ func TestRefusedOperations(t *testing.T) {
 		{`{"chmod": {"table": ["app", "main"]}, "mode": 1}`, ".chmod.table", "expected 3 elements, found 2"},
 		{`{"chmod": {"database": "app", "function": "f"}, "mode": 1}`, ".chmod", "exactly one of"},
 		{`{"chmod": {"planet": "app"}, "mode": 1}`, ".chmod.planet", `no member "planet"; expected one of`},
+		// Leaving the group out must not clear it.
+		{`{"chgrp": {"database": "app"}}`, ".group", "missing; write null"},
 		{`{"alter_subscription": "s", "action": "set_profile"}`, ".action", `"set_profile" is written {"set_profile": ...}`},
 		{`{"alter_subscription": "s", "action": {"pause": true}}`, ".action", "is written as a string"},
 		{`{"alter_subscription": "s", "action": 1}`, ".action", "found a number"},
@@ -154,6 +172,17 @@ func TestRefusedOperations(t *testing.T) {
 			`{"from": "t", "pagination": {"mode": "After", "key": [{"$param": "p"}]}}`,
 			".pagination.key[0]", "only a value may stand here",
 		},
+		{`{"add_schema_rule": "t", "rule": {"path": ["x"], "type": "any", "one_of": [{"note": 1, "$fn": "a"}]}}`, ".rule.one_of[0]", `"$fn" is an expression, and only a value may stand here`},
+		{`{"add_schema_rule": "t", "rule": {"path": ["x"], "type": "any", "one_of": [{"$query": "a", "note": 1}]}}`, ".rule.one_of[0]", "only a value may stand here"},
+		{`{"create_index": "i", "table": "t", "fields": [["a"]], "functional_args": [{"note": 1, "$expr": "a"}]}`, ".functional_args[0]", "only a value may stand here"},
+		{`{"from": "t", "pagination": {"mode": "After", "key": [{"note": 1, "$cond": "a"}]}}`, ".pagination.key[0]", "only a value may stand here"},
+		{`{"from": "t", "pagination": {"mode": "After", "key": [{"note": 1, "$event": "a"}]}}`, ".pagination.key[0]", "only a value may stand here"},
+		// An operand: it runs, so the operation it names has to exist.
+		{`{"update": "t", "set": {"x": {"$query": "adults", "path": "[0].name"}}}`, ".set.x.$query", `no operation "adults"`},
+		{`{"update": "t", "set": {"x": {"$fn": "x", "note": 1}}}`, ".set.x.note", `takes no such member; stored data with this key is written {"$map": ...}`},
+		{`{"from": "t", "pagination": {"mode": "After", "key": [1], "after_id": ""}}`, ".pagination.after_id", `"" is not a record id`},
+		{`{"from": "t", "pagination": {"mode": "After", "key": [1], "after_id": "8DfbjXLth7APvt3qQPgt0"}}`, ".pagination.after_id", "is not a record id"},
+		{`{"drop_index": "i", "table": "t", "request_id": "8Dfb"}`, ".request_id", "is not a record id"},
 		{`{"from": "t", "group_by": {"fields": [["a"]], "output_slots": [1]}}`, ".group_by.output_slots", "does not carry"},
 		{`{"over": [1], "bind_row": "r", "batch": {"id": 1, "queries": {}}}`, ".over", `no member "over"`},
 		{`{"over": [1], "for_each": {"id": 1, "queries": {}}}`, ".bind_row", "missing"},
@@ -182,6 +211,9 @@ func TestRefusedColumns(t *testing.T) {
 	}, "$.batch.queries.a.select.items", []refusal{
 		{`[{"type": "field", "path": ["a"]}, {"type": "field", "path": ["b", "a"]}]`, "[1]", `the label "a"`},
 		{`[{"type": "count_all"}, {"type": "count_all"}]`, "[1]", `the label "count"`},
+		{`[{"type": "all"}, {"type": "count_all"}]`, "[0]", "stands alone"},
+		{`[{"type": "field", "path": ["a"]}, {"type": "all"}]`, "[1]", "stands alone"},
+		{`[{"type": "all"}, {"type": "all"}]`, "[0]", "stands alone"},
 		{`[{"type": "count_all", "alias": 0}]`, "[0].alias", "found a number"},
 		{`[{"type": "everything"}]`, "[0].type", `"everything" is not one of all`},
 		{`[7]`, "[0]", "expected an object"},
@@ -208,7 +240,7 @@ func TestRefusedStoredValues(t *testing.T) {
 		{`{"$set": [1]}`, "", "no sets"},
 		{`{"$set": 1}`, "", "$set takes an array"},
 		{`{"$map": 1}`, "", "$map takes an object"},
-		{`{"$weight": 1}`, "", `"$weight" is no tag; a map with this one key is written {"$map": ...}`},
+		{`{"$weight": 1}`, "", `"$weight" is no tag; data with this key is written {"$map": ...}`},
 		{`{"$ref": "name"}`, "", "only as an argument of $fn"},
 		{`{"$fn": "NOW", "$expr": {}}`, "", "one expression"},
 		{`{"$fn": "NOW", "at": 1}`, ".at", `"$fn" takes no such member`},
@@ -251,6 +283,14 @@ func TestRefusedNestedBodies(t *testing.T) {
 		{nested("{}", `{"$param": "p"}`), inner + ".$param", "no binding"},
 		// A nested body does not see the operations around it.
 		{nested("{}", `{"$query": "a"}`), inner + ".$query", "no operation"},
+		// Nor the bindings of the body around it.
+		{
+			`{
+				"batch": {"id": 1, "queries": {"b": {"batch": {"id": 1, "queries": {"c": {"call": "f", "params": [{"$param": "p"}]}}}}}},
+				"bind": {"p": 1}
+			}`,
+			".batch.queries.b.batch.queries.c.params[0].$param", `no binding "p"`,
+		},
 		{nested(`{"0": 1}`, "1"), ".bind.0", "is a number"},
 		{nested(`{"p": 1, "@p": 2}`, "1"), ".bind.@p", "given twice"},
 		{nested(`[]`, "1"), ".bind", "expected an object"},
@@ -291,11 +331,6 @@ func TestTextsThatAreRefused(t *testing.T) {
 			t.Errorf("%s: got %.300v", test.name, err)
 		}
 	}
-	// The deepest text is walked; that the server reads documents less deep is its own
-	// refusal.
-	if _, err := named.Parse([]byte(deep(256 - around))); err != nil {
-		t.Errorf("the deepest text: %.300v", err)
-	}
 	// The tag says that the number is an integer, the plain number is of any type.
 	vector := func(number string) string {
 		return entryOf(`{"from": "t", "where": {"op": "vector_similarity", "field": ["x"], "query": [` + number + `], "k": 1}}`)
@@ -311,17 +346,144 @@ func TestTextsThatAreRefused(t *testing.T) {
 	}
 }
 
-// An array of arguments is two levels on the wire.
-func TestWireIsLessDeepThanText(t *testing.T) {
-	const depth = 200
-	text := entryOf(`{"call": "f", "params": [` + strings.Repeat("[", depth) + "1" + strings.Repeat("]", depth) + `]}`)
-	request, err := named.Parse([]byte(text))
-	if err != nil {
-		t.Fatal(err)
+// checkLimit expects that a request is beyond a limit at a place that begins with `path`,
+// or that it is accepted when `path` is empty.
+func checkLimit(t *testing.T, name, text, path string) {
+	t.Helper()
+	_, err := named.Parse([]byte(text))
+	if path == "" {
+		if err != nil {
+			t.Errorf("%s: %.300v", name, err)
+		}
+		return
 	}
 	var refused *named.Error
-	if _, err := request.Encode(dictionaries()); !errors.As(err, &refused) || refused.Kind != named.KindLimit || refused.Path != "$" {
-		t.Errorf("got %v", err)
+	if !errors.As(err, &refused) || refused.Kind != named.KindLimit || !strings.HasPrefix(refused.Path, path) {
+		t.Errorf("%s: got %.300v, want a limit at %s", name, err, path)
+	}
+}
+
+func inside(depth int, open, innermost, closing string) string {
+	return strings.Repeat(open, depth) + innermost + strings.Repeat(closing, depth)
+}
+
+// What stands inside of each other goes as deep as the server follows it.
+func TestDepthLimits(t *testing.T) {
+	const operation = "$.batch.queries.a"
+	for _, test := range []struct {
+		name string
+		// most is the deepest form that is accepted.
+		most                     int
+		open, innermost, closing string
+		around, path             string
+	}{
+		{"inserted data", 63, "[", "1", "]", `{"insert_into": "t", "values": [{"x": %s}]}`, ".values[0].x[0]"},
+		{"written data", 63, "[", "1", "]", `{"update": "t", "set": {"x": %s}}`, ".set.x[0]"},
+		// A key is a value itself, not a member of a map: one level more.
+		{"key of a page", 64, "[", "1", "]", `{"from": "t", "pagination": {"mode": "After", "key": [%s]}}`, ".pagination.key[0][0]"},
+		{"condition", 63, `{"op": "not", "filter": `, `{"op": "exists", "field": ["x"]}`, "}", `{"from": "t", "where": %s}`, ".where.filter"},
+		{"condition of an operation", 63, `{"op": "not", "filter": `, `{"op": "exists", "field": ["x"]}`, "}", `{"from": "t", "when": %s}`, ".when.filter"},
+		{"compared value", 62, "[", "null", "]", `{"from": "t", "where": {"op": "eq", "field": ["x"], "value": %s}}`, ".where.value[0]"},
+		{"argument", 63, "[", "null", "]", `{"call": "f", "params": [%s]}`, ".params[0][0]"},
+		// The operand is counted on its own, without the record around.
+		{"argument of an operand", 62, "[", "null", "]", `{"insert_into": "t", "values": [{"x": [[{"$fn": {"name": "f", "args": [%s]}}]]}]}`, ".values[0].x[0][0].$fn.args[0][0]"},
+		{
+			"selected expression", 63, `{"op": "add", "right": {"op": "literal", "value": 1}, "left": `, `{"op": "literal", "value": 1}`, "}",
+			`{"from": "t", "select": {"items": [{"type": "expr", "expr": %s}]}}`, ".select.items[0].expr.left",
+		},
+		{"operations", 9, `{"batch": {"id": 1, "queries": {"b": `, `{"from": "t"}`, "}}}", "%s", ".batch.queries.b"},
+	} {
+		form := func(depth int) string {
+			return entryOf(strings.Replace(test.around, "%s", inside(depth, test.open, test.innermost, test.closing), 1))
+		}
+		checkLimit(t, test.name, form(test.most), "")
+		checkLimit(t, test.name, form(test.most+1), operation+test.path)
+	}
+	// An operator is four levels on the wire, so 64 of them do not fit there.
+	operators := inside(62, `{"$expr": {"op": "add", "args": [`, "1", "]}}")
+	checkLimit(t, "operators", entryOf(`{"call": "f", "params": [`+operators+`]}`), "$")
+}
+
+func TestCountLimits(t *testing.T) {
+	numbered := func(count int, form string) string {
+		members := make([]string, count)
+		for i := range members {
+			members[i] = strings.ReplaceAll(form, "#", strconv.Itoa(i))
+		}
+		return strings.Join(members, ", ")
+	}
+	for count, over := range map[int]bool{1000: false, 1001: true} {
+		at := func(path string) string {
+			if over {
+				return path
+			}
+			return ""
+		}
+		checkLimit(t, "operations", batchOf("{"+numbered(count, `"q#": {"from": "t"}`)+"}"), at("$.batch.queries"))
+		checkLimit(t, "bindings", entryOf(`{"batch": {"id": 1, "queries": {}}, "bind": {`+numbered(count, `"p#": 1`)+`}}`), at("$.batch.queries.a.bind"))
+		checkLimit(t, "results", `{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {"a": {"from": "t"}}, "return_only": [`+
+			numbered(count, `"a"`)+`]}}`, at("$.batch.return_only"))
+		checkLimit(t, "repositories", entryOf(`{"subscribe": [`+numbered(count, `{"table": ["r#", "t"], "events": "all"}`)+`]}`), at("$"))
+	}
+	// A literal of a filter is one value in the text and three on the wire.
+	literals := strings.Repeat("1,", msgpack.MaxRequestValues/3) + "1"
+	checkLimit(t, "values", entryOf(`{"from": "t", "where": {"op": "in", "field": ["x"], "values": [`+literals+`]}}`), "$")
+}
+
+// The steps of a path are values of the request, those of all paths together. One path
+// has no limit of its own.
+func TestStepsOfPathsAreCounted(t *testing.T) {
+	request := func(paths ...string) string {
+		values := make([]string, len(paths))
+		for i, path := range paths {
+			values[i] = `{"$query": "b", "path": "` + path + `"}`
+		}
+		return batchOf(`{
+			"a": {"from": "t", "where": {"op": "in", "field": ["x"], "values": [` + strings.Join(values, ", ") + `]}},
+			"b": {"from": "t"}
+		}`)
+	}
+	const place = "$.batch.queries.a.where.values"
+	const most = msgpack.MaxRequestValues
+	checkLimit(t, "long paths", request(strings.Repeat("[0]", 10_000), strings.Repeat(".x", 10_000)), "")
+	checkLimit(t, "every row", request(strings.Repeat("[]", most+1)), place+"[0].path")
+	// A name is three values: a map, its key and the id.
+	checkLimit(t, "names", request(strings.Repeat(".x", most/3+1)), place+"[0].path")
+	half := strings.Repeat("[]", most/2)
+	checkLimit(t, "three paths", request(half, half, half), place+"[2].path")
+}
+
+// What only the numeric form shows is refused for the whole request, before a name is
+// asked for.
+func TestRefusalsOfTheServer(t *testing.T) {
+	touch := func(names string) string {
+		return `{"interner_touch": "main", "names": [` + names + `], "incarnation": {"$bin": "BwcHBwcHBwcHBwcHBwcHBw"}}`
+	}
+	checkRefusals(t, entryOf, "$", []refusal{
+		{touch(strings.Repeat(`"n", `, 256) + `"n"`), "", "the server refuses this request: "},
+		{touch(`""`), "", "the server refuses this request: "},
+		{`{"create_index": "i", "table": "t", "fields": [["a"]], "vector_metric": "euclid"}`, "", `the vector metric "euclid" is not known`},
+		{`{"from": "t", "where": {"op": "eq", "field": ["x"], "value": {"$fn": {"name": "has_key", "args": ["a"]}}}}`, "", "the function has_key"},
+		{`{"insert_into": "t", "values": [], "on_conflict": {"target": [], "action": "select"}}`, "", "at least one target"},
+	})
+}
+
+// The entry a `$query` names may be of any size: it is read once in a walk, not for every
+// reference and every step. With one reading each this would be ten thousand million.
+func TestReferencesDoNotRescanTheirTarget(t *testing.T) {
+	junk := make([]string, 100_000)
+	for i := range junk {
+		junk[i] = `"m` + strconv.Itoa(i) + `": 1`
+	}
+	references := strings.TrimSuffix(strings.Repeat(`{"$query": "b", "path": "[0].x.x.x"}, `, 100_000), ", ")
+	text := batchOf(`{
+		"a": {"from": "t", "where": {"op": "in", "field": ["x"], "values": [` + references + `]}},
+		"b": {"from": "t", ` + strings.Join(junk, ", ") + `}
+	}`)
+	_, err := named.Parse([]byte(text))
+	var refused *named.Error
+	if !errors.As(err, &refused) || refused.Path != "$.batch.queries.b.m0" {
+		t.Errorf("got %.300v", err)
 	}
 }
 

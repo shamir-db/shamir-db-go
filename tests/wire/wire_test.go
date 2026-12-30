@@ -135,13 +135,8 @@ func TestFutureErrorReplies(t *testing.T) {
 			if err := wire.InterpretFault(reply[0].Value); !errors.As(err, &fault) {
 				t.Fatalf("no fault: %v", err)
 			}
-			known := map[string]uint64{"validation": 6, "internal": 10}
-			if code, named := known[row[2]]; named {
-				if fault.Code != code || fault.Unknown {
-					t.Errorf("got %v, want %s", fault, row[2])
-				}
-			} else if fault.Error() != row[2] || !fault.WriteOutcomeUnknown {
-				t.Errorf("got %v, want %s", fault, row[2])
+			if isNew := strings.HasPrefix(row[2], "unknown_fault("); fault.Label != row[2] || fault.Unknown != isNew || isNew && !fault.WriteOutcomeUnknown {
+				t.Errorf("got %+v, want %s", fault, row[2])
 			}
 		})
 	}

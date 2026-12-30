@@ -91,6 +91,24 @@
 ---
 {30: {0: {2: {0: ["app", "main", "users"]}}, 1: 420, 2: "aa"}}
 
+=== operation [] | chmod of a repository
+{
+    "chmod": {"store": ["app", "main"]},
+    "mode": 448,
+    "hmac": "aa"
+}
+---
+{30: {0: {1: {0: ["app", "main"]}}, 1: 448, 2: "aa"}}
+
+=== operation [] | chown of the compiler
+{
+    "chown": {"compiler": true},
+    "owner": 1,
+    "hmac": "aa"
+}
+---
+{31: {0: {6: {0: true}}, 1: 1, 2: "aa"}}
+
 === operation [] | chown
 {
     "chown": {"function_folder": ["reports", "daily"]},
@@ -156,6 +174,14 @@
 }
 ---
 {21: {7: {}}}
+
+=== operation [] | list function_folders of a folder
+{
+    "list": "function_folders",
+    "parent": "reports"
+}
+---
+{21: {7: {0: "reports"}}}
 
 === operation [] | create_replication_profile
 {
@@ -316,10 +342,11 @@
     "database": "app",
     "repo": "main",
     "table": "users",
-    "schema_only": true
+    "schema_only": true,
+    "include_artifacts": true
 }
 ---
-{85: {0: true, 1: "app", 2: "main", 3: "users", 4: true, 5: false}}
+{85: {0: true, 1: "app", 2: "main", 3: "users", 4: true, 5: true}}
 
 === operation [] | export_status
 {
@@ -340,10 +367,11 @@
     "list_activity": true,
     "scope": "own",
     "kind": "requests",
-    "limit": 10
+    "limit": 10,
+    "continuation": "page-2"
 }
 ---
-{84: {0: 1, 1: 1, 2: 10}}
+{84: {0: 1, 1: 1, 2: 10, 3: "page-2"}}
 
 === operation [] | cancel_request
 {
@@ -402,6 +430,7 @@
         "protocol_version": 1,
         "target": {"database_identity": "8DfbjXLth7APvt3qQPgtf"},
         "expected_predecessor": {
+            "migration_id": "m0",
             "ordinal": 0,
             "checksum": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
         },
@@ -442,6 +471,7 @@
       0: 1,
       1: {0: "8DfbjXLth7APvt3qQPgtf"},
       2: {
+        0: "m0",
         1: 0,
         2: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
       },

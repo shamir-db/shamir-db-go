@@ -193,6 +193,17 @@
   }
 }
 
+=== operation [main] | update with maps that look like expressions with more keys
+{
+    "update": "users",
+    "set": {
+        "body": {"$map": {"$query": "adults", "path": "[0].name"}},
+        "tags": [{"$map": {"$fn": "x", "note": 1}}]
+    }
+}
+---
+{2: {0: "users", 2: {#8: {#16: "adults", #17: "[0].name"}, #6: [{#9: "x", #18: 1}]}}}
+
 === operation [main] | set and update with computed values
 {
     "update": "users",
@@ -229,7 +240,18 @@
             }
         },
         "return_only": ["add"],
-        "limits": {"max_queries": 20}
+        "limits": {
+            "max_queries": 20,
+            "max_dependency_depth": 5,
+            "max_execution_time_secs": 6,
+            "max_result_size": 7000,
+            "max_nesting_depth": 2,
+            "max_iterations": 9,
+            "max_total_queries": 21,
+            "max_total_work": 22,
+            "max_page_size": 23,
+            "max_offset": 24
+        }
     }
 }
 ---
@@ -256,7 +278,7 @@
       },
       8: false,
       9: [1],
-      10: {0: 20, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000},
+      10: {0: 20, 1: 5, 2: 6, 3: 7000, 4: 2, 5: 9, 6: 21, 7: 22, 8: 23, 9: 24},
       13: [["main", h'07070707070707070707070707070707']]
     }
   }
@@ -271,7 +293,8 @@
         "id": "setup",
         "queries": {
             "all": {"from": "users"}
-        }
+        },
+        "limits": {"max_queries": 20}
     }
 }
 ---
@@ -284,7 +307,7 @@
       2: false,
       7: {0: {0: {0: {0: "users", 1: {0: [0], 1: false}}}, 1: true}},
       8: false,
-      10: {0: 50, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000},
+      10: {0: 20, 1: 10, 2: 30, 3: 10485760, 4: 4, 5: 1000, 6: 10000, 7: 1000000, 8: 100000, 9: 1000000},
       13: [["main", h'07070707070707070707070707070707']]
     }
   }

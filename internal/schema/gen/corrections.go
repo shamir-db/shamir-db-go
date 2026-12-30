@@ -20,6 +20,11 @@ type correction struct {
 	// touched are the types a line has named.
 	touched  map[string]bool
 	replaced map[string]*typeLine
+	// decided are the types, variants and members that a line has written anew, retired
+	// the owners of members that are gone: both answer a `wire_shape` there.
+	decided, retired map[string]bool
+	// spared are reserved numbers that the codec treats like unknown ones.
+	spared   map[string][]uint64
 	includes [][2]string
 	// current is the enum whose variants follow.
 	current *typeLine
@@ -28,7 +33,14 @@ type correction struct {
 
 // correct applies the lines of corrections.txt; see the head of that file.
 func (types *typeSet) correct(text string) error {
-	run := correction{types: types, touched: map[string]bool{}, replaced: map[string]*typeLine{}}
+	run := correction{
+		types:    types,
+		touched:  map[string]bool{},
+		replaced: map[string]*typeLine{},
+		decided:  map[string]bool{},
+		retired:  map[string]bool{},
+		spared:   map[string][]uint64{},
+	}
 	for index, line := range strings.Split(text, "\n") {
 		if err := run.line(strings.TrimSuffix(line, "\r")); err != nil {
 			return fmt.Errorf("corrections.txt:%d: %q: %w", index+1, line, err)
@@ -59,6 +71,8 @@ func (run *correction) line(line string) error {
 		return run.member(verb, rest)
 	case "drop", "retire":
 		return run.remove(verb, rest)
+	case "spare":
+		return run.spare(rest)
 	case "flatten":
 		return run.flatten(rest)
 	case "form":
@@ -132,6 +146,7 @@ func (run *correction) member(verb, rest string) error {
 	default:
 		(*members)[at] = member
 	}
+	run.decided[fmt.Sprintf("%s %d", name, member.number)] = true
 	slices.SortFunc(*members, byNumber)
 	return nil
 }
@@ -147,6 +162,7 @@ func (run *correction) remove(verb, rest string) error {
 		return err
 	}
 	at := indexOf(*members, number)
+	run.retired[name], run.decided[name+" "+text] = true, true
 	if verb == "drop" {
 		if at < 0 {
 			return errNoChange
@@ -161,6 +177,28 @@ func (run *correction) remove(verb, rest string) error {
 	}
 	*members = append(*members, retired)
 	slices.SortFunc(*members, byNumber)
+	return nil
+}
+
+// spare decides about reserved numbers of a struct.
+func (run *correction) spare(rest string) error {
+	words := strings.Fields(rest)
+	if len(words) < 2 {
+		return errors.New("expected a type and its numbers")
+	}
+	if _, err := run.typeNamed(words[0]); err != nil {
+		return err
+	}
+	for _, text := range words[1:] {
+		number, err := strconv.ParseUint(text, 10, 64)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(run.types.reserved[words[0]], number) {
+			return fmt.Errorf("the dictionary does not reserve %d", number)
+		}
+		run.spared[words[0]] = append(run.spared[words[0]], number)
+	}
 	return nil
 }
 
@@ -215,6 +253,7 @@ func (run *correction) variant(rest string) error {
 	if err != nil {
 		return err
 	}
+	run.decided[name+"::"+variant.name] = true
 	for index, known := range line.variants {
 		if known.number != variant.number {
 			continue
@@ -274,7 +313,7 @@ func (run *correction) describe(rest string) error {
 	if run.touched[line.name] {
 		return errors.New("an earlier line has named the type")
 	}
-	run.touched[line.name] = true
+	run.touched[line.name], run.decided[line.name] = true, true
 	if known := run.types.byName[line.name]; known != nil {
 		run.replaced[line.name] = known
 	}
@@ -291,6 +330,7 @@ func (run *correction) whole(verb string, names []string) error {
 			return fmt.Errorf("an earlier line has named %s", name)
 		}
 		run.touched[name] = true
+		run.decided[name] = verb != "plain"
 		if verb == "rule" {
 			run.types.byName[name] = &typeLine{kind: "rule", name: name}
 			continue
@@ -330,6 +370,49 @@ func (run *correction) finish() error {
 	for _, name := range run.types.handWritten {
 		if !run.touched[name] {
 			return fmt.Errorf("%s has a hand-written codec: say in corrections.txt what it does", name)
+		}
+	}
+	if err := run.checkReserved(); err != nil {
+		return err
+	}
+	return run.checkShapes()
+}
+
+// checkReserved: a number that was given up is not used again, and somebody has said
+// whether the codec still knows the member that had it.
+func (run *correction) checkReserved() error {
+	for _, name := range slices.Sorted(maps.Keys(run.types.reserved)) {
+		line := run.types.byName[name]
+		if line == nil || line.kind == "rule" {
+			continue
+		}
+		for _, number := range run.types.reserved[name] {
+			if slices.ContainsFunc(line.variants, func(variant variantLine) bool { return variant.number == number }) {
+				return fmt.Errorf("%s: variant %d is reserved and used", name, number)
+			}
+			if line.kind == "enum" {
+				continue
+			}
+			at := indexOf(line.members, number)
+			switch {
+			case at >= 0 && line.members[at].typ != tombstone:
+				return fmt.Errorf("%s: member %d is reserved and used", name, number)
+			case at < 0 && !slices.Contains(run.spared[name], number):
+				return fmt.Errorf("%s: member %d is reserved: say `retire` or `spare` in corrections.txt", name, number)
+			}
+		}
+	}
+	return nil
+}
+
+// checkShapes: a `wire_shape` changes what is written in a way that only a correction
+// can say, until the generator reads these words itself.
+func (run *correction) checkShapes() error {
+	for _, place := range slices.Sorted(maps.Keys(run.types.shapes)) {
+		owner, _, isMember := strings.Cut(place, " ")
+		typeName, _, _ := strings.Cut(owner, "::")
+		if !run.decided[place] && !run.decided[owner] && !run.decided[typeName] && (isMember || !run.retired[owner]) {
+			return fmt.Errorf("%s has the wire shape %s, which no line of corrections.txt decides", place, run.types.shapes[place])
 		}
 	}
 	return nil

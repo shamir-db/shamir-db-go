@@ -9,6 +9,9 @@
   server's wire dictionary.
 - Internal lowering of named requests, from JSON text or Go values.
 - `value.Object`, an object whose members have an order.
+- `value.Reflected` and `value.Computed` for the two values of a document that only the
+  server makes.
+- `value.ToWire` writes a `big.Int` that fits into 64 bits as that integer.
 - Login with a password and with a key, reconnect and signed requests, internal
   and without a network. First dependencies: `golang.org/x/crypto` for Argon2id
   and `golang.org/x/text` for the normal form of account names.

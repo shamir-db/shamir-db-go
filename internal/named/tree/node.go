@@ -185,12 +185,19 @@ func (m Members) Len() int {
 	return count
 }
 
-// First is the member that the object was made with first; it tells objects apart.
-func (m Members) First() *value.Member {
+// Identity tells an object of a tree from every other one. Two Go objects may share
+// their first members, so the length belongs to it.
+type Identity struct {
+	first *value.Member
+	count int
+}
+
+// Identity gives that of the object the members are of, whatever is hidden.
+func (m Members) Identity() Identity {
 	if len(m.entries) == 0 {
-		return nil
+		return Identity{}
 	}
-	return &m.entries[0]
+	return Identity{first: &m.entries[0], count: len(m.entries)}
 }
 
 // Get finds a member of an object; anything else has none.

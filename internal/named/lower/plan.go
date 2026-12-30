@@ -18,6 +18,7 @@ type plan struct {
 
 	root, body, queryEntry, operations                          *schema.Type
 	numberType, selectedType, filters, filterExpr, cond, events *schema.Type
+	expressionType                                              *schema.Type
 	complexCall                                                 *schema.Variant
 	// batchID is the type of the id of a batch.
 	batchID *schema.Ref
@@ -49,6 +50,7 @@ func valueFuncs() map[string]valueFunc {
 		"RecordIdText":    (*walk).recordID,
 		"NumDto":          (*walk).number,
 		"SelectExprValue": (*walk).selectedValue,
+		"SelectExpr":      (*walk).selectExpr,
 	}
 }
 
@@ -89,8 +91,9 @@ func newPlan(tables *schema.Tables) (*plan, error) {
 		cond:       find.Type("Cond"),
 		events:     find.Type("ReactiveEventField"),
 
-		numberType:   find.Type("NumDto"),
-		selectedType: find.Type("SelectExprValue"),
+		numberType:     find.Type("NumDto"),
+		selectedType:   find.Type("SelectExprValue"),
+		expressionType: find.Type("SelectExpr"),
 
 		complexCall: find.Type("FnCall").Variant("Complex"),
 		num:         readNumbers(find),

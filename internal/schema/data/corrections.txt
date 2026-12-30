@@ -6,6 +6,7 @@
 #   add OWNER MEMBER       a member the dictionary lacks
 #   drop OWNER NUMBER      a member that is not on the wire
 #   retire OWNER NUMBER    a member that is refused, in a request and in a reply
+#   spare TYPE NUMBERS     reserved numbers that the codec treats like unknown ones
 #   flatten OWNER FROM N   the members of FROM, numbered from N on
 #   form ENUM FORM         how a named request tells the variants apart
 #   variant ENUM LINE      one variant, in place of the one of that number
@@ -18,7 +19,8 @@
 #
 # OWNER is a type or Enum::variant; MEMBER, LINE and FLAG are those of tables.txt.
 # The generator fails for a line that changes nothing, for a line whose target is
-# gone, and for a hand-written type of the dictionary that no line names.
+# gone, for a hand-written type of the dictionary that no line names, and for a
+# `reserved` number or a `wire_shape` of the dictionary that no line decides about.
 
 : the codec has the scope table (wire/db_message.rs, ops/batch/req/batch_request.rs)
 add DbRequest::create_cursor 4 scopes Scopes
@@ -416,8 +418,25 @@ type envelope ResponseEnvelope 1 | Option<u32> | Bin
 type envelope ErrorEnvelope 2 | Option<u32> | String
 type envelope PushEnvelope 3 | SubscriptionPush
 
+: left out it would do more than was meant, and both clients always write it: no group, every session of the user (NAMED_FORM.md 1.3 of shamir-query-named)
+set DbRequest::kick_sessions 1 session Option<u64> required
+set ChgrpOp 1 group Option<u64> required
+
+: what a newer server adds to an event is ignored by a peer (docs/guide-docs/client-server-protocol-spec/WIRE_BODY_CODEC.md)
+mark lenient ReplicatedEvent ReplicatedRecordChange
+
+: how many entries the decoder takes, and which output slots a clause sees (wire/preflight/numeric_caps.rs, read/core/read_query.rs)
+mark check BatchRequest Queries SubBatchOp ReadQuery
+
+: names that a dictionary takes, and how many at once (admin/types/ddl/interner_ops.rs)
+mark check InternerTouchOp
+
+: the former members `flush_*`; the codec has forgotten them (admin/types/db/buffer_config.rs)
+spare BufferConfigDto 3 4
+spare BufferConfigPatch 3 4
+
 : hand-written codecs that write what the dictionary says (ops/batch/ops, read/clause, admin/types)
-plain BatchOp ReadQuery Filter SelectExpr SelectExprValue OrderBy RefStep OpSlot BindingSlot OutputSlot
+plain BatchOp Filter SelectExpr SelectExprValue OrderBy RefStep OpSlot BindingSlot OutputSlot
 plain DeleteOp SubscriptionData SeedStatusRow SecretString ResetShapeStatsReq DurabilityOverride
 
 : never on the wire, or only as another type (admin/types/db/schema_ops.rs, read/core/field_path.rs, ops/write/write_result.rs)
