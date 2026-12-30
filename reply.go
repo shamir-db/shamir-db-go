@@ -308,17 +308,7 @@ func (common reading) result(alias string, members map[string]any, op *named.Ope
 		record, _ := item.(map[string]any)
 		r.Corrupt = append(r.Corrupt, CorruptRecord{Table: text(record["table"]), ID: recordID(text(record["id"]))})
 	}
-	switch state := members["ddl_status"].(type) {
-	case string:
-		r.State = state
-	case map[string]any:
-		for name, inner := range state {
-			r.State = name
-			if about, ok := inner.(map[string]any); ok && about["fault"] != nil {
-				r.StateFault, _ = about["fault"].(map[string]any)
-			}
-		}
-	}
+	r.State, r.StateFault = indexState(members["ddl_status"])
 	return r
 }
 

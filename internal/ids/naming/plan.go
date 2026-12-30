@@ -44,6 +44,10 @@ func NewPlan(request *named.Request, repos []string) *Plan {
 	}
 }
 
+// PlanOf makes the plan of a request that is no batch and names no field. The session layer
+// writes such requests itself, so there is only the name of the request, `add_auth_key`.
+func PlanOf(op string) *Plan { return &Plan{effects: outcome.OfOp(op)} }
+
 func idOf(node any) any {
 	view, err := tree.Look(node, nil)
 	switch {
@@ -286,6 +290,16 @@ func faultOfCode(t *tables, code uint64) *wire.FaultError {
 		return fault
 	}
 	return &wire.FaultError{Code: code, Label: "unknown_fault", Unknown: true, WriteOutcomeUnknown: true}
+}
+
+// CodeOf is the word for the code of a fault that stands inside of an answer: there the named
+// form keeps its number.
+func CodeOf(number uint64) string {
+	t, err := load()
+	if err != nil {
+		return ""
+	}
+	return faultOfCode(t, number).Label
 }
 
 // Form says what Named makes.

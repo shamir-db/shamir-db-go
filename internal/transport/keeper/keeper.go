@@ -252,6 +252,40 @@ func (k *Keeper) SetCredentials(with link.Credentials) error {
 	return nil
 }
 
+// Try asks the server whether it takes these credentials: it logs in with them over a
+// connection of its own and ends that session at once. The link at work and the credentials of
+// the keeper stay. Refused tells whether an error is the answer; the server counts it like
+// every wrong password.
+func (k *Keeper) Try(ctx context.Context, with link.Credentials) error {
+	k.mu.Lock()
+	if k.closed {
+		k.mu.Unlock()
+		return link.ErrClosed
+	}
+	k.work.Add(1)
+	k.mu.Unlock()
+	defer k.work.Done()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(k.ctx, cancel)
+	defer stop()
+	if err := k.config.Pace.wait(ctx, k.config.Now(), k.config.Sleep); err != nil {
+		return err
+	}
+	l, err := link.Open(ctx, k.config.Link, with)
+	if err != nil {
+		return err
+	}
+	soon, end := context.WithTimeout(context.Background(), k.config.LogOut)
+	defer end()
+	_ = l.LogOut(soon)
+	return nil
+}
+
+// Refused reports whether the server has looked at a password and refused it. Any other error
+// says nothing about the password.
+func Refused(err error) bool { return spent(err) && !healing(err) }
+
 func (k *Keeper) credentials() (with link.Credentials, version uint64) {
 	k.mu.Lock()
 	defer k.mu.Unlock()

@@ -47,6 +47,10 @@ const (
 	// says so by closing the connection. Without TLS a server that breaks off at this moment
 	// looks the same.
 	ErrLoginRefused Code = "login_refused"
+	// ErrInvalidPassword: the new password is too weak. It needs 12 characters at least and
+	// 1024 at most, and is neither only white space nor one character repeated. The server
+	// never sees it, so only the client can tell.
+	ErrInvalidPassword Code = "invalid_password"
 	// ErrUnknownServer: there is no pin of the server yet. ErrPinRotated: the server has
 	// another key than that of the pin, which has signed the change; TrustRotation follows
 	// it. ErrPinMismatch: it is another server, or somebody in its place. Error.ServerPin has
@@ -63,6 +67,9 @@ const (
 	ErrSlowReader Code = "slow_consumer"
 	// ErrSubscriptionEnded: the server has ended a subscription and gives no reason.
 	ErrSubscriptionEnded Code = "subscription_ended"
+	// ErrJobFailed: a job of the server that was waited for has ended, and not well, or
+	// nothing moves it any more.
+	ErrJobFailed Code = "job_failed"
 )
 
 // Codes of the server that programs ask for most.
@@ -93,6 +100,7 @@ const (
 	ErrCursorNotFound       Code = "cursor_not_found"
 	ErrCursorExpired        Code = "cursor_expired"
 	ErrSessionExpired       Code = "session_expired"
+	ErrResyncRequired       Code = "resync_required"
 
 	// ErrTransactionRollbackOnly: a batch of the transaction was refused or has no answer, so
 	// only Tx.Rollback is left.

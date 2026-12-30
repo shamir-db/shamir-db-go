@@ -64,6 +64,8 @@ type request struct {
 	reply chan reply
 	// place is where it stands, slots or kept.
 	place chan struct{}
+	// ends, if it is set, looks at the reply: whether it has ended the session.
+	ends func(reply []byte) bool
 }
 
 type reply struct {
@@ -106,6 +108,9 @@ const CodeClosed = "closed"
 
 // ErrClosed says that this program has closed the link.
 var ErrClosed error = fault.New(fault.Local, CodeClosed, "", "the connection was closed by this program")
+
+// errEnded is why a link takes no more requests after DoEnding. Another session helps.
+var errEnded error = fault.New(fault.Refused, fault.CodePrimaryLogin, "request", "a request of this program has ended the session, and the next one opens another")
 
 func start(c Config, ch channel.Channel, session *login.Session, resumed bool) *Link {
 	l := &Link{
@@ -171,23 +176,37 @@ func (l *Link) Err() error {
 // reply comes or the link ends: when the server answers none of them, a link full
 // of such requests takes no other, and only Close helps.
 func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
-	return l.do(ctx, l.slots, body, nil)
+	return l.do(ctx, l.slots, body, hearing{})
+}
+
+// hearing is what a request does with its reply beside handing it to its caller.
+type hearing struct {
+	late func(reply []byte)
+	ends func(reply []byte) bool
 }
 
 // DoLate is Do for a request whose reply matters also when nobody waits for it any more:
 // late gets it then, on a goroutine of its own, unless the link has ended before. late must
 // not call Close, LogOut or EndSession of l.
 func (l *Link) DoLate(ctx context.Context, body []byte, late func(reply []byte)) ([]byte, error) {
-	return l.do(ctx, l.slots, body, late)
+	return l.do(ctx, l.slots, body, hearing{late: late})
+}
+
+// DoEnding is Do for a request that may end the session. ends looks at the reply, also when
+// nobody waits for it any more, and when it says so the link takes no more requests, before
+// the caller hears of it: the server does not read them. Those that it has taken are still
+// answered. ends runs on the goroutine that reads the connection, see Config.Push.
+func (l *Link) DoEnding(ctx context.Context, body []byte, ends func(reply []byte) bool) ([]byte, error) {
+	return l.do(ctx, l.slots, body, hearing{ends: ends})
 }
 
 // Ping is Do for a request that the server answers at once. It has a place of its own, so
 // only a ping without an answer keeps it waiting.
 func (l *Link) Ping(ctx context.Context, body []byte) ([]byte, error) {
-	return l.do(ctx, l.kept, body, nil)
+	return l.do(ctx, l.kept, body, hearing{})
 }
 
-func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, late func(reply []byte)) ([]byte, error) {
+func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, heard hearing) ([]byte, error) {
 	given := false
 	defer func() {
 		if !given {
@@ -204,7 +223,7 @@ func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, late fu
 	case <-ctx.Done():
 		return nil, notApplied(canceled(ctx.Err()))
 	}
-	r, err := l.register(body, place)
+	r, err := l.register(body, place, heard.ends)
 	if err != nil {
 		<-place
 		return nil, notApplied(err)
@@ -230,8 +249,8 @@ func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, late fu
 		return got.body, got.err
 	default:
 	}
-	if late != nil {
-		l.hearLate(r, late)
+	if heard.late != nil {
+		l.hearLate(r, heard.late)
 	}
 	return nil, &RequestError{Outcome: Unknown, Err: canceled(ctx.Err())}
 }
@@ -251,7 +270,7 @@ func (l *Link) hearLate(r *request, late func(reply []byte)) {
 }
 
 // register gives the request a number that no other one has.
-func (l *Link) register(body []byte, place chan struct{}) (*request, error) {
+func (l *Link) register(body []byte, place chan struct{}, ends func(reply []byte) bool) (*request, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.err != nil {
@@ -263,7 +282,7 @@ func (l *Link) register(body []byte, place chan struct{}) (*request, error) {
 			break
 		}
 	}
-	r := &request{id: l.lastID, body: body, reply: make(chan reply, 1), place: place}
+	r := &request{id: l.lastID, body: body, reply: make(chan reply, 1), place: place, ends: ends}
 	l.waiting[r.id] = r
 	return r, nil
 }
@@ -312,7 +331,7 @@ func (l *Link) EndSession() {
 func (l *Link) LogOut(ctx context.Context) error {
 	body, err := frame.LogoutRequest()
 	if err == nil {
-		_, err = l.do(ctx, l.kept, body, nil)
+		_, err = l.do(ctx, l.kept, body, hearing{})
 	}
 	l.EndSession()
 	return err
@@ -424,6 +443,9 @@ func (l *Link) handle(payload []byte) error {
 	}
 	if got.Refusal == nil {
 		l.lastAccepted.Store(l.lastRead.Load())
+		if r.ends != nil && r.ends(got.Response.Body) {
+			l.retire(errEnded)
+		}
 		r.reply <- reply{body: got.Response.Body}
 		return nil
 	}

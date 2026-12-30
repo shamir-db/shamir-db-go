@@ -75,11 +75,23 @@ that comes when nobody waits for it any more may have opened something on the se
 carrier ends it then (`exchange.DoLate`, `Exchange.Subscribe`). The events of a subscription
 are named by `naming.Pushes`, the plan of the request that has made it.
 
+The change of the password (`account.go`) has secrets in its two requests, so the session
+layer writes them for one link and `Client.tell` sends them there; no request with a password
+becomes text or passes `Client.Do`. A request that ends its own session, this one or a logout,
+goes by `Exchange.DoEnding`: the server reads nothing after it, so the link takes no further
+request once the reply has come. `Exchange.Try` makes a login beside the session, only to learn
+whether a password is in effect. The server tells no client when a long job has ended;
+everything that waits for one goes through `shamir.Wait` (`wait.go`), and so does the runner of
+the migrations (`migration/up.go`), which decides after each question to the journal what comes
+next and trusts no answer to an `Apply` alone.
+
 `tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json`,
 read from the contract copy when that has the file and from `testdata` until then. Another
 answer of the server needs a row there, and a type in package `receipt` with a field for
-each of its members. The tests of `tests/transport/client` run the client against a server
-within the test; what only a real server can show is in `tests/live`.
+each of its members. The tests of `tests/transport/client`, and those of the account, of the
+waiting and of the migrations beside their code, run the client against a server within the
+test (`tests/transport/peer`): `peer.Tree` reads a request and `peer.Numeric` writes a reply by
+the names of the wire tables. What only a real server can show is in `tests/live`.
 
 ## Builders of requests
 

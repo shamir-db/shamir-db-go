@@ -40,11 +40,14 @@ type Server struct {
 	// needs the same one here: every challenge has a time.
 	Now func() time.Time
 
-	key     ed25519.PrivateKey
-	account *crypto.PasswordKeys
-	user    *credential.Ed25519
+	key  ed25519.PrivateKey
+	user *credential.Ed25519
 
 	mu sync.Mutex
+	// known is what the server keeps of the password.
+	known verifier
+	// revoked: the login key was ended by a change of the password.
+	revoked bool
 	// previous has signed key, if the server has changed its key in the proper way.
 	previous ed25519.PrivateKey
 	drop     int
@@ -61,6 +64,83 @@ type Server struct {
 type holder struct {
 	mac crypto.Secret
 	key [32]byte
+}
+
+// verifier is what the server keeps of a password.
+type verifier struct {
+	salt           [crypto.SaltBytes]byte
+	stored, server []byte
+}
+
+// recover gives the client key of a proof over message, when it was made with the password.
+func (v verifier) recover(message, proof []byte) (key []byte, isRight bool) {
+	mask := crypto.HMAC(v.stored, message)
+	if len(proof) != len(mask) {
+		return nil, false
+	}
+	for i := range mask {
+		mask[i] ^= proof[i]
+	}
+	sum := crypto.SHA256(mask[:])
+	return mask[:], bytes.Equal(sum[:], v.stored)
+}
+
+func (s *Server) keeps() verifier {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.known
+}
+
+func (s *Server) isRevoked() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revoked
+}
+
+// Numbers of what a change of the password sends and gets.
+const (
+	replyPasswordChallenge = 20
+
+	proofOfOld, newSalt, newStored, newServer, activeKeys = 0, 1, 2, 3, 4
+
+	revokeAll = 1
+)
+
+// PasswordChallenge begins a change of the password and gives the reply to it.
+func (s *Session) PasswordChallenge(clientNonce []byte) any {
+	known, nonce := s.server.keeps(), random32()
+	s.changing = append(bytes.Clone(clientNonce), nonce[:]...)
+	return Tree(replyPasswordChallenge, Tree(0, nonce[:], 1, known.salt[:], 2, int(kdf.MemoryKB), 3, int(kdf.Time),
+		4, int(kdf.Parallelism), 5, int(kdf.Version)))
+}
+
+// ChangePassword takes the new password that is in secrets, when the proof of the old one is
+// right. Then it ends the session. What the proof covers is written after AUTH_PROTOCOL.md
+// of the server, not with the code under test.
+func (s *Session) ChangePassword(secrets any) (changed bool) {
+	known := s.server.keeps()
+	message := append([]byte("SHAMIR-CHGPW-v1"), 0, byte(len(Account)))
+	message = append(message, Account...)
+	message = append(message, s.Identity()...)
+	message = append(message, s.changing...)
+	message = append(message, known.salt[:]...)
+	message = kdf.Append(message)
+	message = append(message, byte(s.Binding.Transport), byte(s.Binding.Mode))
+	message = append(message, s.Binding.Exporter.Bytes()...)
+	bytesOf := func(number int) []byte {
+		member, _ := Member(secrets, number).([]byte)
+		return member
+	}
+	if _, isRight := known.recover(message, bytesOf(proofOfOld)); !isRight || len(bytesOf(newSalt)) != crypto.SaltBytes {
+		return false
+	}
+	s.server.mu.Lock()
+	defer s.server.mu.Unlock()
+	s.server.known = verifier{salt: [crypto.SaltBytes]byte(bytesOf(newSalt)), stored: bytesOf(newStored), server: bytesOf(newServer)}
+	s.server.revoked = s.server.revoked || Member(secrets, activeKeys) == any(uint64(revokeAll))
+	s.server.grant = nil
+	s.server.events = append(s.server.events, "password changed")
+	return true
 }
 
 var salt = [crypto.SaltBytes]byte{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
@@ -83,7 +163,7 @@ func NewServer(t testing.TB) *Server {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{account: keys, user: user}
+	s := &Server{user: user, known: verifier{salt: salt, stored: keys.Stored.Bytes(), server: keys.Server.Bytes()}}
 	s.ReplaceKey(t)
 	return s
 }
@@ -213,9 +293,9 @@ func (s *Server) ForgetSession() {
 	s.grant = nil
 }
 
-// Events are what happened so far: away, another program, silent, logout, and
-// password, key and reconnect, the last three with " refused" behind them where the
-// login came to nothing, and password with " dropped".
+// Events are what happened so far: away, another program, silent, logout, password
+// changed, and password, key and reconnect, the last three with " refused" behind them
+// where the login came to nothing, and password with " dropped".
 func (s *Server) Events() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -404,8 +484,9 @@ func (s *Server) keys() (ed25519.PrivateKey, [32]byte) {
 
 func (s *Server) password(c *Conn, items []any) (*Session, error) {
 	key, public := s.keys()
+	known := s.keeps()
 	nonce := [32]byte(items[1].([]byte))
-	challenge := frame.Challenge{Salt: salt, KDF: kdf, ServerNonce: random32(), ServerKey: public}
+	challenge := frame.Challenge{Salt: known.salt, KDF: kdf, ServerNonce: random32(), ServerKey: public}
 	signature := ed25519.Sign(key, identity.ChallengeTranscript(challenge, nonce, c.Binding))
 	chain := []byte{}
 	previous, change := s.rotation(public)
@@ -415,7 +496,7 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 			return nil, err
 		}
 	}
-	if err := send(c, salt[:], uint64(kdf.MemoryKB), uint64(kdf.Time), uint64(kdf.Parallelism), uint64(kdf.Version),
+	if err := send(c, known.salt[:], uint64(kdf.MemoryKB), uint64(kdf.Time), uint64(kdf.Parallelism), uint64(kdf.Version),
 		challenge.ServerNonce[:], public[:], signature, chain); err != nil {
 		return nil, err
 	}
@@ -427,11 +508,12 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 		return nil, errDropped
 	}
 	message := identity.AuthMessage(items[0].(string), challenge, nonce, c.Binding, frame.LoginVersion)
-	if want := s.account.Proof(message); items[0] != Account || !bytes.Equal(answer[0].([]byte), want[:]) {
+	client, isRight := known.recover(message, answer[0].([]byte))
+	if items[0] != Account || !isRight {
 		return nil, errors.New("wrong account or password")
 	}
 	ok := frame.AuthOK{ServerKey: public, SessionID: random32(), ExpiresAtNS: s.deadline()}
-	mac := crypto.HMAC(s.account.Server.Bytes(), message)
+	mac := crypto.HMAC(known.server, message)
 	transcript := identity.FinalTranscript(ok, message, c.Binding)
 	var hint any
 	if change != nil {
@@ -449,7 +531,7 @@ func (s *Server) password(c *Conn, items []any) (*Session, error) {
 	if answer, err = receive(c); err != nil {
 		return nil, err
 	}
-	session, err := login.ActivationKey(s.account.Client, message)
+	session, err := login.ActivationKey(crypto.NewSecret(client), message)
 	if err != nil {
 		return nil, err
 	}
@@ -483,7 +565,7 @@ func (s *Server) keyLogin(c *Conn, items []any) (*Session, error) {
 		return nil, err
 	}
 	user := s.user.PublicKey()
-	if hello.Account != Account || hello.KeyID != KeyID || !ed25519.Verify(user[:], login.CredentialTranscript(hash), answer[2].([]byte)) {
+	if hello.Account != Account || hello.KeyID != KeyID || s.isRevoked() || !ed25519.Verify(user[:], login.CredentialTranscript(hash), answer[2].([]byte)) {
 		return nil, errors.New("wrong account or key")
 	}
 	grant := s.open("key", nil, holder{key: hello.SessionKey}, randomSecret())

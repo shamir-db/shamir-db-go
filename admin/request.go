@@ -70,7 +70,8 @@ func StatusRequest() Request { return Request{newRequest("StatusRequest", "statu
 
 // DDLOpStatusRequest asks what has become of an operation on the indexes of a table, by the
 // id that RequestID gave it or that its reply had. It is for an operation whose reply was
-// lost, or that a restart of the server has interrupted.
+// lost, or that a restart of the server has interrupted. Client.WaitIndexChange asks it until
+// the operation has ended.
 func DDLOpStatusRequest(db, repo, table string, id value.RecordID) Request {
 	made := newRequest("DDLOpStatusRequest", "get_ddl_op_status", "db", "repo", "table", "op_id")
 	made = made.Put("db", draft.Name(db, "a database"), "db").Put("repo", draft.Name(repo, "a repository"), "repo").
@@ -84,6 +85,10 @@ func DDLOpStatusRequest(db, repo, table string, id value.RecordID) Request {
 // CreateScramUserRequest makes a user that logs in with a password, for a superuser. It
 // needs Confirm. What the roles are is said at CreateUserOp.Roles. CreateUser does the same
 // as an operation of a batch.
+//
+// The password goes to the server, encrypted like every request that leaves the host; the
+// server keeps only what it needs to check it, and has no request without it. A user who
+// wants one that nobody else knows changes it with Client.ChangePassword.
 func CreateScramUserRequest(name, password string, roles ...string) Request {
 	made := newRequest("CreateScramUserRequest", "create_scram_user", "name", "password", "roles", "hmac")
 	made = made.Named("name", name, "a user").Put("password", secret(password), "password")
@@ -114,23 +119,28 @@ func rightRequest(call, op, user string, on bool) Request {
 	return Request{newRequest(call, op, "user", "on", "hmac").Named("user", user, "a user").Set("on", on)}
 }
 
-// LogoutRequest ends this session. The server closes the connection.
+// LogoutRequest ends this session with its transactions, cursors and subscriptions. The next
+// request of the client opens another one, so at the end of a program it is Client.Close that
+// is needed.
 func LogoutRequest() Request {
 	return Request{newRequest("LogoutRequest", "logout", "other_sessions").Set("other_sessions", false)}
 }
 
-// LogoutEverywhereRequest ends this session and every other one of the same user.
+// LogoutEverywhereRequest ends this session and every other one of the same user. Programs that
+// still have the right credentials log in again: change the password or revoke the key to keep
+// them out.
 func LogoutEverywhereRequest() Request {
 	return Request{newRequest("LogoutEverywhereRequest", "logout", "other_sessions").Set("other_sessions", true)}
 }
 
-// KickSessionRequest ends one session of a user, by the handle that ListActivity shows. It
-// needs Confirm.
+// KickSessionRequest ends one session of a user, by the number that ListActivity shows:
+// receipt.Activity.Session. It is for a superuser and needs Confirm.
 func KickSessionRequest(user string, session uint64) Request {
 	return kick("KickSessionRequest", user, session)
 }
 
-// KickAllSessionsRequest ends every session of a user. It needs Confirm.
+// KickAllSessionsRequest ends every session of a user, see LogoutEverywhereRequest. It is for a
+// superuser and needs Confirm.
 func KickAllSessionsRequest(user string) Request { return kick("KickAllSessionsRequest", user, nil) }
 
 func kick(call, user string, session any) Request {
@@ -172,8 +182,8 @@ const (
 )
 
 // BeginAuthKeyEnrollmentRequest begins to give a user a login key: the reply is a challenge
-// that the new key signs. The label is for people. The login must be fresh, see
-// ListAuthKeysRequest.
+// that the new key signs, and AddAuthKeyRequest ends it. Client.EnrollKey does both. The label
+// is for people. The login must be fresh, see ListAuthKeysRequest.
 func BeginAuthKeyEnrollmentRequest(key ed25519.PublicKey, label string, options ...KeyOption) Request {
 	made := keyRequest("BeginAuthKeyEnrollmentRequest", "begin_auth_key_enrollment", options, "algorithm", "public_key", "label")
 	part := form.Part{Tree: label, Err: form.Text(label)}
@@ -205,7 +215,8 @@ func AddAuthKeyRequest(challenge string, key ed25519.PublicKey, signature []byte
 }
 
 // RevokeAuthKeyRequest ends the use of a login key, by the id that ListAuthKeysRequest
-// shows. The login must be fresh, see there.
+// shows, and every session that was opened with it. The login must be fresh, see there. The
+// last way into an account stays: its only key is not revoked when it has no password.
 func RevokeAuthKeyRequest(id string, options ...KeyOption) Request {
 	made := keyRequest("RevokeAuthKeyRequest", "revoke_auth_key", options, "kid")
 	isPlain := func(char rune) bool {

@@ -1,8 +1,8 @@
 # ShamirDB client for Go
 
-Go client for [ShamirDB](https://github.com/shamir-db/shamir-db). Work in progress: requests,
-transactions, cursors, the journal and subscriptions work; the change of a password and the
-enrolment of login keys have no methods yet.
+Go client for [ShamirDB](https://github.com/shamir-db/shamir-db): requests, transactions,
+cursors, subscriptions, the journal, accounts with login keys, migrations and the waiting for
+long jobs. Work in progress: the public API may still change.
 
 ```go
 client, err := shamir.Open(ctx, "shamir+tcp://db.example.com:7331",
@@ -64,13 +64,58 @@ A subscription and a cursor end with an error when something of them may be miss
 example after a lost connection. The client does not begin them anew by itself; the error and
 `Position` say how a program goes on.
 
+The tables and indexes of a program are numbered migrations. `Up` stands at its start, in every
+copy of it: one of them applies what the database lacks, the others wait, and a migration that
+was interrupted is taken up again.
+
+```go
+var schema = migration.NewSet(
+	migration.New("users", 1, "the accounts",
+		ddl.CreateTable("users"),
+		ddl.CreateIndex("users", "by_email", ddl.Unique(query.Field("email")))),
+	migration.New("orders", 2, "", ddl.CreateTable("orders")),
+)
+
+if _, err := schema.Up(ctx, client, "app"); err != nil {
+	return err
+}
+```
+
+A new password, and a login key for a program that keeps no password:
+
+```go
+err = client.ChangePassword(ctx, old, fresh, shamir.KeepLoginKeys)
+
+signer, seed, err := shamir.GenerateSigner()
+if err != nil {
+	return err
+}
+key, err := client.EnrollKey(ctx, signer, "worker 7")
+if err != nil {
+	return err
+}
+// Keep seed, key.Account and key.ID. At the next start:
+signer, err = shamir.NewSigner(seed)
+client, err = shamir.Open(ctx, address, shamir.Key(account, id, signer), shamir.WithPinFile("pins.json"))
+```
+
+A job that takes the server longer than a request:
+
+```go
+started, err := shamir.Fetch[receipt.BackupStarted](ctx, client, "app", admin.StartBackup("/var/backups"))
+if err != nil {
+	return err
+}
+backup, err := client.WaitBackup(ctx, "app", started.Payload.ID)
+```
+
 | Package | Has |
 |---|---|
-| `shamir` | the client: login, requests, results, transactions, cursors, subscriptions, the journal, errors |
+| `shamir` | the client: login, requests, results, transactions, cursors, subscriptions, the journal, password and login keys, waiting for long jobs, errors |
 | `query` | builders of reads, filters, expressions, writes, calls, batches, cursors and subscriptions |
 | `ddl` | builders of databases, repositories, tables, indexes, schema rules, history, functions and validators |
 | `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys and sessions |
-| `migration` | builders of the migrations of an application, with their checksums |
+| `migration` | the migrations of an application: builders, checksums, and what applies them at the start of a program |
 | `receipt` | the answers of administrative operations as Go types |
 | `value` | record ids, exact decimals and other values that Go has no type for |
 

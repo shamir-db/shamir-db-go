@@ -34,11 +34,15 @@ type Client struct {
 	begun    uint64
 	// account is that of the session, for SetCredentials.
 	account string
+	// with is what the next login is made with.
+	with link.Credentials
 	// wipe clears the credentials.
 	wipe    []func()
 	cursors cursors
 
 	transactions transactions
+	// changing has room for one, who changes the password.
+	changing chan struct{}
 }
 
 // Open connects to a server and logs in. The address is one of
@@ -81,7 +85,10 @@ func Open(ctx context.Context, addr string, credentials Credentials, opts ...Opt
 		wipe()
 		return nil, failed(err, outcome.Effects{}, NotApplied)
 	}
-	c := &Client{limits: o.limits, account: account, wipe: []func(){wipe}, sessions: map[*link.Link]uint64{}}
+	c := &Client{
+		limits: o.limits, account: account, with: with, wipe: []func(){wipe}, sessions: map[*link.Link]uint64{},
+		changing: make(chan struct{}, 1),
+	}
 	c.names = dictionary.New(c.control)
 	if err = c.start(target.Endpoint, trust, with, o); err == nil {
 		_, err = c.exchange.Link(ctx)
@@ -175,8 +182,9 @@ func (c *Client) Close(ctx context.Context) error {
 	return failed(err, outcome.Effects{}, OutcomeUnknown)
 }
 
-// SetCredentials replaces the credentials for the next login, for example after a change of
-// the password. The session at work goes on. The account stays the same.
+// SetCredentials replaces the credentials for the next login, for example with those of a
+// login key (LoginKey.Credentials), or after somebody else has changed the password. The
+// session at work goes on. The account stays the same. ChangePassword needs no such call.
 func (c *Client) SetCredentials(credentials Credentials) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -193,6 +201,7 @@ func (c *Client) SetCredentials(credentials Credentials) error {
 	}
 	// The former ones may be at work in a login, so they are wiped at the end.
 	c.wipe = append(c.wipe, wipe)
+	c.with = with
 	return nil
 }
 

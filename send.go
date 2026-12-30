@@ -46,6 +46,9 @@ func (c *Client) run(ctx context.Context, request *named.Request, form naming.Fo
 		return answer{}, err
 	}
 	return c.runBy(ctx, request, form, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
+		if endsOwnSession(request, s.link) {
+			return c.exchange.DoEnding(ctx, s.link, body, func(reply []byte) bool { return s.isAnswered(reply, "sessions_ended") })
+		}
 		return c.exchange.Do(ctx, s.link, body)
 	})
 }

@@ -1,15 +1,26 @@
-// Package migration builds the migrations of an application: numbered changes of its
-// tables, indexes, rules, functions and validators that ship with the program.
+// Package migration has the migrations of an application: numbered changes of its tables,
+// indexes, rules, functions and validators that ship with the program.
 //
 //	first := migration.New("users", 1, "accounts of the shop",
 //		ddl.CreateTable("users"),
 //		ddl.CreateIndex("users", "by_email", ddl.Hash(query.Field("email"))),
 //	)
 //
-// The database keeps a journal of what was applied. Plan and Apply say from which state
-// they start, and the server refuses them when the journal says otherwise. So a program
-// asks for the Status first, applies one migration, and asks again. What it does when a
-// reply was lost is said at Apply.
+// A program has all of them in one Set and applies what its database lacks at every start:
+//
+//	var schema = migration.NewSet(first, second)
+//
+//	_, err := schema.Up(ctx, client, "shop")
+//
+// Set.Up waits for other programs that do the same, takes up what was interrupted, and finds
+// out what has become of a migration whose answer was lost. Set.Status and Set.Plan tell what
+// it would do.
+//
+// The database keeps a journal of what was applied. The operations Status, Plan and Apply are
+// for a program that wants to do it by itself: Plan and Apply say from which state they start,
+// and the server refuses them when the journal says otherwise. So such a program asks for the
+// Status first, applies one migration, and asks again. What it does when a reply was lost is
+// said at Apply.
 //
 // # A migration does not change
 //
