@@ -35,7 +35,8 @@ The CI job `live` builds the server on Linux and Windows from the commit that
 `testdata/contract/manifest.json` records, keeps the program by that commit, and
 fails when a live test is skipped or does not run. A manual run of the workflow
 takes another commit in `server_commit`: so a change of the server is tried
-against this client before it is merged.
+against this client before it is merged. The gate of such a run fails, whatever
+its tests say, because it says nothing about the contract of the commit.
 
 ## Repository layout
 

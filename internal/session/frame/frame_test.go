@@ -451,6 +451,13 @@ func TestPromisesTakeNoMemory(t *testing.T) {
 	}
 }
 
+// TestLogoutRequest has the row dbrequest-logout-own of numeric_vectors.json.
+func TestLogoutRequest(t *testing.T) {
+	if got, err := LogoutRequest(); err != nil || hex.EncodeToString(got) != "81208100c2" {
+		t.Errorf("got %x, %v", got, err)
+	}
+}
+
 // FuzzFrames gives any bytes to every reader: no panic, and what is accepted
 // is one whole value.
 func FuzzFrames(f *testing.F) {

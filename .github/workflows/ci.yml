@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       server_commit:
-        description: 'Server commit for the live tests; empty: the one of the contract'
+        description: 'Another server commit for the live tests; such a run allows no merge'
         required: false
         default: ''
 
@@ -137,7 +137,8 @@ jobs:
           if [ -z "$commit" ]; then
             commit="$(python -B -c 'import json, sys; sys.stdout.write(json.load(open("testdata/contract/manifest.json", encoding="utf-8"))["source_commit"])')"
           fi
-          if ! grep -Eqx '[0-9a-f]{40}' <<< "$commit"; then
+          # The whole text: grep would take several lines if one of them fits.
+          if ! [[ $commit =~ ^[0-9a-f]{40}$ ]]; then
             echo 'the server commit is not a full SHA' >&2
             exit 1
           fi
@@ -217,6 +218,15 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # The check would be reported on the same commit as the one of the pull request.
+      - name: Reject a run against another server
+        env:
+          ASKED: ${{ inputs.server_commit }}
+        run: |
+          if [ -n "$ASKED" ]; then
+            echo "the live tests ran against the server commit of the request, not against the one of the contract: this run allows no merge" >&2
+            exit 1
+          fi
       - name: Reject failed, skipped, or cancelled checks
         env:
           TEST_RESULT: ${{ needs.test.result }}

@@ -18,7 +18,12 @@ import (
 
 func newStore(t *testing.T) *Store {
 	t.Helper()
-	s, err := New(filepath.Join(t.TempDir(), "pins.json"))
+	dir := t.TempDir()
+	// The umask of some systems lets the group write there.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(filepath.Join(dir, "pins.json"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,6 +149,15 @@ func TestStoreRefuses(t *testing.T) {
 	if _, err := New(""); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("no path: %v", err)
 	}
+	for _, name := range []string{"a\xff", "a\xfe"} {
+		s := newStore(t)
+		if err := s.Save(context.Background(), name, nil, identity.Pin{1}); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("a name that is not UTF-8: %v", err)
+		}
+		if _, err := s.Pin(context.Background(), name); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("a name that is not UTF-8: %v", err)
+		}
+	}
 	missing, err := New(filepath.Join(t.TempDir(), "missing", "pins.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -177,6 +191,54 @@ func TestStoreIsLocked(t *testing.T) {
 	if !errors.Is(err, fault.ErrLocal) || !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("a save while another program works: %v", err)
 	}
+	// Reading needs no lock, and the store has a patience of its own.
+	wantPin(t, s, "a", nil)
+	s.patience = 20 * time.Millisecond
+	err = s.Save(context.Background(), "a", nil, identity.Pin{1})
+	var f *fault.Error
+	if !errors.As(err, &f) || f.Code != fault.CodeEnvironment || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a save while the lock file stays open: %v", err)
+	}
 	unlock()
+	s.patience = lockPatience
 	mustSave(t, s, "a", nil, identity.Pin{1})
+}
+
+// TestStoreAfterACrash has what a program leaves that ended between the new file
+// and its rename.
+func TestStoreAfterACrash(t *testing.T) {
+	s := newStore(t)
+	one, two := identity.Pin{1}, identity.Pin{2}
+	mustSave(t, s, "a", nil, one)
+	if err := os.WriteFile(s.path+".123.new", []byte(`{"version": 1, "pi`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	wantPin(t, s, "a", &one)
+	mustSave(t, s, "a", &one, two)
+	wantPin(t, s, "a", &two)
+}
+
+// TestStoreDirectory: whoever may write there can take the file away, and an
+// unknown server may be trusted.
+func TestStoreDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		// Not checked there; the documentation of Store says so.
+		return
+	}
+	s := newStore(t)
+	mustSave(t, s, "a", nil, identity.Pin{1})
+	directory := filepath.Dir(s.path)
+	for mode, good := range map[os.FileMode]bool{
+		0o700: true, 0o755: true, 0o777 | os.ModeSticky: true, 0o777: false, 0o770: false,
+	} {
+		if err := os.Chmod(directory, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Pin(context.Background(), "a"); (err == nil) != good || err != nil && !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("a directory with the rights %v: %v", mode, err)
+		}
+		if err := s.Save(context.Background(), "a", nil, identity.Pin{1}); (err == nil) != good {
+			t.Errorf("a save in a directory with the rights %v: %v", mode, err)
+		}
+	}
 }

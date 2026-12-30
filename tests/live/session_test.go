@@ -1,6 +1,7 @@
 package live_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
@@ -289,47 +290,59 @@ func TestRevokedSession(t *testing.T) {
 	})
 }
 
+// TestLargeRequest: over WebSocket it is written in fragments. The body is no
+// request, and the server says so; before that it has put the whole together and
+// checked its proof, or the connection would be over.
+func TestLargeRequest(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		l := mustOpen(t, c, withPassword(adminPassword))
+		if _, err := l.Do(patient(t), bytes.Repeat([]byte{0xc1}, 1<<20)); err != nil && !errors.Is(err, fault.ErrRefused) {
+			t.Fatalf("a large request: %v", err)
+		}
+		mustPing(t, l)
+		logOut(t, l)
+	})
+}
+
 // TestReconnectAfterACut leaves the reconnect to the keeper. The way to the server
 // leads through a relay of the test, which can be cut.
 func TestReconnectAfterACut(t *testing.T) {
-	s := theServer(t)
-	for name, endpoint := range s.endpoints {
-		if endpoint.Kind() == address.Local {
-			// A relay of pipes would be another server; the network is what is cut.
-			continue
+	overEveryTransport(t, func(t *testing.T, c link.Config) {
+		relay := newRelay(t, c.Endpoint)
+		k, err := keeper.New(keeper.Config{Link: trusting(relay.endpoint), Credentials: withPassword(adminPassword)})
+		if err != nil {
+			t.Fatal(err)
 		}
-		t.Run(name, func(t *testing.T) {
-			relay := newRelay(t, endpoint)
-			k, err := keeper.New(keeper.Config{Link: trusting(relay.endpoint), Credentials: withPassword(adminPassword)})
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(k.Close)
-			l, err := k.Link(patient(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			mustPing(t, l)
-			relay.cut()
-			<-l.Over()
-			next, err := k.Link(patient(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if next == l || !next.Resumed() {
-				t.Errorf("the session is not continued: %v", next.Session())
-			}
-			mustPing(t, next)
-			logOut(t, next)
-			// Nobody told the keeper: the session itself says that it is over.
-			last, err := k.Link(patient(t))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if last.Resumed() {
-				t.Error("a session was continued after its logout")
-			}
-			logOut(t, last)
-		})
-	}
+		t.Cleanup(k.Close)
+		l, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustPing(t, l)
+		relay.cut()
+		<-l.Over()
+		next, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next == l || !next.Resumed() {
+			t.Errorf("the session is not continued: %v", next.Session())
+		}
+		mustPing(t, next)
+		logOut(t, next)
+		// Nobody told the keeper: the session itself says that it is over.
+		last, err := k.Link(patient(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if last.Resumed() {
+			t.Error("a session was continued after its logout")
+		}
+		mustPing(t, last)
+		// This one is left to Close, which logs out.
+		state := mustState(t, last)
+		k.Close()
+		_, err = link.Resume(patient(t), trusting(relay.endpoint), state)
+		wantFault(t, "a session after the keeper was closed", err, fault.ErrPrimaryLoginRequired)
+	})
 }

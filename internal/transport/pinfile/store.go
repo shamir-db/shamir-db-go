@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unicode/utf8"
 
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
@@ -19,16 +20,23 @@ import (
 )
 
 // Store is an identity.Store in one JSON file. Every call reads the file, so
-// several programs may use it; a lock file beside it, held only while a file is
-// replaced (on Windows also while it is read), keeps their changes apart. The
-// lock is one of the system and ends with its program, also when that crashes.
+// several programs may use it; a lock file beside it, held only while the file is
+// replaced, keeps their changes apart. The lock is one of the system and ends with
+// its program, also when that crashes. A program that may only read needs none.
 //
-// A pin is no secret, but whoever can write the file chooses which server is
-// trusted. New files have the rights 0600; on Unix a file that somebody else than
-// this user and root may write is refused. On Windows the rights are those of the directory: put the file
-// where only its user may write.
+// A pin is no secret, but whoever can write the file, or take it away, chooses
+// which server is trusted. New files have the rights 0600. On Unix a file or a
+// directory that somebody else than this user and root may write is refused; a
+// directory like /tmp, where everybody may write but remove only his own, is
+// taken. The directories above it are not looked at.
+//
+// On Windows neither the access list of the file nor the one of the directory is
+// looked at: put the file where only its user may write. There, a pin may also be
+// missing after a loss of power right after Save.
 type Store struct {
 	path string
+	// patience bounds the wait for the lock.
+	patience time.Duration
 }
 
 var _ identity.Store = (*Store)(nil)
@@ -41,7 +49,7 @@ func New(path string) (*Store, error) {
 	if err != nil || path == "" {
 		return nil, fault.Wrap(fault.Local, fault.CodeInput, step, "the store of pins needs a path", err)
 	}
-	return &Store{path: absolute}, nil
+	return &Store{path: absolute, patience: lockPatience}, nil
 }
 
 const (
@@ -49,6 +57,8 @@ const (
 	// maxFileBytes bounds what is read: about 8,000 servers.
 	maxFileBytes = 1 << 20
 	version      = 1
+	// lockPatience is far more than a program needs to replace the file.
+	lockPatience = 10 * time.Second
 )
 
 // document is the content of the file.
@@ -61,14 +71,10 @@ type document struct {
 // Pin implements identity.Store. A file that can not be read or understood is an
 // error, never an unknown server.
 func (s *Store) Pin(ctx context.Context, server string) (*identity.Pin, error) {
-	if readNeedsLock {
-		unlock, err := s.lock(ctx)
-		if err != nil {
-			return nil, err
-		}
-		defer unlock()
+	if err := checkName(server); err != nil {
+		return nil, err
 	}
-	pins, err := s.read()
+	pins, err := s.read(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -79,14 +85,18 @@ func (s *Store) Pin(ctx context.Context, server string) (*identity.Pin, error) {
 }
 
 // Save implements identity.Store. The new file takes the place of the old one in
-// one step, after it is on the disk: whoever reads sees the one or the other.
+// one step, after it is on the disk: whoever reads sees the one or the other. On
+// Unix the step itself is on the disk too when Save returns.
 func (s *Store) Save(ctx context.Context, server string, previous *identity.Pin, pin identity.Pin) error {
+	if err := checkName(server); err != nil {
+		return err
+	}
 	unlock, err := s.lock(ctx)
 	if err != nil {
 		return err
 	}
 	defer unlock()
-	pins, err := s.read()
+	pins, err := s.read(ctx)
 	if err != nil {
 		return err
 	}
@@ -101,8 +111,22 @@ func (s *Store) Save(ctx context.Context, server string, previous *identity.Pin,
 	return s.write(ctx, pins)
 }
 
-func (s *Store) read() (map[string]identity.Pin, error) {
-	file, err := os.Open(s.path)
+// checkName refuses a name that JSON would change: its pin would not be found
+// again, and two such names would share one.
+func checkName(server string) error {
+	if !utf8.ValidString(server) {
+		return fault.New(fault.Local, fault.CodeInput, step, "the name of the server is not UTF-8")
+	}
+	return nil
+}
+
+func (s *Store) read(ctx context.Context) (map[string]identity.Pin, error) {
+	// A file that is not there means an unknown server: nobody else may have
+	// removed it.
+	if err := checkDirectory(filepath.Dir(s.path)); err != nil {
+		return nil, unusable("the directory is not one where only its owner may write", err)
+	}
+	file, err := open(ctx, s.path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]identity.Pin{}, nil
 	}
@@ -183,6 +207,9 @@ func (s *Store) write(ctx context.Context, pins map[string]identity.Pin) (err er
 	if err == nil {
 		err = replace(ctx, file.Name(), s.path)
 	}
+	if err == nil {
+		err = syncDirectory(filepath.Dir(s.path))
+	}
 	if err != nil {
 		return unusable("the new file can not be written", err)
 	}
@@ -194,6 +221,8 @@ const retryPause = 5 * time.Millisecond
 
 // lock waits for the lock of the store.
 func (s *Store) lock(ctx context.Context) (unlock func(), err error) {
+	within, cancel := context.WithTimeout(ctx, s.patience)
+	defer cancel()
 	for {
 		unlock, err = tryLock(s.path + ".lock")
 		if err != nil {
@@ -202,8 +231,12 @@ func (s *Store) lock(ctx context.Context) (unlock func(), err error) {
 		if unlock != nil {
 			return unlock, nil
 		}
-		if err := wait(ctx, retryPause); err != nil {
-			return nil, fault.Wrap(fault.Local, fault.CodeCanceled, step, "another program holds the lock", err)
+		if err := wait(within, retryPause); err != nil {
+			code := fault.CodeEnvironment
+			if ctx.Err() != nil {
+				code = fault.CodeCanceled
+			}
+			return nil, fault.Wrap(fault.Local, code, step, "another program holds the lock file open", err)
 		}
 	}
 }

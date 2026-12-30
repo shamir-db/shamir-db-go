@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"sync"
 	"time"
@@ -23,8 +22,16 @@ import (
 const (
 	DefaultLoginTimeout = 30 * time.Second
 	DefaultWriteTimeout = 30 * time.Second
+	// DefaultAnswerTimeout is more than the 30 seconds for which the server holds
+	// back its refusal of a password after many wrong ones. Whoever gives up
+	// before takes a refusal for a slow network and sends the password again.
+	DefaultAnswerTimeout = 45 * time.Second
+	// DefaultLinger is more than the 5 seconds the server gives the requests at
+	// work when their session ends, and the second it waits for the client then.
+	DefaultLinger = 7 * time.Second
 	// DefaultInFlight is how many requests the server takes from one connection
 	// at once. It reads no further then, and a write that waits runs out of time.
+	// The server does not announce it: change it here with the server's setting.
 	DefaultInFlight = 32
 	// DefaultFarewell is how long Close may take to tell the server.
 	DefaultFarewell = time.Second
@@ -35,18 +42,27 @@ type Config struct {
 	Endpoint address.Endpoint
 	Channel  channel.Options
 	Trust    Trust
-	// Push gets what the server sends for subscriptions, in the order it comes.
-	// The goroutine that reads the connection calls it: while it runs, no reply
-	// arrives and no WebSocket ping is answered. It must not wait for this link,
-	// neither for Do nor for Close. Without it pushes are dropped.
-	Push func(frame.Push)
+	// Push gets what the server sends for subscriptions on l, in the order it
+	// comes; the numbers of subscriptions begin anew on every link. The goroutine
+	// that reads the connection calls it: while it runs, no reply arrives, no
+	// WebSocket ping is answered, and l.Close waits for it. One that waits, for
+	// example for room in a queue, has to stop when l.Over is closed. It must not
+	// call Do, Close, LogOut or EndSession of l, nor Link or Close of its keeper.
+	// Without it pushes are dropped.
+	Push func(l *Link, p frame.Push)
 
-	// LoginTimeout bounds the opening of the channel and the login together.
-	LoginTimeout time.Duration
-	// WriteTimeout bounds the write of one request; a large one gets more.
+	// LoginTimeout bounds the opening of the channel and the login, up to the proof
+	// of a password. AnswerTimeout bounds what comes after that.
+	LoginTimeout  time.Duration
+	AnswerTimeout time.Duration
+	// WriteTimeout bounds the write of one request; a large one over WebSocket gets
+	// more.
 	WriteTimeout time.Duration
-	Farewell     time.Duration
-	InFlight     int
+	// Linger is how long requests may still be answered after the server has said
+	// that the session is over.
+	Linger   time.Duration
+	Farewell time.Duration
+	InFlight int
 
 	// Now is the clock of the login, time.Now when nil. Random is crypto/rand when nil.
 	Now    func() time.Time
@@ -75,10 +91,12 @@ func (c Config) withDefaults() (Config, error) {
 		c.Trust.Server = c.Endpoint.Authority()
 	}
 	c.LoginTimeout = cmp.Or(c.LoginTimeout, DefaultLoginTimeout)
+	c.AnswerTimeout = cmp.Or(c.AnswerTimeout, DefaultAnswerTimeout)
+	c.Linger = cmp.Or(c.Linger, DefaultLinger)
 	c.WriteTimeout = cmp.Or(c.WriteTimeout, DefaultWriteTimeout)
 	c.Farewell = cmp.Or(c.Farewell, DefaultFarewell)
 	c.InFlight = cmp.Or(c.InFlight, DefaultInFlight)
-	if c.LoginTimeout < 0 || c.WriteTimeout < 0 || c.Farewell < 0 || c.InFlight < 0 {
+	if min(c.LoginTimeout, c.AnswerTimeout, c.WriteTimeout, c.Linger, c.Farewell) < 0 || c.InFlight < 0 {
 		return c, fault.New(fault.Local, fault.CodeInput, "open", "a limit is negative")
 	}
 	if c.Now == nil {
@@ -137,8 +155,14 @@ const (
 	// the server. Nothing was proved to it yet. So ends a login or a reconnect
 	// that the server throttles, and a reconnect of a session it does not know.
 	StageSilent
-	// StageLogin: the server had answered.
-	StageLogin
+	// StageAnswered: the server had answered, and nothing was proved to it.
+	StageAnswered
+	// StageProof: the proof was sent or on its way, and the server did not accept
+	// it. So ends a login with a wrong password.
+	StageProof
+	// StageAccepted: the server had accepted the proof, and the session did not
+	// come, or its server could not be remembered.
+	StageAccepted
 )
 
 // OpenError is why a link did not open. The cause, a *fault.Error, says the rest:
@@ -146,6 +170,11 @@ const (
 // old key signed it, the change.
 type OpenError struct {
 	Stage Stage
+	// Spent says that these credentials must not be sent again: a key was refused,
+	// or a password was sent and not accepted, whatever that looked like. The
+	// server counts wrong passwords, by account and network, and locks both after
+	// 50, also for those who have the right one.
+	Spent bool
 	Err   error
 }
 
@@ -186,20 +215,28 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 		}
 	}
 	trust := identity.Trust{Pin: known, AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
-	ch, session, err := enter(ctx, c, derived, func(binding identity.Binding) (*login.Handshake, error) {
+	way := exchange{derived: derived}
+	if with.derives() {
+		way.answer = c.AnswerTimeout
+	}
+	ch, session, failed := way.enter(ctx, c, func(binding identity.Binding) (*login.Handshake, error) {
 		return with.handshake(c, binding, trust)
 	})
-	if err != nil {
-		return nil, err
+	if failed != nil {
+		failed.Spent = failed.Stage == StageProof && (with.derives() || errors.Is(failed.Err, fault.ErrLoginRefused))
+		return nil, failed
 	}
+	l := start(c, ch, session, false)
 	if pin := session.Pin(); known == nil || !known.Equal(pin) {
 		if err := c.Trust.Pins.Save(ctx, c.Trust.Server, known, pin); err != nil {
-			ch.Close(c.Farewell)
-			session.Wipe()
-			return nil, &OpenError{Stage: StageLogin, Err: storeFailed("the pin of the server can not be saved", err)}
+			// The session would keep one of the 16 places of the account.
+			soon, cancel := context.WithTimeout(context.Background(), c.Farewell)
+			defer cancel()
+			_ = l.LogOut(soon)
+			return nil, &OpenError{Stage: StageAccepted, Err: storeFailed("the pin of the server can not be saved", err)}
 		}
 	}
-	return start(c, ch, session, false), nil
+	return l, nil
 }
 
 // Resume continues the session of state on a new connection. The old one is
@@ -209,75 +246,97 @@ func Resume(ctx context.Context, c Config, state *login.ResumeState) (*Link, err
 	if err != nil {
 		return nil, &OpenError{Stage: StageOpen, Err: err}
 	}
-	ch, session, err := enter(ctx, c, func() {}, func(binding identity.Binding) (*login.Handshake, error) {
+	ch, session, failed := exchange{derived: func() {}}.enter(ctx, c, func(binding identity.Binding) (*login.Handshake, error) {
 		return login.NewResume(login.ResumeConfig{State: state, Binding: binding, Now: c.Now, Random: c.Random})
 	})
-	if err != nil {
-		return nil, err
+	if failed != nil {
+		return nil, failed
 	}
 	return start(c, ch, session, true), nil
 }
 
-// enter opens a channel and runs one exchange on it, within one deadline. It
-// calls derived once the first answer of the server is worked up: only that step
-// runs Argon2id.
-func enter(ctx context.Context, c Config, derived func(), prepare func(identity.Binding) (*login.Handshake, error)) (channel.Channel, *login.Session, error) {
+// exchange is one way into a session.
+type exchange struct {
+	// derived is called once the first answer of the server is worked up: only that
+	// step runs Argon2id.
+	derived func()
+	// answer, if it is set, is a deadline of its own for all that follows the proof.
+	answer time.Duration
+}
+
+// enter opens a channel and runs the exchange that prepare returns on it.
+func (x exchange) enter(ctx context.Context, c Config, prepare func(identity.Binding) (*login.Handshake, error)) (channel.Channel, *login.Session, *OpenError) {
 	within, cancel := context.WithTimeout(ctx, c.LoginTimeout)
 	defer cancel()
-	fail := func(stage Stage, err error) error {
-		if ctx.Err() == nil && within.Err() != nil && errors.Is(err, within.Err()) {
-			err = fault.Wrap(fault.Transport, fault.CodeIO, "login", fmt.Sprintf("the login took longer than %v", c.LoginTimeout), within.Err())
-		}
-		return &OpenError{Stage: stage, Err: err}
-	}
 	ch, err := channel.Open(within, c.Endpoint, c.Channel)
 	if err != nil {
-		return nil, nil, fail(StageOpen, err)
+		return nil, nil, &OpenError{Stage: StageOpen, Err: overdue(ctx, within, err)}
 	}
 	h, err := prepare(ch.Binding())
 	if err != nil {
 		ch.Close(0)
-		return nil, nil, fail(StageOpen, err)
+		return nil, nil, &OpenError{Stage: StageOpen, Err: err}
 	}
-	session, heard, err := exchange(within, ch, h, derived)
+	session, stage, err := x.run(ctx, within, ch, h)
 	if err != nil {
 		ch.Close(0)
-		if heard {
-			return nil, nil, fail(StageLogin, err)
-		}
-		return nil, nil, fail(StageSilent, err)
+		return nil, nil, &OpenError{Stage: stage, Err: err}
 	}
 	return ch, session, nil
 }
 
-// exchange runs h over ch. heard says that the server has sent a frame.
-func exchange(ctx context.Context, ch channel.Channel, h *login.Handshake, derived func()) (session *login.Session, heard bool, err error) {
+// run runs h over ch within its deadline, and says how far it came.
+func (x exchange) run(ctx, within context.Context, ch channel.Channel, h *login.Handshake) (session *login.Session, stage Stage, err error) {
 	// Nothing for an exchange that is over or done.
 	defer h.Abort()
+	stage = StageSilent
 	out, err := h.Start()
 	for err == nil {
 		if out != nil {
+			if stage == StageAnswered {
+				// Before the write: also one that fails may have arrived.
+				stage = StageProof
+				if x.answer > 0 {
+					var cancel context.CancelFunc
+					within, cancel = context.WithTimeout(ctx, x.answer)
+					defer cancel()
+				}
+			}
 			// The first frame of a reconnect has the handle of the session in it.
-			err = ch.Write(ctx, out)
+			err = ch.Write(within, out)
 			clear(out)
 			if err != nil {
-				return nil, heard, h.Lost(err, ch.Cut())
+				return nil, stage, overdue(ctx, within, h.Lost(err, ch.Cut()))
 			}
 		}
 		if session = h.Session(); session != nil {
-			return session, heard, nil
+			return session, stage, nil
 		}
 		var in []byte
-		if in, err = ch.Read(ctx, h.Limit()); err != nil {
-			return nil, heard, h.Lost(err, ch.Cut())
+		if in, err = ch.Read(within, h.Limit()); err != nil {
+			return nil, stage, overdue(ctx, within, h.Lost(err, ch.Cut()))
 		}
-		heard = true
-		out, err = h.Next(ctx, in)
-		derived()
+		if stage == StageSilent {
+			stage = StageAnswered
+		}
+		out, err = h.Next(within, in)
+		x.derived()
 		// The last frame has the secrets of the session.
 		clear(in)
+		if err == nil && stage == StageProof {
+			stage = StageAccepted
+		}
 	}
-	return nil, heard, err
+	return nil, stage, overdue(ctx, within, err)
+}
+
+// overdue makes a fault of the network of an error that only the own deadline
+// within has caused. One of the caller's ctx stays what it is.
+func overdue(ctx, within context.Context, err error) error {
+	if ctx.Err() != nil || within.Err() == nil || !errors.Is(err, within.Err()) {
+		return err
+	}
+	return fault.Wrap(fault.Transport, fault.CodeIO, "login", "the server did not answer in time", within.Err())
 }
 
 func canceled(err error) error {

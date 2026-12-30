@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -75,11 +76,12 @@ func wantOutcome(t testing.TB, what string, err error, outcome link.Outcome, tar
 	}
 }
 
+// wantStage also checks Spent: only credentials that were sent and refused are.
 func wantStage(t testing.TB, what string, err error, stage link.Stage, target error) *fault.Error {
 	t.Helper()
 	var opening *link.OpenError
-	if !errors.As(err, &opening) || opening.Stage != stage {
-		t.Errorf("%s: got %v, want stage %d", what, err, stage)
+	if !errors.As(err, &opening) || opening.Stage != stage || opening.Spent != (stage == link.StageProof) {
+		t.Errorf("%s: got %v at %+v, want stage %d", what, err, opening, stage)
 	}
 	return wantFault(t, what, err, target)
 }
@@ -138,9 +140,9 @@ func TestLoginRefused(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
 		server, c := served(t, kind, nil)
 		_, err := link.Open(patient(t), c, withPassword("another password"))
-		wantStage(t, "a wrong password", err, link.StageLogin, fault.ErrLoginRefused)
+		wantStage(t, "a wrong password", err, link.StageProof, fault.ErrLoginRefused)
 		_, err = link.Open(patient(t), c, link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()})
-		wantStage(t, "an unknown key", err, link.StageLogin, fault.ErrLoginRefused)
+		wantStage(t, "an unknown key", err, link.StageProof, fault.ErrLoginRefused)
 
 		server.Silence(1)
 		_, err = link.Open(patient(t), c, withKey(server))
@@ -149,14 +151,14 @@ func TestLoginRefused(t *testing.T) {
 		wrong := c
 		wrong.Trust.Pins = pinned(t, c.Endpoint, identity.Pin{1})
 		_, err = link.Open(patient(t), wrong, withPassword(peer.Password))
-		f := wantStage(t, "another server", err, link.StageLogin, fault.ErrPinMismatch)
+		f := wantStage(t, "another server", err, link.StageAnswered, fault.ErrPinMismatch)
 		if f.Server == nil || f.Server.PresentedPin != [32]byte(server.Pin()) {
 			t.Errorf("the pin of the other server: %+v", f.Server)
 		}
 		unknown := c
 		unknown.Trust.Pins = identity.NewMemoryStore()
 		_, err = link.Open(patient(t), unknown, withPassword(peer.Password))
-		wantStage(t, "an unknown server", err, link.StageLogin, fault.ErrUnknownServer)
+		wantStage(t, "an unknown server", err, link.StageAnswered, fault.ErrUnknownServer)
 		if pin, err := unknown.Trust.Pins.Pin(context.Background(), c.Endpoint.Authority()); err != nil || pin != nil {
 			t.Errorf("the pin of a refused server was saved: %v, %v", pin, err)
 		}
@@ -196,7 +198,11 @@ func TestPinStoreFails(t *testing.T) {
 		}
 		c.Trust.Pins = store{Store: identity.NewMemoryStore(), save: identity.ErrStoreChanged}
 		_, err = link.Open(patient(t), c, withPassword(peer.Password))
-		wantStage(t, "another program was faster", err, link.StageLogin, identity.ErrStoreChanged)
+		wantStage(t, "another program was faster", err, link.StageAccepted, identity.ErrStoreChanged)
+		// The session does not keep its place on the server.
+		if got, want := server.Events(), []string{"password", "logout"}; !slices.Equal(got, want) {
+			t.Errorf("the server saw %q, want %q", got, want)
+		}
 		c.Trust.Pins = nil
 		_, err = link.Open(patient(t), c, withPassword(peer.Password))
 		wantStage(t, "no store", err, link.StageOpen, fault.ErrLocal)
@@ -208,7 +214,7 @@ func TestLoginIsGivenUp(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
 		l := peer.Listen(t, kind)
 		heard := make(chan struct{}, 2)
-		done := make(chan struct{})
+		done, over := make(chan struct{}), make(chan struct{})
 		go func() {
 			defer close(done)
 			for range 2 {
@@ -216,11 +222,13 @@ func TestLoginIsGivenUp(t *testing.T) {
 				if err != nil {
 					return
 				}
+				// Not before the client has given up: a server that closes refuses.
 				defer c.Cut()
 				if _, err := c.Read(); err == nil {
 					heard <- struct{}{}
 				}
 			}
+			<-over
 		}()
 		c := link.Config{Endpoint: l.Endpoint, Trust: link.Trust{Pins: identity.NewMemoryStore(), AcceptNew: true}}
 		ctx, cancel := context.WithCancel(context.Background())
@@ -238,8 +246,30 @@ func TestLoginIsGivenUp(t *testing.T) {
 		if wantFault(t, "a login that takes too long", err, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) {
 			t.Errorf("the cause is lost: %v", err)
 		}
+		close(over)
 		l.Close()
 		<-done
+	})
+}
+
+// TestLateRefusal: after many wrong passwords the server holds its refusal back for
+// longer than a login may take. It is one all the same.
+func TestLateRefusal(t *testing.T) {
+	noGoroutinesLeft(t, "late", func(t *testing.T) {
+		server, c := served(t, address.Plain, nil)
+		c.LoginTimeout = 700 * time.Millisecond
+		server.Delay(c.LoginTimeout)
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		wantStage(t, "a refusal after the time of the login", err, link.StageProof, fault.ErrLoginRefused)
+	})
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		c.AnswerTimeout = 20 * time.Millisecond
+		server.Delay(200 * time.Millisecond)
+		_, err := link.Open(patient(t), c, withPassword("another password"))
+		if wantStage(t, "a password without an answer", err, link.StageProof, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("the cause is lost: %v", err)
+		}
 	})
 }
 
@@ -436,12 +466,114 @@ func TestRefusals(t *testing.T) {
 		}
 		_, err = l.Do(patient(t), []byte("session_invalidated"))
 		wantOutcome(t, "a session that is over", err, link.NotApplied, fault.ErrRefused)
-		l.Close()
-		if !errors.Is(l.Err(), fault.ErrRefused) {
+		_, err = l.Do(patient(t), []byte("a"))
+		wantOutcome(t, "a request after that", err, link.NotApplied, fault.ErrRefused)
+		// Nothing waits, so the link does not wait either.
+		<-l.Gone()
+		if !errors.Is(l.Err(), fault.ErrRefused) || !l.SessionOver() {
 			t.Errorf("the end of the link: %v", l.Err())
 		}
 		_, err = link.Resume(patient(t), c, state)
 		wantFault(t, "a state of a session that is over", err, fault.ErrPrimaryLoginRequired)
+	})
+}
+
+// TestSessionEndsUnderOtherRequests: the request that has ended the session, for
+// example a password change, is answered after another one was refused.
+func TestSessionEndsUnderOtherRequests(t *testing.T) {
+	type answer struct {
+		body []byte
+		err  error
+	}
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		for _, comes := range []bool{true, false} {
+			arrived := make(chan uint32, 1)
+			var first uint32
+			server, c := served(t, kind, func(s *peer.Session, r peer.Request) error {
+				if string(r.Body) == "change" {
+					first = r.ID
+					arrived <- r.ID
+					return nil
+				}
+				err := s.Refuse(r.ID, "session_invalidated")
+				if comes {
+					err = errors.Join(err, s.Reply(first, []byte("changed")))
+				}
+				return err
+			})
+			c.Linger = patience
+			if !comes {
+				c.Linger = 20 * time.Millisecond
+			}
+			l := opened(t, server, c)
+			answers := make(chan answer, 1)
+			go func() {
+				body, err := l.Do(context.Background(), []byte("change"))
+				answers <- answer{body, err}
+			}()
+			<-arrived
+			_, err := l.Do(patient(t), []byte("another"))
+			wantOutcome(t, "the request that is refused", err, link.NotApplied, fault.ErrRefused)
+			got := <-answers
+			if !comes {
+				wantOutcome(t, "a request that is not answered in time", got.err, link.Unknown, fault.ErrRefused)
+			} else if got.err != nil || string(got.body) != "changed" {
+				t.Errorf("the request at work: %q, %v", got.body, got.err)
+			}
+			<-l.Gone()
+		}
+	})
+}
+
+func TestLogOut(t *testing.T) {
+	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
+		server, c := served(t, kind, nil)
+		l := opened(t, server, c)
+		state, err := l.Session().ResumeState()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.LogOut(patient(t)); err != nil {
+			t.Error(err)
+		}
+		if !l.SessionOver() || !errors.Is(l.Err(), link.ErrClosed) {
+			t.Errorf("the link after the logout: %v", l.Err())
+		}
+		_, err = link.Resume(patient(t), c, state)
+		wantFault(t, "a reconnect after the logout", err, fault.ErrPrimaryLoginRequired)
+		wantOutcome(t, "a second logout", l.LogOut(patient(t)), link.NotApplied, link.ErrClosed)
+		if got, want := server.Events(), []string{"key", "logout"}; !slices.Equal(got, want) {
+			t.Errorf("the server saw %q, want %q", got, want)
+		}
+	})
+}
+
+// TestTimesOfALink lets the clock of the link run ahead after the login.
+func TestTimesOfALink(t *testing.T) {
+	noGoroutinesLeft(t, "times", func(t *testing.T) {
+		var ahead atomic.Int64
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "refused" {
+				return s.Refuse(r.ID, "rate_limited")
+			}
+			return peer.Echo(s, r)
+		})
+		c.Now = func() time.Time { return time.Now().Add(time.Duration(ahead.Load())) }
+		begin := time.Now().Round(0)
+		l := opened(t, server, c)
+		if l.LastRead().Before(begin) || l.LastAccepted().Before(begin) {
+			t.Errorf("a new link: %v, %v", l.LastRead(), l.LastAccepted())
+		}
+		ahead.Store(int64(time.Hour))
+		_, err := l.Do(patient(t), []byte("refused"))
+		wantOutcome(t, "a refused request", err, link.NotApplied, fault.ErrRefused)
+		if l.LastRead().Before(begin.Add(time.Hour)) || !l.LastAccepted().Before(begin.Add(time.Hour)) {
+			t.Errorf("a refused request: %v, %v", l.LastRead(), l.LastAccepted())
+		}
+		mustEcho(t, l, "a")
+		if l.LastAccepted().Before(begin.Add(time.Hour)) {
+			t.Errorf("an answered request: %v", l.LastAccepted())
+		}
 	})
 }
 
@@ -481,7 +613,8 @@ func TestPushes(t *testing.T) {
 			return s.Reply(r.ID, r.Body)
 		})
 		var got []frame.Push
-		c.Push = func(p frame.Push) { got = append(got, p) }
+		var from []*link.Link
+		c.Push = func(l *link.Link, p frame.Push) { got, from = append(got, p), append(from, l) }
 		l := opened(t, server, c)
 		mustEcho(t, l, "subscribe")
 		// The reply came after the pushes, on the same goroutine.
@@ -489,10 +622,27 @@ func TestPushes(t *testing.T) {
 			t.Fatalf("%d pushes", len(got))
 		}
 		for i, p := range got {
-			if p.Subscription != 9 || p.Sequence != uint64(i) || p.Kind != frame.PushEvent || !bytes.Equal(p.Data, []byte{byte(i)}) {
+			if from[i] != l || p.Subscription != 9 || p.Sequence != uint64(i) || p.Kind != frame.PushEvent || !bytes.Equal(p.Data, []byte{byte(i)}) {
 				t.Errorf("push %d: %+v", i, p)
 			}
 		}
+	})
+	noGoroutinesLeft(t, "a handler that waits", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, _ peer.Request) error { return s.Push(9, 0, []byte("a")) })
+		waits := make(chan struct{})
+		c.Push = func(l *link.Link, _ frame.Push) {
+			close(waits)
+			<-l.Over()
+		}
+		l := opened(t, server, c)
+		results := make(chan error, 1)
+		go func() {
+			_, err := l.Do(context.Background(), []byte("a"))
+			results <- err
+		}()
+		<-waits
+		l.Close()
+		wantOutcome(t, "a request during the close", <-results, link.Unknown, link.ErrClosed)
 	})
 	noGoroutinesLeft(t, "dropped", func(t *testing.T) {
 		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {

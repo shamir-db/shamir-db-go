@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,9 @@ const (
 	// maxUpgradeBytes bounds the header of the answer to the upgrade.
 	maxUpgradeBytes = 64 << 10
 	prefixBytes     = 4
+	// fragmentBytes is what is written in one go. The answer to a ping has to get
+	// in between: the library waits 5 seconds for that, the server 10.
+	fragmentBytes = 64 << 10
 )
 
 // socket is a channel over WebSocket: every frame is one binary message, with
@@ -34,6 +38,7 @@ type socket struct {
 	conn    *underWebSocket
 	watch   *identity.EndWatch
 	binding identity.Binding
+	ending  ending
 	closing sync.Once
 }
 
@@ -98,21 +103,24 @@ func upgrade(ctx context.Context, conn, raw net.Conn, watch *identity.EndWatch, 
 
 func (s *socket) Binding() identity.Binding { return s.binding }
 
-func (s *socket) abort() { _ = s.conn.Close() }
+func (s *socket) abort(cause *fault.Error) {
+	s.ending.set(cause)
+	_ = s.conn.Close()
+}
 
 func (s *socket) Read(ctx context.Context, limit int) (payload []byte, err error) {
-	err = during(ctx, s.abort, func() error {
+	err = during(ctx, readGivenUp, s.abort, func() error {
 		s.ws.SetReadLimit(int64(limit) + prefixBytes)
 		// Not ctx itself: the library would end the connection its own way.
 		kind, message, err := s.ws.Read(context.Background())
 		if err != nil {
-			return s.ended(err, limit)
+			return s.ending.of(s.ended(err, limit))
 		}
 		if kind != websocket.MessageBinary {
 			return fault.New(fault.Protocol, fault.CodeLayout, "", "the server sent a text message")
 		}
 		if payload, err = frame.Message(message, limit); err != nil && errors.Is(err, errTruncated) && s.conn.ended.Load() {
-			return lost(io.ErrUnexpectedEOF)
+			return s.ending.of(lost(io.ErrUnexpectedEOF))
 		}
 		return err
 	})
@@ -149,22 +157,42 @@ func (s *socket) Write(ctx context.Context, payload []byte) error {
 		return err
 	}
 	defer clear(message)
-	return during(ctx, s.abort, func() error {
-		if err := s.ws.Write(context.Background(), websocket.MessageBinary, message); err != nil {
-			return fault.Wrap(fault.Transport, fault.CodeIO, "", "writing a frame failed", err)
+	return during(ctx, writeGivenUp, s.abort, func() error {
+		if err := s.send(message); err != nil {
+			return s.ending.of(fault.Wrap(fault.Transport, fault.CodeIO, "", "writing a frame failed", err))
 		}
 		return nil
 	})
+}
+
+// send writes a message, a large one in fragments. After an error the message is
+// open and the connection of no use. An error that is net.ErrClosed says that the
+// library has closed the connection for the reader, which knows why.
+func (s *socket) send(message []byte) error {
+	if len(message) <= fragmentBytes {
+		return s.ws.Write(context.Background(), websocket.MessageBinary, message)
+	}
+	w, err := s.ws.Writer(context.Background(), websocket.MessageBinary)
+	if err != nil {
+		return err
+	}
+	for fragment := range slices.Chunk(message, fragmentBytes) {
+		if _, err := w.Write(fragment); err != nil {
+			return err
+		}
+	}
+	return w.Close()
 }
 
 func (s *socket) Cut() bool { return s.watch.Cut() }
 
 func (s *socket) Close(farewell time.Duration) {
 	s.closing.Do(func() {
+		s.ending.set(closedHere)
 		if farewell > 0 {
-			within(farewell, s.abort, func() { _ = s.ws.Close(websocket.StatusNormalClosure, "") })
+			within(farewell, s.conn, func() { _ = s.ws.Close(websocket.StatusNormalClosure, "") })
 		}
-		s.abort()
+		_ = s.conn.Close()
 		_ = s.ws.CloseNow()
 	})
 }

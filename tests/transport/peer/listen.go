@@ -72,10 +72,9 @@ func Listen(t testing.TB, kind address.Kind) *Listener {
 	var endpoint address.Endpoint
 	var err error
 	if kind == address.Local {
-		path := localPath(t)
-		if inner, err = listenLocal(path); err == nil {
-			endpoint, err = address.NewLocal(path)
-		}
+		path := ""
+		inner, path = ListenLocal(t)
+		endpoint, err = address.NewLocal(path)
 	} else if inner, err = net.Listen("tcp", "127.0.0.1:0"); err == nil {
 		endpoint, err = address.New(kind, "127.0.0.1", uint16(inner.Addr().(*net.TCPAddr).Port))
 	}
@@ -84,6 +83,18 @@ func Listen(t testing.TB, kind address.Kind) *Listener {
 	}
 	t.Cleanup(func() { _ = inner.Close() })
 	return &Listener{Endpoint: endpoint, inner: inner}
+}
+
+// ListenLocal opens a local listener that is closed with the test.
+func ListenLocal(t testing.TB) (net.Listener, string) {
+	t.Helper()
+	path := localPath(t)
+	inner, err := listenLocal(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = inner.Close() })
+	return inner, path
 }
 
 // Close stops listening.

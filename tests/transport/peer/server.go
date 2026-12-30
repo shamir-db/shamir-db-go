@@ -31,7 +31,8 @@ const (
 type Server struct {
 	// Authority is what it answers to in a login with a key.
 	Authority string
-	// Handle gets every request; Echo when nil. An error ends the connection.
+	// Handle gets every request but a logout; Echo when nil. An error ends the
+	// connection.
 	Handle func(s *Session, r Request) error
 
 	key     ed25519.PrivateKey
@@ -40,7 +41,9 @@ type Server struct {
 
 	mu     sync.Mutex
 	away   int
+	babble int
 	silent int
+	late   time.Duration
 	grant  *frame.Grant
 	holder holder
 	events []string
@@ -117,6 +120,32 @@ func (s *Server) isAway() bool {
 	return true
 }
 
+// Delay makes a refused password wait for its end, as after many wrong ones.
+func (s *Server) Delay(d time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.late = d
+}
+
+// Babble puts another program in the server's place for the next connections: one
+// that does not speak TLS.
+func (s *Server) Babble(connections int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.babble = connections
+}
+
+func (s *Server) isBabbling() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.babble == 0 {
+		return false
+	}
+	s.babble--
+	s.events = append(s.events, "another program")
+	return true
+}
+
 // Silence makes the server close the next connections without a word.
 func (s *Server) Silence(connections int) {
 	s.mu.Lock()
@@ -131,8 +160,9 @@ func (s *Server) ForgetSession() {
 	s.grant = nil
 }
 
-// Events are the connections so far: away, silent, password, key and reconnect,
-// the last three with " refused" behind them where the server refused.
+// Events are what happened so far: away, another program, silent, logout, and
+// password, key and reconnect, the last three with " refused" behind them where the
+// server refused.
 func (s *Server) Events() []string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -166,6 +196,13 @@ func (s *Server) Serve(t testing.TB, l *Listener) {
 				continue
 			}
 			all.Go(func() {
+				if s.isBabbling() {
+					// Read first: a close with unread bytes would be a reset.
+					_, _ = raw.Read(make([]byte, 16<<10))
+					_, _ = raw.Write([]byte("HTTP/1.1 400 Bad Request\r\n\r\n"))
+					_ = raw.Close()
+					return
+				}
 				c, err := l.finish(raw)
 				if err != nil {
 					_ = raw.Close()
@@ -214,6 +251,12 @@ func (s *Server) serve(c *Conn) {
 	name, session, err := s.login(c, first)
 	if err != nil {
 		s.note(name + " refused")
+		if name == "password" {
+			s.mu.Lock()
+			late := s.late
+			s.mu.Unlock()
+			time.Sleep(late)
+		}
 		s.sayGoodbye(c)
 		return
 	}

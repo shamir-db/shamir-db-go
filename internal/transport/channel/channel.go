@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 
 // Channel is an open connection. One goroutine may read while another writes;
 // Close may come from any. After an error of Read or Write, and after a ctx that
-// ended during one of them, the channel is over: Close it.
+// ended during one of them, the channel is over: Close it. When this side ended
+// it, the other call at work gets that cause, never an end of the server.
 type Channel interface {
 	// Binding is what the login is bound to, taken from this very connection.
 	Binding() identity.Binding
@@ -48,7 +50,9 @@ type Options struct {
 	// Roots, if it is set, are the authorities that must have signed the TLS
 	// certificate, which must also name the host. When nil the certificate is not
 	// checked: the login itself proves the server, over the exporter of this very
-	// TLS connection and against the pin (TRANSPORT_TCP.md, 3.3).
+	// TLS connection and against the pin (TRANSPORT_TCP.md, 3.3). The clients for
+	// Rust and Node do the same; the one for TypeScript checks the certificate
+	// unless it is told not to.
 	Roots *x509.CertPool
 	// ServerName is the name in TLS where it is not the host that is dialled.
 	ServerName string
@@ -185,18 +189,43 @@ func failed(err error) error {
 	return fault.Wrap(fault.Transport, fault.CodeIO, step, "no connection to the server", err)
 }
 
-// during runs op and cuts the connection when ctx ends before op returns.
-func during(ctx context.Context, cut func(), op func() error) error {
+// ending remembers why this side has closed a channel. The first cause stays.
+type ending struct {
+	cause atomic.Pointer[fault.Error]
+}
+
+func (e *ending) set(cause *fault.Error) { e.cause.CompareAndSwap(nil, cause) }
+
+// of returns the cause of this side, or err when it has not closed the channel:
+// what a closed connection says to a call at work is no word of the server.
+func (e *ending) of(err error) error {
+	if cause := e.cause.Load(); err != nil && cause != nil {
+		return cause
+	}
+	return err
+}
+
+// closedHere is the cause of Close. The link knows a better one.
+var closedHere = fault.New(fault.Transport, fault.CodeIO, "", "the connection was closed on this side")
+
+// during runs op. When ctx ends before op returns, it gives the channel up with a
+// cause that says so to the other call at work.
+func during(ctx context.Context, what string, abort func(cause *fault.Error), op func() error) error {
 	if err := ctx.Err(); err != nil {
 		return givenUp(err)
 	}
-	stop := context.AfterFunc(ctx, cut)
+	stop := context.AfterFunc(ctx, func() { abort(fault.Wrap(fault.Transport, fault.CodeIO, "", what, ctx.Err())) })
 	err := op()
 	if !stop() {
 		return givenUp(ctx.Err())
 	}
 	return err
 }
+
+const (
+	readGivenUp  = "a frame did not come in time"
+	writeGivenUp = "a frame could not be written in time: the server does not read"
+)
 
 func givenUp(err error) error {
 	return fault.Wrap(fault.Local, fault.CodeCanceled, "", "nobody waits for the frame", err)

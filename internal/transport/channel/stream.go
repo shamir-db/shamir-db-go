@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"io"
 	"net"
 	"sync"
 	"time"
@@ -19,6 +20,7 @@ type stream struct {
 	raw     net.Conn
 	watch   *identity.EndWatch
 	binding identity.Binding
+	ending  ending
 	closing sync.Once
 }
 
@@ -28,12 +30,15 @@ func newStream(conn, raw net.Conn, watch *identity.EndWatch, binding identity.Bi
 
 func (s *stream) Binding() identity.Binding { return s.binding }
 
-func (s *stream) abort() { _ = s.raw.Close() }
+func (s *stream) abort(cause *fault.Error) {
+	s.ending.set(cause)
+	_ = s.raw.Close()
+}
 
 func (s *stream) Read(ctx context.Context, limit int) (payload []byte, err error) {
-	err = during(ctx, s.abort, func() (err error) {
+	err = during(ctx, readGivenUp, s.abort, func() (err error) {
 		payload, err = frame.Read(s.conn, limit)
-		return err
+		return s.ending.of(err)
 	})
 	if err != nil {
 		return nil, err
@@ -48,9 +53,9 @@ func (s *stream) Write(ctx context.Context, payload []byte) error {
 		return err
 	}
 	defer clear(out)
-	return during(ctx, s.abort, func() error {
+	return during(ctx, writeGivenUp, s.abort, func() error {
 		if _, err := s.conn.Write(out); err != nil {
-			return fault.Wrap(fault.Transport, fault.CodeIO, "", "writing a frame failed", err)
+			return s.ending.of(fault.Wrap(fault.Transport, fault.CodeIO, "", "writing a frame failed", err))
 		}
 		return nil
 	})
@@ -60,20 +65,20 @@ func (s *stream) Cut() bool { return s.watch != nil && s.watch.Cut() }
 
 func (s *stream) Close(farewell time.Duration) {
 	s.closing.Do(func() {
+		s.ending.set(closedHere)
 		if farewell > 0 {
-			within(farewell, s.abort, func() {
+			within(farewell, s.raw, func() {
 				_, _ = s.conn.Write(frame.AppendClose(nil))
 				_ = s.conn.Close()
 			})
 		}
-		s.abort()
+		_ = s.raw.Close()
 	})
 }
 
-// within runs op, and cut when op takes longer than limit. It returns when op
-// does; cut may be at work a moment longer.
-func within(limit time.Duration, cut, op func()) {
-	timer := time.AfterFunc(limit, cut)
+// within runs op, and closes raw under it when op takes longer than limit.
+func within(limit time.Duration, raw io.Closer, op func()) {
+	timer := time.AfterFunc(limit, func() { _ = raw.Close() })
 	defer timer.Stop()
 	op()
 }

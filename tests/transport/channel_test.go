@@ -183,6 +183,63 @@ func TestPing(t *testing.T) {
 	}
 }
 
+// TestPingDuringALargeWrite: the answer gets in between the fragments of a message
+// that the server reads slowly.
+func TestPingDuringALargeWrite(t *testing.T) {
+	noGoroutinesLeft(t, "ping", func(t *testing.T) {
+		client, server := connect(t, address.WebSocket, channel.Options{})
+		ctx := patient(t)
+		reads := make(chan error, 1)
+		go func() {
+			got, err := client.Read(ctx, limit)
+			if err == nil && string(got) != "done" {
+				err = errors.New("another frame")
+			}
+			reads <- err
+		}()
+		large := bytes.Repeat([]byte("0123456789abcdef"), limit/16)
+		writes := make(chan error, 1)
+		go func() { writes <- client.Write(ctx, large) }()
+
+		pongs, fragments, size := 0, 0, 0
+		for last := false; !last; {
+			op, end, body, err := server.ReadFragment()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if op == peer.OpPong {
+				pongs++
+				continue
+			}
+			fragments++
+			size += len(body)
+			last = end
+			if fragments <= 20 {
+				if err := server.WriteRaw(peer.Message(peer.OpPing, []byte("12345678"))); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(time.Millisecond)
+			}
+		}
+		if size != 4+len(large) || fragments < 200 {
+			t.Errorf("%d bytes in %d fragments", size, fragments)
+		}
+		if pongs == 0 {
+			t.Error("no ping was answered before the end of the message")
+		}
+		if err := <-writes; err != nil {
+			t.Error(err)
+		}
+		// The rest of the answers, and the connection goes on.
+		if err := server.Write([]byte("done")); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-reads; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
 func TestContextOfAFrame(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, kind address.Kind) {
 		client, server := connect(t, kind, channel.Options{})
@@ -205,6 +262,28 @@ func TestContextOfAFrame(t *testing.T) {
 		_, err = client.Read(soon, limit)
 		if wantFault(t, "a read given up", err, fault.ErrLocal); !errors.Is(err, context.Canceled) {
 			t.Errorf("the cause is lost: %v", err)
+		}
+
+		// The other call at work hears that this side has given up, not that the server
+		// has ended the connection: a login would take that for a refusal.
+		client, _ = connect(t, kind, channel.Options{})
+		reads := make(chan error, 1)
+		go func() {
+			_, err := client.Read(context.Background(), limit)
+			reads <- err
+		}()
+		for err = nil; err == nil; {
+			select {
+			case err = <-reads:
+			default:
+				soon, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+				_ = client.Write(soon, make([]byte, limit))
+				cancel()
+			}
+		}
+		if wantFault(t, "a read during a write past its deadline", err, fault.ErrTransport); !errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, fault.ErrEnded) || errors.Is(err, fault.ErrClosed) {
+			t.Errorf("the cause is not the write: %v", err)
 		}
 
 		// A peer that does not read. The system takes some of it first.

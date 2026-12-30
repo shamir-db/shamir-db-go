@@ -192,6 +192,7 @@ const (
 	opPasswordVerify    = 10
 	opBeginEnrollment   = 29
 	opAddKey            = 30
+	opLogout            = 32
 )
 
 func operation(what string, op uint64, members ...any) ([]byte, error) {
@@ -205,6 +206,9 @@ func operation(what string, op uint64, members ...any) ([]byte, error) {
 	}
 	return out, nil
 }
+
+// LogoutRequest is the body that ends the session it is sent in, and no other.
+func LogoutRequest() ([]byte, error) { return operation("logout", opLogout, false) }
 
 // PasswordChallengeRequest is the body that asks for a password change.
 func PasswordChallengeRequest(nonce [32]byte) ([]byte, error) {

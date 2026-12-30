@@ -2,6 +2,7 @@ package peer
 
 import (
 	"bytes"
+	"encoding/hex"
 	"errors"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
@@ -32,6 +33,9 @@ func (s *Server) session(c *Conn, grant *frame.Grant) *Session {
 	return &Session{Conn: c, Generation: grant.Generation, server: s, grant: grant, holder: s.holder}
 }
 
+// logout is the row dbrequest-logout-own of numeric_vectors.json.
+const logout = "81208100c2"
+
 // requests reads until the client or the handler ends the connection.
 func (s *Session) requests() {
 	handle := s.server.Handle
@@ -40,7 +44,19 @@ func (s *Session) requests() {
 	}
 	for {
 		r, err := s.Request()
-		if err != nil || handle(s, r) != nil {
+		if err != nil {
+			return
+		}
+		if hex.EncodeToString(r.Body) == logout {
+			s.server.ForgetSession()
+			s.server.note("logout")
+			// One session ended.
+			_ = s.Reply(r.ID, []byte{0x81, 0x20, 0x81, 0x00, 0x01})
+			// The client closes first, as the real server lets it.
+			_, _ = s.Read()
+			return
+		}
+		if handle(s, r) != nil {
 			return
 		}
 	}

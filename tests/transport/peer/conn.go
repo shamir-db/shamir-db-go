@@ -21,6 +21,8 @@ type Conn struct {
 	raw     net.Conn
 	in      *bufio.Reader
 	web     bool
+	// message is what came of a WebSocket message that is not whole yet.
+	message []byte
 }
 
 func newConn(stream, raw net.Conn, binding identity.Binding) *Conn {
@@ -49,6 +51,8 @@ func (c *Conn) Agree(request *http.Request) error {
 
 // Operations of WebSocket frames.
 const (
+	opContinuation = 0x0
+
 	OpText   = 0x1
 	OpBinary = 0x2
 	OpClose  = 0x8
@@ -130,36 +134,58 @@ func (c *Conn) Read() ([]byte, error) {
 	}
 }
 
-// ReadMessage returns the next WebSocket message of the client, which must be
-// masked and in one frame.
+// ReadMessage returns the next WebSocket message of the client. A control message
+// between the fragments of another one comes before that.
 func (c *Conn) ReadMessage() (op byte, body []byte, err error) {
+	for {
+		op, last, body, err := c.ReadFragment()
+		if err != nil || op >= OpClose {
+			return op, body, err
+		}
+		if (op == opContinuation) != (c.message != nil) {
+			return 0, nil, errors.New("a fragment of no message, or a message within another")
+		}
+		c.message = append(c.message, body...)
+		if c.message == nil {
+			c.message = []byte{}
+		}
+		if last {
+			body, c.message = c.message, nil
+			return OpBinary, body, nil
+		}
+	}
+}
+
+// ReadFragment returns the next WebSocket frame of the client, which must be masked.
+func (c *Conn) ReadFragment() (op byte, last bool, body []byte, err error) {
 	var head [2]byte
 	if _, err := io.ReadFull(c.in, head[:]); err != nil {
-		return 0, nil, err
+		return 0, false, nil, err
 	}
-	if head[0]&0xf0 != 0x80 || head[1]&0x80 == 0 {
-		return 0, nil, fmt.Errorf("a WebSocket frame begins with % x", head)
+	op, last = head[0]&0x0f, head[0]&0x80 != 0
+	if head[0]&0x70 != 0 || head[1]&0x80 == 0 || op == OpText || op >= OpClose && !last {
+		return 0, false, nil, fmt.Errorf("a WebSocket frame begins with % x", head)
 	}
 	size := uint64(head[1] & 0x7f)
 	if width := map[uint64]int{126: 2, 127: 8}[size]; width > 0 {
 		var long [8]byte
 		if _, err := io.ReadFull(c.in, long[8-width:]); err != nil {
-			return 0, nil, err
+			return 0, false, nil, err
 		}
 		size = binary.BigEndian.Uint64(long[:])
 	}
 	var mask [4]byte
 	if _, err := io.ReadFull(c.in, mask[:]); err != nil {
-		return 0, nil, err
+		return 0, false, nil, err
 	}
 	body = make([]byte, size)
 	if _, err := io.ReadFull(c.in, body); err != nil {
-		return 0, nil, err
+		return 0, false, nil, err
 	}
 	for i := range body {
 		body[i] ^= mask[i%4]
 	}
-	return head[0] & 0x0f, body, nil
+	return op, last, body, nil
 }
 
 // Close ends the connection in an orderly way: under TLS with close_notify.

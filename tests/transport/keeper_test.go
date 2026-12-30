@@ -17,9 +17,23 @@ import (
 
 // clock is a time that passes only while somebody sleeps.
 type clock struct {
-	mu    sync.Mutex
-	now   time.Time
-	slept []time.Duration
+	mu     sync.Mutex
+	now    time.Time
+	slept  []time.Duration
+	chance float64
+}
+
+func (c *clock) Chance() float64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.chance
+}
+
+// set moves the clock and says how much chance there is from now on.
+func (c *clock) set(now time.Time, chance float64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now, c.chance = now, chance
 }
 
 func (c *clock) Now() time.Time {
@@ -60,7 +74,7 @@ func kept(t testing.TB, server *peer.Server, c link.Config, attempts int) (*keep
 	fake := &clock{now: time.Unix(1_700_000_000, 0)}
 	k, err := keeper.New(keeper.Config{
 		Link: c, Credentials: withKey(server), Attempts: attempts,
-		Now: fake.Now, Sleep: fake.Sleep, Chance: func() float64 { return 0 },
+		Now: fake.Now, Sleep: fake.Sleep, Chance: fake.Chance,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +99,12 @@ func mustCut(t testing.TB, l *link.Link) {
 	<-l.Over()
 }
 
+// wantEvents gives the server the time to note what the client did not wait for.
 func wantEvents(t testing.TB, server *peer.Server, want ...string) {
 	t.Helper()
+	for end := time.Now().Add(patience); len(server.Events()) < len(want) && time.Now().Before(end); {
+		time.Sleep(time.Millisecond)
+	}
 	if got := server.Events(); !slices.Equal(got, want) {
 		t.Errorf("the server saw %q, want %q", got, want)
 	}
@@ -156,6 +174,19 @@ func TestKeeperLogsInAgain(t *testing.T) {
 		wantEvents(t, server, "key", "reconnect refused", "reconnect refused", "reconnect refused", "key")
 		wantPauses(t, clock, gap, time.Second, 2*time.Second, gap)
 	})
+	noGoroutinesLeft(t, "a session that was idle too long", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, clock := kept(t, server, c, 0)
+		mustCut(t, mustLink(t, k))
+		server.ForgetSession()
+		// The link has the real clock.
+		clock.set(time.Now().Add(16*time.Minute), 0)
+		if mustLink(t, k).Resumed() {
+			t.Error("a new session says it is the old one")
+		}
+		wantEvents(t, server, "key", "reconnect refused", "key")
+		wantPauses(t, clock, gap)
+	})
 	noGoroutinesLeft(t, "a session that is over", func(t *testing.T) {
 		server, c := served(t, address.TLS, func(s *peer.Session, r peer.Request) error { return s.Refuse(r.ID, "session_expired") })
 		k, clock := kept(t, server, c, 0)
@@ -189,13 +220,33 @@ func TestKeeperIsThrottled(t *testing.T) {
 		}
 		wantEvents(t, server, "key", "silent", "silent", "reconnect")
 	})
-	noGoroutinesLeft(t, "too long", func(t *testing.T) {
+	noGoroutinesLeft(t, "for ever, before the first link", func(t *testing.T) {
 		server, c := served(t, address.TLS, cutOn)
 		server.Silence(100)
 		k, clock := kept(t, server, c, 8)
 		_, err := k.Link(patient(t))
-		wantStage(t, "a server that throttles for ever", err, link.StageSilent, fault.ErrLoginRefused)
-		wantPauses(t, clock, time.Second, 2*time.Second, 4*time.Second, 8*time.Second, 16*time.Second, 30*time.Second, 30*time.Second)
+		wantStage(t, "a server that says nothing", err, link.StageSilent, fault.ErrLoginRefused)
+		wantPauses(t, clock, time.Second, 2*time.Second)
+	})
+	noGoroutinesLeft(t, "for ever, after a loss", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, clock := kept(t, server, c, 8)
+		mustCut(t, mustLink(t, k))
+		server.Silence(100)
+		_, err := k.Link(patient(t))
+		wantStage(t, "a server that says nothing", err, link.StageSilent, fault.ErrLoginRefused)
+		// The third try gives the session up, and logs in after the gap.
+		wantPauses(t, clock, gap, time.Second, 2*time.Second, gap,
+			4*time.Second, 8*time.Second, 16*time.Second, 30*time.Second, 30*time.Second)
+	})
+	noGoroutinesLeft(t, "all at once", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, clock := kept(t, server, c, 0)
+		mustCut(t, mustLink(t, k))
+		clock.set(clock.Now(), 0.5)
+		mustLink(t, k)
+		// Chance is in the first pause too; the gap is what is left of it.
+		wantPauses(t, clock, gap/2, gap/2)
 	})
 }
 
@@ -214,6 +265,18 @@ func TestKeeperWaitsForTheServer(t *testing.T) {
 			t.Error("the session was given up although nobody said so")
 		}
 		wantEvents(t, server, "key", "away", "away", "away", "away", "away", "reconnect")
+	})
+	noGoroutinesLeft(t, "another program at its address", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, _ := kept(t, server, c, 0)
+		mustCut(t, mustLink(t, k))
+		server.Babble(1)
+		_, err := k.Link(patient(t))
+		wantStage(t, "another program", err, link.StageOpen, fault.ErrProtocol)
+		if !mustLink(t, k).Resumed() {
+			t.Error("the session was given up for another program")
+		}
+		wantEvents(t, server, "key", "another program", "reconnect")
 	})
 	noGoroutinesLeft(t, "a first address", func(t *testing.T) {
 		server, c := served(t, address.TLS, cutOn)
@@ -235,28 +298,141 @@ func TestKeeperGivesUp(t *testing.T) {
 		server.ForgetSession()
 		server.ReplaceKey(t)
 		_, err := k.Link(patient(t))
-		f := wantStage(t, "another server", err, link.StageLogin, fault.ErrPinMismatch)
+		f := wantStage(t, "another server", err, link.StageAnswered, fault.ErrPinMismatch)
 		if f.Server == nil || f.Server.PresentedPin != [32]byte(server.Pin()) {
 			t.Errorf("the pin of the other server: %+v", f.Server)
 		}
-	})
-	noGoroutinesLeft(t, "a wrong password", func(t *testing.T) {
-		server, c := served(t, address.TLS, nil)
-		k, err := keeper.New(keeper.Config{Link: c, Credentials: withPassword("another password")})
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer k.Close()
-		_, err = k.Link(patient(t))
-		wantStage(t, "a wrong password", err, link.StageLogin, fault.ErrLoginRefused)
-		wantEvents(t, server, "password refused")
 	})
 	if _, err := keeper.New(keeper.Config{}); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("a keeper without credentials: %v", err)
 	}
 }
 
+// TestKeeperSendsCredentialsOnce: the server counts wrong passwords and locks the
+// account for everybody.
+func TestKeeperSendsCredentialsOnce(t *testing.T) {
+	refusedTwice := func(t *testing.T, k *keeper.Keeper, target error) {
+		t.Helper()
+		for range 2 {
+			_, err := k.Link(patient(t))
+			wantStage(t, "refused credentials", err, link.StageProof, target)
+		}
+	}
+	withCredentials := func(t *testing.T, server *peer.Server, c link.Config, with link.Credentials) *keeper.Keeper {
+		t.Helper()
+		k, _ := kept(t, server, c, 0)
+		if err := k.SetCredentials(with); err != nil {
+			t.Fatal(err)
+		}
+		return k
+	}
+	noGoroutinesLeft(t, "a wrong password", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		k := withCredentials(t, server, c, withPassword("another password"))
+		refusedTwice(t, k, fault.ErrLoginRefused)
+		wantEvents(t, server, "password refused")
+		if err := k.SetCredentials(nil); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("no credentials: %v", err)
+		}
+		if err := k.SetCredentials(withPassword(peer.Password)); err != nil {
+			t.Fatal(err)
+		}
+		mustEcho(t, mustLink(t, k), "a")
+		wantEvents(t, server, "password refused", "password")
+	})
+	noGoroutinesLeft(t, "a key", func(t *testing.T) {
+		server, c := served(t, address.TLS, nil)
+		wrong := link.Key{Account: peer.Account, ID: "kid-2", Signer: server.Signer()}
+		refusedTwice(t, withCredentials(t, server, c, wrong), fault.ErrLoginRefused)
+		wantEvents(t, server, "key refused")
+	})
+	// The refusal looks like a slow network, and there was a link before.
+	noGoroutinesLeft(t, "a refusal that comes late", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		c.AnswerTimeout = 50 * time.Millisecond
+		k, _ := kept(t, server, c, 0)
+		mustCut(t, mustLink(t, k))
+		server.ForgetSession()
+		server.Delay(200 * time.Millisecond)
+		if err := k.SetCredentials(withPassword("another password")); err != nil {
+			t.Fatal(err)
+		}
+		refusedTwice(t, k, fault.ErrTransport)
+		wantEvents(t, server, "key", "reconnect refused", "reconnect refused", "reconnect refused", "password refused")
+	})
+}
+
+// TestKeeperLeavesALinkAtWork: a new link does not take the last answers from the
+// old one.
+func TestKeeperLeavesALinkAtWork(t *testing.T) {
+	noGoroutinesLeft(t, "two links", func(t *testing.T) {
+		arrived, release := make(chan struct{}, 1), make(chan struct{})
+		var first uint32
+		server, c := served(t, address.TLS, func(s *peer.Session, r peer.Request) error {
+			switch string(r.Body) {
+			case "change":
+				first = r.ID
+				arrived <- struct{}{}
+				return nil
+			case "another":
+				err := s.Refuse(r.ID, "session_invalidated")
+				<-release
+				return errors.Join(err, s.Reply(first, []byte("changed")))
+			}
+			return peer.Echo(s, r)
+		})
+		answer := sync.OnceFunc(func() { close(release) })
+		t.Cleanup(answer)
+		k, _ := kept(t, server, c, 0)
+		old := mustLink(t, k)
+		answers := make(chan error, 1)
+		go func() {
+			got, err := old.Do(context.Background(), []byte("change"))
+			if err == nil && string(got) != "changed" {
+				err = errors.New("another reply")
+			}
+			answers <- err
+		}()
+		<-arrived
+		_, err := old.Do(patient(t), []byte("another"))
+		wantOutcome(t, "the request that is refused", err, link.NotApplied, fault.ErrRefused)
+		next := mustLink(t, k)
+		if next == old || next.Resumed() {
+			t.Error("the old link or its session came again")
+		}
+		mustEcho(t, next, "a")
+		select {
+		case err := <-answers:
+			t.Errorf("the new link has ended a request of the old one: %v", err)
+		default:
+		}
+		answer()
+		if err := <-answers; err != nil {
+			t.Errorf("the last answer of the old link: %v", err)
+		}
+		<-old.Gone()
+		wantEvents(t, server, "key", "key")
+	})
+}
+
 func TestKeeperIsClosed(t *testing.T) {
+	noGoroutinesLeft(t, "with a link", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, _ := kept(t, server, c, 0)
+		l := mustLink(t, k)
+		k.Close()
+		if !l.SessionOver() {
+			t.Error("the session outlives the keeper")
+		}
+		wantEvents(t, server, "key", "logout")
+	})
+	noGoroutinesLeft(t, "after a loss", func(t *testing.T) {
+		server, c := served(t, address.TLS, cutOn)
+		k, _ := kept(t, server, c, 0)
+		mustCut(t, mustLink(t, k))
+		k.Close()
+		wantEvents(t, server, "key")
+	})
 	noGoroutinesLeft(t, "during a pause", func(t *testing.T) {
 		server, c := served(t, address.TLS, nil)
 		server.Silence(100)

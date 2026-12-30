@@ -25,22 +25,39 @@ func patient(t testing.TB) context.Context {
 	return ctx
 }
 
-// warm is one local connection before anything is counted: the pipe library of
-// Windows then starts the goroutine that it keeps for ever.
-var warm sync.Once
+// quiet is the number of goroutines while nothing runs but one test function. It is
+// taken once, so what a test leaves is not normal for the next.
+var quiet = struct {
+	once  sync.Once
+	count int
+}{}
 
-// noGoroutinesLeft runs test and checks that everything it started is gone.
+// noGoroutinesLeft runs test and checks that everything it started is gone, and
+// before that everything the tests before it started. Only a test function itself
+// may call it: a subtest has a goroutine more.
 func noGoroutinesLeft(t *testing.T, name string, test func(t *testing.T)) {
 	t.Helper()
-	warm.Do(func() {
+	quiet.once.Do(func() {
+		// One local connection first: the pipe library of Windows then starts the
+		// goroutine that it keeps for ever.
 		t.Run("warm up", func(t *testing.T) { connect(t, address.Local, channel.Options{}) })
+		quiet.count = runtime.NumGoroutine()
+		for range 50 {
+			time.Sleep(time.Millisecond)
+			quiet.count = min(quiet.count, runtime.NumGoroutine())
+		}
 	})
-	before := runtime.NumGoroutine()
+	wantQuiet(t, "before "+name)
 	t.Run(name, test)
-	for end := time.Now().Add(patience); runtime.NumGoroutine() > before; time.Sleep(time.Millisecond) {
+	wantQuiet(t, "after "+name)
+}
+
+func wantQuiet(t *testing.T, when string) {
+	t.Helper()
+	for end := time.Now().Add(patience); runtime.NumGoroutine() > quiet.count; time.Sleep(time.Millisecond) {
 		if time.Now().After(end) {
 			stacks := make([]byte, 1<<20)
-			t.Fatalf("%s: %d goroutines before, %d after:\n%s", name, before, runtime.NumGoroutine(), stacks[:runtime.Stack(stacks, true)])
+			t.Fatalf("%s: %d goroutines, not %d:\n%s", when, runtime.NumGoroutine(), quiet.count, stacks[:runtime.Stack(stacks, true)])
 		}
 	}
 }

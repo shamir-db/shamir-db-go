@@ -14,6 +14,9 @@ const (
 	// takes 10 a second from a network, and in the first minute after its start,
 	// when every client comes back, a quarter of that in whole numbers: 2.
 	gap = 500 * time.Millisecond
+	// longestScatter bounds the pause before the first try after a loss: programs
+	// that lost the server together do not come back together.
+	longestScatter = 500 * time.Millisecond
 )
 
 // backoff is the pause before the connection number try, from 1 on: it doubles

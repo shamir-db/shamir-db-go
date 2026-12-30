@@ -22,3 +22,6 @@ func localPath(t testing.TB) string {
 }
 
 func listenLocal(path string) (net.Listener, error) { return net.Listen("unix", path) }
+
+// DialLocal opens a connection to a local listener, without the code under test.
+func DialLocal(path string) (net.Conn, error) { return net.Dial("unix", path) }

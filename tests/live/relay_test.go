@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 // relay passes bytes to the server and back until it is cut.
@@ -21,21 +22,27 @@ type relay struct {
 
 func newRelay(t *testing.T, to address.Endpoint) *relay {
 	t.Helper()
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	r := &relay{}
+	var err error
+	dial := func() (net.Conn, error) { return net.Dial("tcp", to.DialAddress()) }
+	if to.Kind() == address.Local {
+		path := ""
+		r.listener, path = peer.ListenLocal(t)
+		r.endpoint, err = address.NewLocal(path)
+		dial = func() (net.Conn, error) { return peer.DialLocal(to.Path()) }
+	} else if r.listener, err = net.Listen("tcp", "127.0.0.1:0"); err == nil {
+		r.endpoint, err = address.New(to.Kind(), "127.0.0.1", uint16(r.listener.Addr().(*net.TCPAddr).Port))
 	}
-	r := &relay{listener: listener}
-	if r.endpoint, err = address.New(to.Kind(), "127.0.0.1", uint16(listener.Addr().(*net.TCPAddr).Port)); err != nil {
+	if err != nil {
 		t.Fatal(err)
 	}
 	r.work.Go(func() {
 		for {
-			client, err := listener.Accept()
+			client, err := r.listener.Accept()
 			if err != nil {
 				return
 			}
-			server, err := net.Dial("tcp", to.DialAddress())
+			server, err := dial()
 			if err != nil {
 				_ = client.Close()
 				continue
@@ -52,7 +59,7 @@ func newRelay(t *testing.T, to address.Endpoint) *relay {
 		}
 	})
 	t.Cleanup(func() {
-		_ = listener.Close()
+		_ = r.listener.Close()
 		r.cut()
 		r.work.Wait()
 	})

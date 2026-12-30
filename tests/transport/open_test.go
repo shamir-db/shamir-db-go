@@ -96,7 +96,7 @@ func TestOpenFails(t *testing.T) {
 
 func TestCertificate(t *testing.T) {
 	for name, kind := range map[string]address.Kind{"tls": address.TLS, "websocket": address.WebSocket} {
-		t.Run(name, func(t *testing.T) {
+		noGoroutinesLeft(t, name, func(t *testing.T) {
 			client, _ := connect(t, kind, channel.Options{Roots: peer.Roots(t)})
 			client.Close(0)
 			client, _ = connect(t, kind, channel.Options{Roots: peer.Roots(t), ServerName: "localhost"})
@@ -106,8 +106,13 @@ func TestCertificate(t *testing.T) {
 				"another name":      {Roots: peer.Roots(t), ServerName: "db.example"},
 			} {
 				l := peer.Listen(t, kind)
-				go func() { _, _ = l.Accept() }()
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_, _ = l.Accept()
+				}()
 				_, err := channel.Open(patient(t), l.Endpoint, o)
+				<-done
 				if f := wantFault(t, what, err, fault.ErrIdentity); f.Code != channel.CodeCertificate {
 					t.Errorf("%s: %v", what, err)
 				}
