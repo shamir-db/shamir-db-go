@@ -20,9 +20,9 @@ type correction struct {
 	// touched are the types a line has named.
 	touched  map[string]bool
 	replaced map[string]*typeLine
-	// decided are the types, variants and members that a line has written anew, retired
-	// the owners of members that are gone: both answer a `wire_shape` there.
-	decided, retired map[string]bool
+	// decided are the types, variants and members that a line has written anew, which
+	// answers a `wire_shape` there.
+	decided map[string]bool
 	// spared are reserved numbers that the codec treats like unknown ones.
 	spared   map[string][]uint64
 	includes [][2]string
@@ -38,7 +38,6 @@ func (types *typeSet) correct(text string) error {
 		touched:  map[string]bool{},
 		replaced: map[string]*typeLine{},
 		decided:  map[string]bool{},
-		retired:  map[string]bool{},
 		spared:   map[string][]uint64{},
 	}
 	for index, line := range strings.Split(text, "\n") {
@@ -162,7 +161,7 @@ func (run *correction) remove(verb, rest string) error {
 		return err
 	}
 	at := indexOf(*members, number)
-	run.retired[name], run.decided[name+" "+text] = true, true
+	run.decided[name+" "+text] = true
 	if verb == "drop" {
 		if at < 0 {
 			return errNoChange
@@ -261,6 +260,7 @@ func (run *correction) variant(rest string) error {
 		if sameVariant(known, variant) {
 			return errNoChange
 		}
+		run.decided[name+"::"+known.name] = true
 		line.variants[index] = variant
 		return nil
 	}
@@ -372,10 +372,17 @@ func (run *correction) finish() error {
 			return fmt.Errorf("%s has a hand-written codec: say in corrections.txt what it does", name)
 		}
 	}
-	if err := run.checkReserved(); err != nil {
-		return err
+	for _, name := range run.types.names() {
+		if line := run.types.byName[name]; line.kind == "enum" && len(line.variants) == 0 {
+			return fmt.Errorf("%s has no variants: say in corrections.txt how it is written", name)
+		}
 	}
-	return run.checkShapes()
+	for _, check := range []func() error{run.checkReserved, run.checkShapes, run.checkPlaces} {
+		if err := check(); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // checkReserved: a number that was given up is not used again, and somebody has said
@@ -400,19 +407,6 @@ func (run *correction) checkReserved() error {
 			case at < 0 && !slices.Contains(run.spared[name], number):
 				return fmt.Errorf("%s: member %d is reserved: say `retire` or `spare` in corrections.txt", name, number)
 			}
-		}
-	}
-	return nil
-}
-
-// checkShapes: a `wire_shape` changes what is written in a way that only a correction
-// can say, until the generator reads these words itself.
-func (run *correction) checkShapes() error {
-	for _, place := range slices.Sorted(maps.Keys(run.types.shapes)) {
-		owner, _, isMember := strings.Cut(place, " ")
-		typeName, _, _ := strings.Cut(owner, "::")
-		if !run.decided[place] && !run.decided[owner] && !run.decided[typeName] && (isMember || !run.retired[owner]) {
-			return fmt.Errorf("%s has the wire shape %s, which no line of corrections.txt decides", place, run.types.shapes[place])
 		}
 	}
 	return nil

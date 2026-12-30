@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -108,8 +109,9 @@ func TestDefaultsAndSkippedValues(t *testing.T) {
 	if !member("SubBatchOp", "bind").Skipped(msgpack.Map{}) || member("SubBatchOp", "bind").Skipped(nil) {
 		t.Error("bindings are left out when there are none, and only then")
 	}
-	if limits := member("BatchRequest", "limits").Default; limits == nil || limits.Struct != tables.Type("BatchLimits") {
-		t.Error("the limits have a struct as their default")
+	limits, ok := member("BatchRequest", "limits").Default.Value.(msgpack.Map)
+	if !ok || len(limits) != 10 || limits[3] != (msgpack.Entry{Key: uint64(3), Value: uint64(10 << 20)}) {
+		t.Errorf("the default of the limits is a struct, not %v", limits)
 	}
 	if everything, ok := member("ReadQuery", "select").Default.Value.(msgpack.Map); !ok || len(everything) != 2 {
 		t.Error("a read without a selection selects everything")
@@ -123,6 +125,60 @@ func TestDefaultsAndSkippedValues(t *testing.T) {
 	retired := tables.Type("BatchResponse").Members.At(6)
 	if retired == nil || !retired.Retired || tables.Type("BatchResponse").Members.Named(retired.Name) != nil {
 		t.Error("a retired member is found by its number only")
+	}
+}
+
+// `value=` is the value of the wire, whatever function the server has for it.
+func TestWrittenDefaults(t *testing.T) {
+	tables, err := parse(`enum Mode
+- 0 on unit
+- 4 off unit
+- 5 at newtype | 0 0 u64
+newtype Label | 0 0 String
+struct Row | 0 deep Inner value={"2":[4,0],"0":true} | 1 size u32 value=4294967295 | 2 name Label value="main" | 3 mode Mode value=4;skip=Mode::is_off | 4 note Option<bool> value=true | 5 none Option<bool> value=null;required
+struct Inner | 0 flag bool | 1 gone tombstone | 2 modes Vec<Mode> | 3 left bool default
+`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := tables.Type("Row").Members
+	inner := msgpack.Map{{Key: uint64(0), Value: true}, {Key: uint64(2), Value: []any{uint64(4), uint64(0)}}}
+	for name, want := range map[string]any{
+		"deep": inner, "size": uint64(1<<32 - 1), "name": "main", "mode": uint64(4), "note": true, "none": nil,
+	} {
+		found := row.Named(name)
+		if found.Default == nil || !reflect.DeepEqual(found.Default.Value, want) || found.Optional != (name != "none") {
+			t.Errorf("%s: got %+v, want %v", name, found.Default, want)
+		}
+	}
+	mode := row.Named("mode")
+	if !mode.Skipped(uint64(4)) || mode.Skipped(uint64(0)) || mode.Skipped(msgpack.Map{{Key: uint64(5), Value: uint64(4)}}) {
+		t.Error("only the default is left out")
+	}
+	for text, words := range map[string]string{
+		"0 a u8 value=":                           "no JSON",
+		"0 a u8 value=1x":                         "no JSON",
+		"0 a u8 value=256":                        "no value of the type",
+		"0 a u8 value=-1":                         "no value of the type",
+		"0 a u8 value=true":                       "no value of the type",
+		"0 a u8 value=null":                       "no value of the type",
+		"0 a bool value=0":                        "no value of the type",
+		"0 a String value=[]":                     "no value of the type",
+		"0 a f64 value=1":                         "no value of the type",
+		"0 a Vec<u8> value=[1]":                   "no value of the type",
+		"0 a Vec<u16> value=[1,\"x\"]":            "no value of the type",
+		"0 a Mode value=2":                        "no value of the type",
+		"0 a Mode value=1":                        "no value of the type",
+		"0 a Inner value={}":                      "has no member flag",
+		"0 a Inner value={\"0\":1}":               "no value of the type",
+		"0 a Inner value={\"0\":true,\"2\":true}": "that Inner has not",
+		"0 a Mode skip=Mode::is_on":               "predicate",
+		"0 a u8 value=0;skip=Mode::is_on":         "predicate",
+	} {
+		_, err := parse("struct Row | " + text + "\nstruct Inner | 0 flag bool | 1 gone tombstone\nenum Mode\n- 0 on unit\n- 1 at newtype | 0 0 u64")
+		if err == nil || !strings.Contains(err.Error(), words) {
+			t.Errorf("%q: got %v, want a refusal with %q", text, err, words)
+		}
 	}
 }
 
@@ -154,32 +210,34 @@ func TestTypeExpressions(t *testing.T) {
 
 func TestTablesThatAreRefused(t *testing.T) {
 	for text, words := range map[string]string{
-		"thing Row":                                  "no kind",
-		"struct":                                     "a kind and a name",
-		"struct Row loud":                            "not known",
-		"struct Row | 0 a u8 | 0 b u8":               "given twice",
-		"struct Row | x a u8":                        "invalid syntax",
-		"struct Row | 5000 a u8":                     "too large",
-		"struct Row | 0 a":                           "a number, a name and a type",
-		"struct Row | 0 a u8 loud":                   "not known",
-		"struct Row | 0 a u8 default=other":          "not known",
-		"struct Row | 0 a u8 skip=Other::is_none":    "not known",
-		"struct Row | 0 a Row default":               "default variant",
-		"struct Row | 0 a f64 default":               "no default",
-		"struct Row | 0 a Other":                     "no type",
-		"struct Row\nstruct Row":                     "given twice",
-		"newtype Row":                                "one member",
-		"- 0 a unit":                                 "without its enum",
-		"enum Row\n- 0 a":                            "a number, a name and a shape",
-		"enum Row\n- 0 a round":                      "no shape",
-		"enum Row\n- 0 a newtype":                    "one member",
-		"enum Row\n- 0 a unit\n- 0 b unit":           "given twice",
-		"enum Row\n- 0 a unit\n- 1 a unit":           "given twice",
-		"enum Row pair\n- 0 a unit":                  "one member",
-		"enum Row\nstruct Other\n- 0 a unit":         "without its enum",
-		"envelope Row":                               "role",
-		"envelope Row 0 | Other":                     "no type",
-		"struct Row | 0 a u8 default=default_select": "have no Select.items",
+		"thing Row":                                        "no kind",
+		"struct":                                           "a kind and a name",
+		"struct Row loud":                                  "not known",
+		"struct Row | 0 a u8 | 0 b u8":                     "given twice",
+		"struct Row | x a u8":                              "invalid syntax",
+		"struct Row | 5000 a u8":                           "too large",
+		"struct Row | 0 a":                                 "a number, a name and a type",
+		"struct Row | 0 a u8 loud":                         "not known",
+		"struct Row | 0 a u8 default=other":                "not known",
+		"struct Row | 0 a u8 skip=Other::is_none":          "not known",
+		"struct Row | 0 a Row default":                     "default variant",
+		"struct Row | 0 a f64 default":                     "no default",
+		"struct Row | 0 a Other":                           "no type",
+		"struct Row\nstruct Row":                           "given twice",
+		"newtype Row":                                      "one member",
+		"- 0 a unit":                                       "without its enum",
+		"enum Row\n- 0 a":                                  "a number, a name and a shape",
+		"enum Row\n- 0 a round":                            "no shape",
+		"enum Row\n- 0 a newtype":                          "one member",
+		"enum Row\n- 0 a unit\n- 0 b unit":                 "given twice",
+		"enum Row\n- 0 a unit\n- 1 a unit":                 "given twice",
+		"enum Row pair\n- 0 a unit":                        "one member",
+		"enum Row\nstruct Other\n- 0 a unit":               "without its enum",
+		"envelope Row":                                     "role",
+		"envelope Row 0 | Other":                           "no type",
+		"struct Row | 0 a u8 default=default_select":       "have no Select.items",
+		"struct Row | 0 a u8 default=BatchLimits::default": "is not there",
+		"struct Row | 0 a u8 default=BatchLimits::default\nstruct BatchLimits | 0 one u8": "BatchLimits.one has no default",
 	} {
 		_, err := parse(text)
 		if err == nil || !strings.Contains(err.Error(), words) {

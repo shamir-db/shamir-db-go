@@ -264,11 +264,11 @@ func readQueryValue(w walker, value any, depth int) (any, error) {
 				key = strconv.FormatUint(field, 10)
 			}
 			if _, twice := seen[key]; twice {
-				return nil, refuse("the key %q is given twice", key)
+				return nil, refuse("the key %q is given twice", clip(key))
 			}
 			seen[key] = struct{}{}
 			if _, err := readQueryValue(w, entry.Value, depth+1); err != nil {
-				return nil, inMember(err, key)
+				return nil, inMember(err, clip(key))
 			}
 		}
 		if names != 0 && names != len(value) {
