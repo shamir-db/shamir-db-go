@@ -57,7 +57,14 @@ request wraps `form.Request` and is made known to the client by `form.Register`.
 refusal nor `%v` of a builder shows a value: refusals quote names only, and each type has a
 `Format`.
 
-A case of `tests/query` has the name that the same request has in
+Packages `ddl`, `admin` and `migration` build operations with many members of which most
+may be left out. Each of them is a `draft.Object` of `internal/named/draft`: the constructor
+names all members in the order of the wire, a step sets one of them. An operation that the
+server does only with a tag has the step `Confirm`, which writes the word `confirm`; the
+client puts the tag there. `internal/named/canonical` makes the bytes that a checksum is
+computed of, and belongs together with `canonical/` and `security/hmac.rs` of the server.
+
+A case of `tests/query` and of `tests/ddl` has the name that the same request has in
 `named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
 names every operation, variant and member of the package's scope that no case uses. A
 case that only shows a form which the server refuses is marked with the reason.

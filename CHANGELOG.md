@@ -18,3 +18,7 @@
 - Package `query`: builders of reads, filters, expressions, writes, calls, batches,
   cursors and subscriptions. A request is written as named JSON text or lowered to the
   numeric wire without text.
+- Packages `ddl`, `admin` and `migration`: builders of everything that `query` does not
+  build. An operation that destroys something is refused by the server unless its step
+  `Confirm` was called. The checksum of a migration is computed here and is the same as in
+  the other clients.

@@ -46,11 +46,16 @@ type Vocabulary struct {
 	Members map[string]Word
 }
 
-// Word is what a builder says for a member: a call or a parameter.
+// Word is what a builder says for a member: a call or a parameter. It is empty when the
+// builder says nothing of its own there.
 type Word struct {
 	Step string
-	// Inside says how a place goes on behind the word.
-	Inside Inside
+	// Item names an item of a member that is a list: `rule 0`.
+	Item string
+	// Members are the words inside of an object. Without them Inside says how a place
+	// goes on behind the word.
+	Members map[string]Word
+	Inside  Inside
 }
 
 // Inside says what a member holds.
@@ -67,6 +72,8 @@ const (
 	InsideValue
 	// InsideFilter is a filter: `field "age": Gte`.
 	InsideFilter
+	// InsideOperation is an operation with words of its own.
+	InsideOperation
 )
 
 // vocabularies are registered while the program starts and only read afterwards.
@@ -144,7 +151,13 @@ func words(request any, path string) []string {
 	return append(s.words, s.rest()...)
 }
 
-func (s *speaker) say(words ...string) { s.words = append(s.words, words...) }
+func (s *speaker) say(words ...string) {
+	for _, word := range words {
+		if word != "" {
+			s.words = append(s.words, word)
+		}
+	}
+}
 
 // rest is what was not followed.
 func (s *speaker) rest() []string {
@@ -237,15 +250,19 @@ func (s *speaker) own(own Vocabulary, first string, node any) {
 	switch {
 	case own.Call != "" && own.Named:
 		s.say(Quote(own.Call, first))
-	case own.Call != "":
+	default:
 		s.say(own.Call)
 	}
+	s.ownMember(own.Members, node)
+}
+
+func (s *speaker) ownMember(words map[string]Word, node any) {
 	name, inner := s.member(node)
 	if name == "" && len(s.path) > 0 && s.path[0].index < 0 {
 		// The member is missing, and that is the mistake.
 		name, s.path = s.path[0].name, s.path[1:]
 	}
-	word, known := own.Members[name]
+	word, known := words[name]
 	switch {
 	case name == "":
 		return
@@ -254,6 +271,16 @@ func (s *speaker) own(own Vocabulary, first string, node any) {
 		return
 	}
 	s.say(word.Step)
+	if word.Item != "" {
+		if index, item, ok := s.item(inner); ok {
+			s.say(Item(word.Item, index))
+			inner = item
+		}
+	}
+	if word.Members != nil {
+		s.ownMember(word.Members, inner)
+		return
+	}
 	switch word.Inside {
 	case InsideNothing:
 		s.stop()
@@ -263,6 +290,8 @@ func (s *speaker) own(own Vocabulary, first string, node any) {
 		s.value(inner)
 	case InsideFilter:
 		s.filter(inner)
+	case InsideOperation:
+		s.entry(inner)
 	}
 }
 

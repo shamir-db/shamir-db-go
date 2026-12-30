@@ -1,0 +1,289 @@
+package ddl_test
+
+import (
+	"crypto/ed25519"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shamir-db/shamir-db-go/admin"
+	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/query"
+)
+
+// secretText stands in every place of a value; no refusal and no print may show it.
+const secretText = "SeCrEt"
+
+// checkRefusal wants a *query.Error with this text and no value in it.
+func checkRefusal(t *testing.T, request request, want string) {
+	t.Helper()
+	text, err := request.Named()
+	var mistake *query.Error
+	if !errors.As(err, &mistake) || err.Error() != "query: "+want {
+		t.Errorf("\ngot  %s%v\nwant query: %s", text, err, want)
+		return
+	}
+	if strings.Contains(err.Error(), secretText) {
+		t.Errorf("the refusal shows a value: %v", err)
+	}
+}
+
+func TestRefusalsOfOperations(t *testing.T) {
+	rule := func(given ddl.FieldRule) query.Operation { return ddl.AddSchemaRule("t", given) }
+	index := func(kind ddl.IndexKind) query.Operation { return ddl.CreateIndex("t", "i", kind) }
+	word := ddl.FieldType("text")
+	id := query.Identity()
+	for _, row := range []struct {
+		op   query.Operation
+		want string
+	}{
+		{ddl.Op{}, "it is empty: a variable of its type was never set"},
+		{ddl.DropTableOp{}.Repo("a").Confirm(), "it is empty: a variable of its type was never set"},
+		{ddl.CreateDatabase(""), "CreateDatabase: a database has no name"},
+		{ddl.CreateDatabase("\xff"), `CreateDatabase "\xff": the name "\xff" is not valid UTF-8`},
+		{ddl.RenameDatabase("a", ""), `RenameDatabase "a": to: a database has no name`},
+		{ddl.ListIndexes(""), "ListIndexes: a table has no name"},
+		{ddl.DescribeTable("a").Repo(""), `DescribeTable "a": Repo: a repository has no name`},
+		// The first mistake counts.
+		{ddl.CreateTable("").Repo(""), "CreateTable: a table has no name"},
+
+		{ddl.CreateRepo("a").Engine("mem"), `CreateRepo "a": Engine: "mem" is not one of fjall, hybrid, in_memory`},
+		{ddl.CreateRepo("a").Tables("b", ""), `CreateRepo "a": Tables: name 1: a table has no name`},
+		{ddl.CreateRepo("a").Durability(ddl.WALCommit("")), `CreateRepo "a": Durability: WALCommit: "" is not one of buffered, synced`},
+		{ddl.AlterRepo("a"), `AlterRepo "a": no setting is given, so nothing would change`},
+		{ddl.AlterRepo("a", ddl.WALMaxBytes(0)), `AlterRepo "a": WALMaxBytes: the size is at least 1, not 0`},
+		{ddl.AlterRepo("a", ddl.OnWALExceeded("stop")), `AlterRepo "a": OnWALExceeded: "stop" is not one of refuse_writes, declare_gap`},
+		{ddl.AlterRepo("a", ddl.ReplicationServe("all")), `AlterRepo "a": ReplicationServe: "all" is not one of durable, completed_reseed`},
+		{ddl.AlterRepo("a", ddl.ChangelogMaxAge(0)), `AlterRepo "a": ChangelogMaxAge: the time is at least one second`},
+		{ddl.AlterRepo("a", ddl.ChangelogMaxAge(1500*time.Millisecond)), `AlterRepo "a": ChangelogMaxAge: 1.5s is not a number of whole seconds`},
+		{ddl.AlterRepo("a", ddl.ChangelogMaxBytes(0)), `AlterRepo "a": ChangelogMaxBytes: the size is at least 1, not 0`},
+
+		{ddl.CreateTable("a").Retention(ddl.Retention{}), `CreateTable "a": Retention: it is empty: a variable of its type was never set`},
+		{ddl.CreateTable("a").Retention(ddl.Keep(ddl.MinVersions(3))),
+			`CreateTable "a": Retention: Keep: without MaxVersions or MaxAge no version would ever be removed: say so with KeepAll`},
+		{ddl.CreateTable("a").Retention(ddl.Keep(ddl.MinVersions(3), ddl.MaxVersions(2))),
+			`CreateTable "a": Retention: Keep: MinVersions is more than MaxVersions`},
+		{ddl.SetRetention("a", ddl.Keep(ddl.MaxAge(-time.Second))), `SetRetention "a": retention: Keep: MaxAge: -1s is not a number of whole seconds`},
+		{ddl.CreateTable("a").Schema(ddl.Rule(age, ddl.Int), ddl.FieldRule{}.Required()),
+			`CreateTable "a": Schema: rule 1: it is empty: a variable of its type was never set`},
+		{ddl.SetTableSchema("a", ddl.Rule(age, word)), `SetTableSchema "a": rule 0: type: "text" is not one of string, int, f64, bool, bin, list, map, null, any`},
+		{ddl.PurgeHistoryBefore("a", time.Unix(-1, 0)), `PurgeHistoryBefore "a": moment: the time 1969-12-31T23:59:59Z is before 1970`},
+		{ddl.PurgeHistoryBefore("a", time.Unix(1, 1)),
+			`PurgeHistoryBefore "a": moment: the time has a fraction of a millisecond, which would be lost: use its Truncate(time.Millisecond)`},
+		{ddl.PurgeHistoryOlderThan("a", time.Millisecond), `PurgeHistoryOlderThan "a": age: 1ms is not a number of whole seconds`},
+		{ddl.ChangesSince(0).Limit(0), "ChangesSince: Limit: the limit is at least 1, not 0"},
+		{ddl.SetBufferConfig("a", ddl.MaxBytes(1)), `SetBufferConfig "a": it needs MaxBytes and MaxEntries: AlterBufferConfig changes only one of them`},
+		{ddl.AlterBufferConfig("a"), `AlterBufferConfig "a": no setting is given, so nothing would change`},
+		{ddl.AlterBufferConfig("a", ddl.TTL(0)), `AlterBufferConfig "a": TTL: a copy lives at least one millisecond: NoTTL sets no limit`},
+		{ddl.AlterBufferConfig("a", ddl.TTL(time.Microsecond)), `AlterBufferConfig "a": TTL: 1µs is not a number of whole milliseconds`},
+		{ddl.InternerDump().Repo(""), "InternerDump: Repo: a repository has no name"},
+		{ddl.InternerTouch(incarnation), "InternerTouch: no name is given"},
+		{ddl.InternerTouch(incarnation, "a", ""), "InternerTouch: name 1: a field has no name"},
+		{ddl.InternerTouch(incarnation, make([]string, 257)...), "InternerTouch: name 0: a field has no name"},
+		{ddl.InternerTouch(incarnation, strings.Fields(strings.Repeat("a ", 257))...), "InternerTouch: one request takes at most 256 names, not 257"},
+		{ddl.InternerTouch(incarnation, strings.Repeat("a", 257)), "InternerTouch: name 0: the name has more than 256 bytes"},
+
+		{index(nil), `CreateIndex "i": kind: there is none: it is made by Hash, Unique, Sorted, FullText, Functional or Vector`},
+		{index(ddl.SortedIndex{}), `CreateIndex "i": kind: there is none: it is made by Hash, Unique, Sorted, FullText, Functional or Vector`},
+		{ddl.CreateIndex("", "i", ddl.Hash(age)), `CreateIndex "i": table: a table has no name`},
+		{ddl.CreateIndex("t", "", ddl.Hash(age)), "CreateIndex: an index has no name"},
+		{index(ddl.Hash()), `CreateIndex "i": Hash: an index has at least one field`},
+		{index(ddl.Unique(age, id)), `CreateIndex "i": Unique: field 1: the record id is no field: it has neither an index nor a rule`},
+		{index(ddl.Sorted(query.FieldPath{})), `CreateIndex "i": Sorted: field 0: the field is empty: a FieldPath is made by Field, Path or Identity`},
+		{index(ddl.Sorted(age).Include()), `CreateIndex "i": Include: no field is given`},
+		{index(ddl.Sorted(age).Include(name).Include(city)), `CreateIndex "i": Include: it is given twice: name all fields in one call`},
+		{index(ddl.FullText(body, "words")), `CreateIndex "i": FullText: "words" is not one of whitespace, unicode`},
+		{index(ddl.FullText(body, ddl.Ngram(1))), `CreateIndex "i": FullText: Ngram: a piece has 2 to 9 characters, not 1`},
+		{index(ddl.FullText(body, ddl.Ngram(10))), `CreateIndex "i": FullText: Ngram: a piece has 2 to 9 characters, not 10`},
+		{index(ddl.FullText(body, ddl.Stemmed("latin"))), `CreateIndex "i": FullText: Stemmed: "latin" is none of its languages`},
+		{index(ddl.FullText(body, ddl.Unicode).Language("")), `CreateIndex "i": Language: a language has no name`},
+		{index(ddl.Functional(email, "")), `CreateIndex "i": Functional: a function has no name`},
+		{index(ddl.Vector(body, 0, ddl.L2)), `CreateIndex "i": Vector: the number of dimensions is at least 1, not 0`},
+		{index(ddl.Vector(body, 1, "near")), `CreateIndex "i": Vector: "near" is not one of cosine, l2, dot`},
+		{index(ddl.Vector(body, 1, ddl.L2).Quantized("")), `CreateIndex "i": Quantized: "" is not one of sq8`},
+		{ddl.DropIndex("", "i"), `DropIndex "i": table: a table has no name`},
+		{ddl.RenameIndex("t", "i", ""), `RenameIndex "i": to: an index has no name`},
+		// Only the dictionary knows these: the place has the same words.
+		{index(ddl.Hash(age, query.Field("*"))), `CreateIndex "i": field 1: "*" cannot name a field: a name has 1 to 256 bytes, no NUL and is not "*"`},
+		{index(ddl.Sorted(age).Include(query.Field("*"))), `CreateIndex "i": Include: field 0: "*" cannot name a field: a name has 1 to 256 bytes, no NUL and is not "*"`},
+
+		{rule(ddl.Rule(id, ddl.Int)), `AddSchemaRule "t": rule: field: the record id is no field: it has neither an index nor a rule`},
+		{rule(ddl.Rule(age, ddl.Float).MinFloat(math.NaN())), `AddSchemaRule "t": rule: MinFloat: NaN and the infinities are no bounds`},
+		{rule(ddl.Rule(age, ddl.Float).MaxFloat(math.Inf(1))), `AddSchemaRule "t": rule: MaxFloat: NaN and the infinities are no bounds`},
+		{rule(ddl.Rule(age, ddl.Int).OneOf()), `AddSchemaRule "t": rule: OneOf: no value is given, so none would be allowed`},
+		{rule(ddl.Rule(name, ddl.String).OneOf([]string{secretText})),
+			`AddSchemaRule "t": rule: OneOf: item 0: the field is no list: spread a slice, OneOf(query.List(values)...)`},
+		{rule(ddl.Rule(age, ddl.Int).OneOf(1, query.Fn("NOW"))), `AddSchemaRule "t": rule: OneOf: item 1: only data may stand here, not an expression`},
+		{rule(ddl.Rule(age, ddl.Any).OneOf(time.Second)), `AddSchemaRule "t": rule: OneOf: item 0: a value of the Go type time.Duration has no form in a request`},
+		{rule(ddl.Rule(age, ddl.Int).Default(nil)), `AddSchemaRule "t": rule: Default: null is no default: a missing field is read as null anyway`},
+		{rule(ddl.Rule(age, ddl.Map).Default(map[string]any{"a": secretText})),
+			`AddSchemaRule "t": rule: Default: a map is no value here: only a record that is written holds maps`},
+		{rule(ddl.Rule(age, ddl.Int).Default(query.Fn("f", 1, query.Param("p")))),
+			`AddSchemaRule "t": rule: Default: a default is worked out for records of later requests, which have no Result, Param or Event of this one`},
+		{rule(ddl.Rule(age, ddl.List).Default([]any{query.Result("a")})),
+			`AddSchemaRule "t": rule: Default: a default is worked out for records of later requests, which have no Result, Param or Event of this one`},
+		{rule(ddl.Rule(age, ddl.Int).Default(uint64(math.MaxUint64))),
+			`AddSchemaRule "t": rule: Default: an integer beyond i64 has no literal here: write it as a value of a record, or its decimal text to compare it`},
+		{rule(ddl.Rule(age, ddl.List).ArrayOf("")), `AddSchemaRule "t": rule: ArrayOf: "" is not one of string, int, f64, bool, bin, list, map, null, any`},
+		{rule(ddl.Rule(age, ddl.Int).Scalar("")), `AddSchemaRule "t": rule: Scalar: a function has no name`},
+		{rule(ddl.Rule(name, ddl.String).TextFormat("phone")), `AddSchemaRule "t": rule: TextFormat: "phone" is not one of email, url, uuid, date`},
+		{rule(ddl.Rule(age, ddl.Int).Compare("=", total)), `AddSchemaRule "t": rule: Compare: how: "=" is not one of <, <=, ==, !=, >=, >`},
+		{rule(ddl.Rule(age, ddl.Int).Compare(ddl.Less, id)),
+			`AddSchemaRule "t": rule: Compare: other: the record id is no field: it has neither an index nor a rule`},
+		{rule(ddl.Rule(age, ddl.Int).ForeignKey("", total)), `AddSchemaRule "t": rule: ForeignKey: table: a table has no name`},
+		{rule(ddl.Rule(age, ddl.Int).ForeignKey("a", city)),
+			`AddSchemaRule "t": rule: ForeignKey: field: it points at a field of the record itself, not at one inside of it`},
+		{rule(ddl.Rule(age, ddl.Int).ForeignKey("a", total, ddl.OnDelete("drop"))),
+			`AddSchemaRule "t": rule: ForeignKey: OnDelete: "drop" is not one of restrict, cascade, set_null, no_action`},
+		{rule(ddl.Rule(age, ddl.Int).ForeignKey("a", total, ddl.OnUpdate(""))),
+			`AddSchemaRule "t": rule: ForeignKey: OnUpdate: "" is not one of restrict, cascade, set_null, no_action`},
+		{ddl.CreateTable("a").Schema(ddl.Rule(age, ddl.Int), ddl.Rule(query.Field("*"), ddl.Int)),
+			`CreateTable "a": Schema: rule 1: field: "*" cannot name a field: a name has 1 to 256 bytes, no NUL and is not "*"`},
+		{ddl.SetTableSchema("a", ddl.Rule(age, ddl.Map).OneOf(map[string]any{"a": map[string]any{"*": 1}})),
+			`SetTableSchema "a": rule 0: OneOf: item 0: "a": "*": "*" cannot name a field: a name has 1 to 256 bytes, no NUL and is not "*"`},
+		{ddl.RemoveSchemaRule("t", query.FieldPath{}), `RemoveSchemaRule "t": field: the field is empty: a FieldPath is made by Field, Path or Identity`},
+
+		{ddl.CreateFunction("f", ddl.Code{}), `CreateFunction "f": code: the code is empty: it is made by Module or Source`},
+		{ddl.CreateFunction("f", ddl.Module(nil)), `CreateFunction "f": Module: the module is empty`},
+		{ddl.CreateValidator("f", ddl.Source("")), `CreateValidator "f": Source: the source is empty`},
+		{ddl.CheckFunction(ddl.Source(secretText + "\xff")), "CheckFunction: Source: the text is not valid UTF-8"},
+		{ddl.CheckFunction(ddl.Source("a")).Optimize("fast"), `CheckFunction: Optimize: "fast" is not one of auto, now, never`},
+		{ddl.CreateFunction("f", ddl.Source("a")).Visibility("all"), `CreateFunction "f": Visibility: "all" is not one of private, public`},
+		{ddl.CreateFunction("f", ddl.Source("a")).Security("root"), `CreateFunction "f": Security: "root" is not one of invoker, definer`},
+		{ddl.CreateFunction("f", ddl.Source("a")).SecretGrants(""), `CreateFunction "f": SecretGrants: name 0: a secret has no name`},
+		{ddl.CreateFunction("f", ddl.Source("a")).NetGrants(""), `CreateFunction "f": NetGrants: name 0: a host has no name`},
+		{ddl.AlterFunction("f", ""), `AlterFunction "f": how: "" is not one of auto, now, never`},
+		{ddl.CreateFunctionFolder(), "CreateFunctionFolder: a folder has at least one name"},
+		{ddl.RenameFunctionFolder([]string{"a"}, []string{""}), "RenameFunctionFolder: to: name 0: a folder has no name"},
+		{ddl.BindValidator("v", "d", "t", 1000), `BindValidator "v": writes: it sees no kind of write`},
+		{ddl.BindValidator("v", "d", "t", 1000, ddl.Inserts, "read"), `BindValidator "v": writes: kind 1: "read" is not one of insert, update, upsert, delete`},
+		{ddl.BindValidator("v", "d", "t", 100, ddl.Inserts), `BindValidator "v": priority: it is from 1000 to 9999, not 100`},
+		{ddl.BindValidator("v", "", "t", 1000, ddl.Inserts), `BindValidator "v": db: a database has no name`},
+
+		{admin.CreateUser("", secretText), "CreateUser: a user has no name"},
+		{admin.CreateUser("a", ""), `CreateUser "a": password: the password is empty`},
+		{admin.CreateUser("a", secretText+"\xff"), `CreateUser "a": password: the text is not valid UTF-8`},
+		{admin.CreateUser("a", secretText).Roles("b", ""), `CreateUser "a": Roles: name 1: a role has no name`},
+		{admin.GrantRole("a", ""), `GrantRole "a": user: a user has no name`},
+		{admin.DropGroup(admin.Group{}), "DropGroup: group: it is empty: it is made by GroupNamed or GroupWithID"},
+		{admin.RenameGroup(admin.GroupNamed(""), "a"), "RenameGroup: group: a group has no name"},
+		{admin.Chmod(admin.Resource{}, 0), "Chmod: resource: it is empty: it is made by Database, Repo, Table, Function, FunctionFolder, FunctionNamespace or Compiler"},
+		{admin.Chmod(admin.Table("a", "", "b"), 0), "Chmod: resource: a repository has no name"},
+		{admin.Chmod(admin.Database("a"), 0o10000), "Chmod: mode: it is at most 0o7777, not 0o10000: a mode is an octal number and begins with 0o"},
+		{admin.Chown(admin.FunctionFolder(), 1), "Chown: resource: a folder has at least one name: the place of all functions is FunctionNamespace"},
+		{admin.AccessTree().Database(""), "AccessTree: Database: a database has no name"},
+		{admin.CreateReplicationProfile("a"), `CreateReplicationProfile "a": no stream is given`},
+		{admin.CreateReplicationProfile("a", admin.Stream{}), `CreateReplicationProfile "a": stream 0: it is empty: a variable of its type was never set`},
+		{admin.CreateReplicationProfile("a", admin.StreamOf(admin.Scope{})),
+			`CreateReplicationProfile "a": stream 0: scope: it is empty: it is made by WholeDatabase, WholeRepo or OneTable`},
+		{admin.CreateReplicationProfile("a", admin.StreamOf(admin.WholeRepo("a", "b")).Direction("up")),
+			`CreateReplicationProfile "a": stream 0: Direction: "up" is not one of pull, push, both`},
+		{admin.CreateReplicationProfile("a", admin.StreamOf(admin.WholeRepo("a", "b")).Mode("")),
+			`CreateReplicationProfile "a": stream 0: Mode: "" is not one of read_only, read_write`},
+		{admin.CreatePublication("a"), `CreatePublication "a": no scope is given`},
+		{admin.CreatePublication("a", admin.OneTable("a", "", "b")), `CreatePublication "a": scope 0: OneTable: a repository has no name`},
+		{admin.CreateSubscription("a", admin.Subscription{Publication: "b", Profile: "c"}),
+			`CreateSubscription "a": Upstream: the address of the other server is missing`},
+		{admin.CreateSubscription("a", admin.Subscription{Upstream: "u", Profile: "c"}), `CreateSubscription "a": Publication: a publication has no name`},
+		{admin.CreateSubscription("a", admin.Subscription{Upstream: "u", Publication: "b"}), `CreateSubscription "a": Profile: a profile has no name`},
+		{admin.SetSubscriptionProfile("a", ""), `SetSubscriptionProfile "a": profile: a profile has no name`},
+		{admin.CancelJournalHold("main", ""), "CancelJournalHold: a hold has no name"},
+		{admin.StartBackup(""), "StartBackup: to: no directory is given"},
+		{admin.StartExport(admin.Scope{}), "StartExport: scope: it is empty: it is made by WholeDatabase, WholeRepo or OneTable"},
+		{admin.StartExport(admin.WholeRepo("a", "")), "StartExport: WholeRepo: a repository has no name"},
+		{admin.ListActivity("", admin.Sessions), `ListActivity: scope: "" is not one of own, all`},
+		{admin.ListActivity(admin.Own, "tx"), `ListActivity: kind: "tx" is not one of sessions, requests, transactions, cursors, all`},
+		{admin.ListActivity(admin.Own, admin.Sessions).Limit(0), "ListActivity: Limit: the limit is at least 1, not 0"},
+		{admin.ListActivity(admin.Own, admin.Sessions).After(""), "ListActivity: After: the continuation is empty: the last page has none"},
+		{admin.ListShapeStats("").Limit(0), "ListShapeStats: a repository has no name"},
+	} {
+		checkRefusal(t, alone(row.op), `operation "a": `+row.want)
+	}
+}
+
+func TestRefusalsOfRequests(t *testing.T) {
+	key := make(ed25519.PublicKey, 32)
+	for _, row := range []struct {
+		request request
+		want    string
+	}{
+		{admin.Request{}, "the request is empty: a variable of the type Request was never set"},
+		{admin.Request{}.Confirm(), "the request is empty: a variable of the type Request was never set"},
+		{admin.StatusRequest().Confirm(), "StatusRequest: Confirm: the server asks for no confirmation of this request"},
+		{admin.GetRecordRequest("", "a", "b", recordID), `GetRecordRequest "b": db: a database has no name`},
+		{admin.DDLOpStatusRequest("a", "b", "c", ""), `DDLOpStatusRequest "c": id: the operation has no name`},
+		{admin.CreateScramUserRequest("a", ""), `CreateScramUserRequest "a": password: the password is empty`},
+		{admin.CreateScramUserRequest("a", secretText, "").Confirm(), `CreateScramUserRequest "a": roles: name 0: a role has no name`},
+		{admin.SetSuperuserRequest("", true), "SetSuperuserRequest: a user has no name"},
+		{admin.SetReplicatorRequest("", true), "SetReplicatorRequest: a user has no name"},
+		{admin.KickSessionRequest("", 1), "KickSessionRequest: a user has no name"},
+		{admin.ListAuthKeysRequest(admin.ForUser("")), "ListAuthKeysRequest: ForUser: a user has no name"},
+		{admin.BeginAuthKeyEnrollmentRequest(key[:31], "a"), "BeginAuthKeyEnrollmentRequest: key: it has 32 bytes, not 31"},
+		{admin.BeginAuthKeyEnrollmentRequest(key, strings.Repeat("a", 129)), "BeginAuthKeyEnrollmentRequest: label: the label has more than 128 bytes"},
+		{admin.BeginAuthKeyEnrollmentRequest(key, "a\nb"), "BeginAuthKeyEnrollmentRequest: label: the label has a control character"},
+		{admin.AddAuthKeyRequest("", key, make([]byte, 64)), "AddAuthKeyRequest: challenge: the challenge has no name"},
+		{admin.AddAuthKeyRequest("a", key, nil), "AddAuthKeyRequest: signature: it has 64 bytes, not 0"},
+		{admin.RevokeAuthKeyRequest("a b"), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},
+		{admin.RevokeAuthKeyRequest("é"), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},
+		{admin.RevokeAuthKeyRequest(strings.Repeat("a", 65)), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},
+		{admin.ReplHelloRequest(""), "ReplHelloRequest: a node has no name"},
+		{admin.ReplHelloRequest("a", ""), `ReplHelloRequest "a": capabilities: name 0: a capability has no name`},
+		{admin.ReplPullRequest("a", "b", 0, 0), `ReplPullRequest "b": limit: it is at least 1, not 0`},
+		{admin.ReplPullRequest("a", "b", 0, 1, admin.WaitForChanges(time.Microsecond)),
+			`ReplPullRequest "b": WaitForChanges: 1µs is not a number of whole milliseconds`},
+		{admin.ReplPullRequest("a", "b", 0, 1, admin.WaitForChanges(50*24*time.Hour)), `ReplPullRequest "b": WaitForChanges: 1200h0m0s is too long`},
+	} {
+		checkRefusal(t, row.request, row.want)
+	}
+}
+
+// Nothing that a log may get has a value in it, and every type says what it is.
+func TestPrinting(t *testing.T) {
+	secret := ddl.Rule(name, ddl.String).OneOf(secretText).Default(secretText)
+	for _, row := range []struct {
+		given any
+		want  string
+	}{
+		{ddl.Op{}, "empty{}"},
+		{ddl.CreateTable("a").Repo("b").Schema(secret), `ddl.CreateTableOp{CreateTable "b", "a"}`},
+		{ddl.CreateTable("a").Repo("main"), `ddl.CreateTableOp{CreateTable "a"}`},
+		{ddl.RenameDatabase("a", "b"), `ddl.Op{RenameDatabase "a"}`},
+		{ddl.ListDatabases(), "ddl.Op{ListDatabases}"},
+		{ddl.DescribeTable("a"), `ddl.ScopedOp{DescribeTable "a"}`},
+		{ddl.CreateRepo("a"), `ddl.CreateRepoOp{CreateRepo "a"}`},
+		{ddl.AddSchemaRule("a", secret), `ddl.AddSchemaRuleOp{AddSchemaRule "a"}`},
+		{ddl.CreateFunction("a", ddl.Source(secretText)).SecretGrants(secretText), `ddl.CreateFunctionOp{CreateFunction "a"}`},
+		{ddl.CheckFunction(ddl.Source(secretText)), "ddl.CheckFunctionOp{CheckFunction}"},
+		{ddl.Source(secretText), "ddl.Code{source}"},
+		{ddl.Module([]byte(secretText)), "ddl.Code{wasm}"},
+		{ddl.CreateIndex("a", "b", ddl.Hash(age)), `ddl.CreateIndexOp{CreateIndex "b"}`},
+		{ddl.Sorted(age), "ddl.IndexKind{Sorted}"},
+		{secret, "ddl.FieldRule{}"},
+		{ddl.KeepAll(), "ddl.Retention{}"},
+		{ddl.ChangesSince(5), "ddl.ChangesSinceOp{ChangesSince}"},
+		{admin.CreateUser("a", secretText).Confirm(), `admin.CreateUserOp{CreateUser "a"}`},
+		{admin.GrantRole("a", "b"), `admin.GatedOp{GrantRole "a"}`},
+		{admin.DropGroup(admin.GroupWithID(5)), "admin.DropOp{DropGroup}"},
+		{admin.GroupWithID(5), "admin.Group{id 5}"},
+		{admin.GroupNamed("a"), `admin.Group{name "a"}`},
+		{admin.Database("a"), "admin.Resource{database}"},
+		{admin.WholeDatabase("a"), "admin.Scope{WholeDatabase}"},
+		{admin.StreamOf(admin.WholeDatabase("a")), "admin.Stream{}"},
+		{admin.Subscription{Upstream: secretText, Publication: "a", Profile: "b"}, `admin.Subscription{publication "a", profile "b"}`},
+		{admin.StartBackup(secretText), "admin.Op{StartBackup}"},
+		{admin.ListShapeStats("a"), `admin.ListShapeStatsOp{ListShapeStats "a"}`},
+		{admin.CreateScramUserRequest("a", secretText), `admin.Request{CreateScramUserRequest "a"}`},
+		{admin.GetRecordRequest("a", "b", "c", recordID), `admin.Request{GetRecordRequest "b", "c"}`},
+		{admin.StatusRequest(), "admin.Request{StatusRequest}"},
+		{admin.Request{}, "empty{}"},
+	} {
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q", "%x"} {
+			if got := fmt.Sprintf(verb, row.given); got != row.want {
+				t.Errorf("%s: got %s, want %s", verb, got, row.want)
+			}
+		}
+	}
+}
