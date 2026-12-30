@@ -15,3 +15,8 @@
 - Login with a password and with a key, reconnect and signed requests, internal
   and without a network. First dependencies: `golang.org/x/crypto` for Argon2id
   and `golang.org/x/text` for the normal form of account names.
+- Connections, internal: TCP with TLS 1.3, TCP without TLS on loopback, native
+  WebSocket, Unix sockets and named pipes; requests and their replies by number,
+  reconnect with growing pauses, and a file for the pins of known servers. New
+  dependencies: `github.com/coder/websocket` and `github.com/Microsoft/go-winio`.
+- Live tests against a real server on Linux and Windows.

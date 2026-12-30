@@ -71,7 +71,8 @@ func Normalize(name string) (string, error) {
 
 // changesMeaning reports a character the profile forbids although a later step
 // would hide it: one with a compatibility or a singleton form (RFC 8264, 9.17),
-// such as the Kelvin sign, and the jamo that compose to Hangul syllables (9.9).
+// such as the Kelvin sign, the jamo that compose to Hangul syllables (9.9), and
+// a letter in title case, which is no letter of a name but has a lower case.
 func changesMeaning(r rune) bool {
 	if r < utf8.RuneSelf {
 		return false
@@ -80,7 +81,7 @@ func changesMeaning(r rune) bool {
 	case r >= 0x1100 && r <= 0x11ff, r >= 0xa960 && r <= 0xa97f, r >= 0xd7b0 && r <= 0xd7ff:
 		return true
 	}
-	return norm.NFKC.String(string(r)) != string(r)
+	return unicode.Is(unicode.Lt, r) || norm.NFKC.String(string(r)) != string(r)
 }
 
 // width maps full-width ASCII, the ideographic space and half-width katakana.

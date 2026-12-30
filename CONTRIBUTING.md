@@ -25,6 +25,18 @@ All other checks, including tests and `govulncheck`, run in CI only. Do not
 build or test locally. `gofmt -d .` reports formatting differences without
 editing files.
 
+## Tests against a server
+
+`tests/live` runs against a real `shamir-server`. `SHAMIR_SERVER_BIN` names the
+program; the tests start it with a configuration and a data directory of their
+own. Without the variable they are skipped, which `go test -v` says.
+
+The CI job `live` builds the server on Linux and Windows from the commit that
+`testdata/contract/manifest.json` records, keeps the program by that commit, and
+fails when a live test is skipped or does not run. A manual run of the workflow
+takes another commit in `server_commit`: so a change of the server is tried
+against this client before it is merged.
+
 ## Repository layout
 
 Keep each checked directory to at most **7 direct entries** and each checked

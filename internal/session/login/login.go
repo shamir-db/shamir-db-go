@@ -24,10 +24,11 @@
 //  9. After fault.ErrReconnectRefused, or a transport error before the proof (a
 //     full server closes even before TLS), try again after a pause, a few
 //     times, then log in. The server takes 10 connections per second and
-//     subnet, fewer in the first minute after its start.
+//     subnet, fewer in the first minute after its start. Call Forget on the
+//     state when you give up: until then it keeps the key of the session.
 //  10. After a reconnect call Wipe on the old Session: it holds the same key.
-//  11. Call End after a logout, after a password change, and when the server
-//     answers session_expired or session_invalidated.
+//  11. Call End after a logout and after a password change, and Invalidated when
+//     the server answers session_expired or session_invalidated.
 //  12. Clear a sent frame that held secrets: the first one of a reconnect and the
 //     body of a password change. Session.Send clears its own.
 package login

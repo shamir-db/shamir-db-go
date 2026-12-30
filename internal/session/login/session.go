@@ -188,6 +188,15 @@ func (s *Session) Wipe() {
 	s.holder.Wipe()
 }
 
+// Invalidated is what the answers session_expired and session_invalidated mean.
+// They end the session only if this is its newest connection and no reconnect
+// has sent its proof: a request on a connection that a reconnect has replaced
+// gets them too, while the session lives on. Else it is Wipe.
+func (s *Session) Invalidated() {
+	s.life.endOf(s.grant.Generation)
+	s.Wipe()
+}
+
 // End is Wipe for a session that no longer exists on the server, after a
 // logout or a password change: its resume states are refused too.
 func (s *Session) End() {

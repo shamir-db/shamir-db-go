@@ -58,6 +58,8 @@ type life struct {
 	newest *generation
 	// sent is set from that proof until its grant came or did not come.
 	sent bool
+	// forgotten is final: no generation is kept any more.
+	forgotten bool
 }
 
 // advance keeps the generation of a new grant.
@@ -66,7 +68,7 @@ func (l *life) advance(g *generation) {
 	defer l.mu.Unlock()
 	l.drop()
 	l.sent = false
-	if l.over {
+	if l.over || l.forgotten {
 		g.wipe()
 		return
 	}
@@ -154,6 +156,17 @@ func (l *life) end() {
 	l.drop()
 }
 
+// endOf ends the session if number is its newest generation. While a proof is
+// out nobody knows: the answer may be about the generation before.
+func (l *life) endOf(number uint64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.newest != nil && l.newest.number == number {
+		l.over = true
+		l.drop()
+	}
+}
+
 func (l *life) ended() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -170,8 +183,8 @@ func (l *life) ended() bool {
 // The state is forgotten when that proof stays without a grant, when the
 // server proves that it has another generation, and when the session has
 // expired; then fault.ErrPrimaryLoginRequired says that only a login helps.
-// Any other failure keeps it. It is for memory only and for several
-// goroutines.
+// Any other failure keeps it: call Forget when you give up. It is for memory
+// only and for several goroutines.
 type ResumeState struct {
 	life        *life
 	account     string
@@ -180,12 +193,14 @@ type ResumeState struct {
 	expiresAtNS uint64
 }
 
-// ResumeState returns what continues this session later.
+// ResumeState returns what continues this session later. After Forget, of this
+// state or another one of the session, there is none: the answer is
+// fault.ErrPrimaryLoginRequired although the connection goes on.
 func (s *Session) ResumeState() (*ResumeState, error) {
 	l := s.life
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.over || l.newest == nil && !l.sent {
+	if l.over || l.forgotten || l.newest == nil && !l.sent {
 		return nil, sessionOver("reconnect")
 	}
 	l.held = true
@@ -203,10 +218,13 @@ func (s *ResumeState) Pin() identity.Pin { return s.pin }
 // ExpiresAtNS is when the session ends at the latest.
 func (s *ResumeState) ExpiresAtNS() uint64 { return s.expiresAtNS }
 
-// Forget gives every state of the session up. A live connection goes on.
+// Forget gives every state of the session up for good. A live connection goes
+// on, and so does a reconnect whose proof was sent, but nothing continues the
+// session after them.
 func (s *ResumeState) Forget() {
 	s.life.mu.Lock()
 	defer s.life.mu.Unlock()
+	s.life.held, s.life.forgotten = false, true
 	s.life.drop()
 }
 

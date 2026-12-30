@@ -2,6 +2,7 @@ package account
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -64,6 +65,15 @@ func TestNormalizeRefuses(t *testing.T) {
 		"jamo after a syllable":       "\ud558\u11ab",
 		"old jamo":                    "\ua960",
 		"old jamo of the second list": "\ud7b0",
+		"Greek letter in title case":  "\u1f88",
+	}
+	// All of them, in the three rows of eight and alone.
+	titles := []rune{0x1fbc, 0x1fcc, 0x1ffc}
+	for i := range rune(8) {
+		titles = append(titles, 0x1f88+i, 0x1f98+i, 0x1fa8+i)
+	}
+	for _, r := range titles {
+		cases[fmt.Sprintf("title case %U", r)] = "a" + string(r)
 	}
 	for name, raw := range cases {
 		_, err := Normalize(raw)

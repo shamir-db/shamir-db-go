@@ -209,6 +209,76 @@ func TestResumeForgets(t *testing.T) {
 	}
 }
 
+// TestForgetDuringAReconnect gives the state up between the proof and the
+// grant: the connection comes, but nothing continues the session after it.
+func TestForgetDuringAReconnect(t *testing.T) {
+	s, session := loggedIn(t)
+	state := stateOf(t, session)
+	h, challenge := s.startResume(state)
+	proof, err := h.Next(context.Background(), challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Forget()
+	if _, err := h.Next(context.Background(), s.onReconnectProof(proof)); err != nil {
+		t.Fatal(err)
+	}
+	next := h.Session()
+	mustNeedALogin(t, s, state)
+	if _, err := next.ResumeState(); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		t.Errorf("a new state after Forget: %v", err)
+	}
+	request, err := sent(next, 1, nil)
+	if err != nil {
+		t.Fatalf("the connection after Forget: %v", err)
+	}
+	s.onRequest(request)
+}
+
+// TestInvalidated has the answers session_invalidated and session_expired on
+// the newest connection, on one a reconnect has replaced, and in between.
+func TestInvalidated(t *testing.T) {
+	s, session := loggedIn(t)
+	state := stateOf(t, session)
+	session.Invalidated()
+	mustNeedALogin(t, s, state)
+
+	s, session = loggedIn(t)
+	state = stateOf(t, session)
+	h, err := s.resume(s.resumeConfig(state), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := h.Session()
+	session.Invalidated()
+	if _, err := sent(session, 1, nil); !errors.Is(err, fault.ErrPrimaryLoginRequired) {
+		t.Errorf("a request on the old connection: %v", err)
+	}
+	if _, err := sent(next, 1, nil); err != nil {
+		t.Errorf("the old connection ended the live session: %v", err)
+	}
+	if h, err = s.resume(s.resumeConfig(state), nil); err != nil {
+		t.Fatalf("the state of the live session: %v", err)
+	}
+
+	next = h.Session()
+	h, challenge := s.startResume(state)
+	proof, err := h.Next(context.Background(), challenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.Invalidated()
+	if _, err := h.Next(context.Background(), s.onReconnectProof(proof)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sent(h.Session(), 1, nil); err != nil {
+		t.Errorf("the answer to an old request ended the reconnect: %v", err)
+	}
+	// End is for a session that is gone, whichever connection says so.
+	next.End()
+	mustNeedALogin(t, s, state)
+}
+
 // startResume starts a reconnect and returns the server's challenge.
 func (s *server) startResume(state *login.ResumeState) (*login.Handshake, []byte) {
 	s.t.Helper()
