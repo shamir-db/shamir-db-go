@@ -67,21 +67,6 @@ func TestNormalizeRefuses(t *testing.T) {
 	}
 }
 
-func TestNormalisationData(t *testing.T) {
-	tables, err := loadNFC()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(tables.decompose) != 2061 || len(tables.compose) != 941 || len(tables.class) != 922 {
-		t.Errorf("%d decompositions, %d compositions, %d classes", len(tables.decompose), len(tables.compose), len(tables.class))
-	}
-	for _, line := range []string{"nonsense", "C0=zz+300", "C0=41", "zz=41+300", "300-2FF:1", "300-301:999", "300:1"} {
-		if _, err := parseNFC(line); err == nil {
-			t.Errorf("the line %q is accepted", line)
-		}
-	}
-}
-
 func TestCheckNewPassword(t *testing.T) {
 	good := []string{"twelve chars", "пароль из слов", strings.Repeat("ab", 512)}
 	for _, password := range good {

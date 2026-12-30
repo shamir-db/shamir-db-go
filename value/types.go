@@ -4,7 +4,8 @@ package value
 import (
 	"errors"
 	"fmt"
-	"math/big"
+
+	"github.com/shamir-db/shamir-db-go/internal/ids"
 )
 
 // Decimal is an exact base-10 value represented by its validated lexical form.
@@ -79,6 +80,18 @@ type List []any
 // returned by SchemaOf with FromWireWithSchema to retain its type on decode.
 type Set []any
 
+// Object is an object whose members have an order: the form of a request, and of its
+// parts. In a record it is a map of field names, like map[string]any, but it is read as
+// a tag or an expression when its names say so: `$i64`, `$fn`. A map[string]any is
+// always data.
+type Object []Member
+
+// Member is one member of an Object.
+type Member struct {
+	Name  string
+	Value any
+}
+
 // FieldID is a repository field identifier. Zero is not a valid field id.
 type FieldID uint64
 
@@ -106,71 +119,15 @@ func ParseDecimal(text string) (Decimal, error) {
 
 // ParseRecordID strictly parses canonical base58btc text for a 16-byte ID.
 func ParseRecordID(text string) (RecordID, error) {
-	var id RecordID
-	if len(text) < 16 || len(text) > 22 {
-		return id, ErrInvalidRecordID
-	}
-	leading := 0
-	for leading < len(text) && text[leading] == '1' {
-		leading++
-	}
-	value := new(big.Int)
-	for i := 0; i < len(text); i++ {
-		digit := base58Index(text[i])
-		if digit < 0 {
-			return id, ErrInvalidRecordID
-		}
-		value.Mul(value, base58Radix)
-		value.Add(value, big.NewInt(int64(digit)))
-	}
-	decoded := value.Bytes()
-	width := leading + len(decoded)
-	if width != len(id) {
-		return id, ErrInvalidRecordID
-	}
-	copy(id[leading:], decoded)
-	if id.String() != text {
+	id, ok := ids.ParseRecord(text)
+	if !ok {
 		return RecordID{}, ErrInvalidRecordID
 	}
 	return id, nil
 }
 
 // String returns the canonical base58btc representation of the record id.
-func (id RecordID) String() string {
-	leading := 0
-	for leading < len(id) && id[leading] == 0 {
-		leading++
-	}
-	value := new(big.Int).SetBytes(id[:])
-	encoded := make([]byte, 0, 22)
-	for value.Sign() > 0 {
-		quotient, remainder := new(big.Int), new(big.Int)
-		quotient.QuoRem(value, base58Radix, remainder)
-		encoded = append(encoded, base58Alphabet[remainder.Int64()])
-		value = quotient
-	}
-	for i := 0; i < leading; i++ {
-		encoded = append(encoded, '1')
-	}
-	for left, right := 0, len(encoded)-1; left < right; left, right = left+1, right-1 {
-		encoded[left], encoded[right] = encoded[right], encoded[left]
-	}
-	return string(encoded)
-}
-
-var (
-	base58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
-	base58Radix    = big.NewInt(58)
-)
-
-func base58Index(char byte) int {
-	for i := 0; i < len(base58Alphabet); i++ {
-		if base58Alphabet[i] == char {
-			return i
-		}
-	}
-	return -1
-}
+func (id RecordID) String() string { return ids.FormatRecord(id) }
 
 func validDecimal(text string) bool {
 	if text == "" {

@@ -10,10 +10,10 @@ import (
 )
 
 const (
-	maxSize       = 16 << 20
-	maxDepth      = 256
-	maxContainer  = 1 << 16
-	maxValueCount = 1 << 20
+	maxSize  = 16 << 20
+	maxDepth = 256
+	// maxValueCount covers the largest reply, a dump of a million field names.
+	maxValueCount = 1 << 22
 )
 
 // Entry is one ordered MessagePack map entry. Map entries are never sorted or
@@ -136,9 +136,6 @@ func (e *encoder) value(v any, depth int) error {
 		if depth > maxDepth {
 			return errors.New("msgpack: nesting depth exceeds limit")
 		}
-		if len(x) > maxContainer {
-			return errors.New("msgpack: array count exceeds limit")
-		}
 		if err := e.addSize(arrayHeaderSize(len(x))); err != nil {
 			return err
 		}
@@ -151,9 +148,6 @@ func (e *encoder) value(v any, depth int) error {
 	case Map:
 		if depth > maxDepth {
 			return errors.New("msgpack: nesting depth exceeds limit")
-		}
-		if len(x) > maxContainer {
-			return errors.New("msgpack: map count exceeds limit")
 		}
 		if err := e.addSize(mapHeaderSize(len(x))); err != nil {
 			return err
@@ -744,9 +738,6 @@ func (d *decoder) fixExtValue(n uint64) (Ext, error) {
 func (d *decoder) checkContainer(count uint64, depth int, multiplier uint64) (int, error) {
 	if depth > maxDepth {
 		return 0, errors.New("msgpack: nesting depth exceeds limit")
-	}
-	if count > maxContainer {
-		return 0, errors.New("msgpack: container count exceeds limit")
 	}
 	if count > uint64(maxValueCount-d.nodes)/multiplier {
 		return 0, errors.New("msgpack: value count exceeds limit")

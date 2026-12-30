@@ -5,10 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -17,10 +14,11 @@ import (
 )
 
 const (
-	numericVectorsPath = "../../testdata/contract/crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
-	futureRepliesPath  = "../../testdata/contract/docs/guide-docs/client-server-protocol-spec/future-replies.txt"
-	nodeRequestsPath   = "../../testdata/contract/crates/client/shamir-client-node/src/tests/golden/requests.txt"
-	nodeRepliesPath    = "../../testdata/contract/crates/client/shamir-client-node/src/tests/golden/replies.txt"
+	contract           = "../../testdata/contract/"
+	numericVectorsPath = contract + "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json"
+	futureRepliesPath  = contract + "docs/guide-docs/client-server-protocol-spec/future-replies.txt"
+	nodeRequestsPath   = contract + "crates/client/shamir-client-node/src/tests/golden/requests.txt"
+	nodeRepliesPath    = contract + "crates/client/shamir-client-node/src/tests/golden/replies.txt"
 )
 
 type numericVector struct {
@@ -30,341 +28,211 @@ type numericVector struct {
 	Kind         string `json:"kind"`
 	Hex          string `json:"hex"`
 	CanonicalHex string `json:"canonicalHex"`
-	Error        string `json:"error"`
-	NilForm      bool   `json:"nilForm"`
 }
 
-type capturedBody struct {
-	Name string
-	Hex  string
-	Body []byte
+// typeName leaves out the module path of the vector file: `serde_bytes::ByteBuf`.
+func (vector numericVector) typeName() string {
+	return vector.Type[strings.LastIndexByte(vector.Type, ':')+1:]
 }
 
-func readContractFile(t *testing.T, name string) []byte {
+func readFile(t testing.TB, name string) []byte {
 	t.Helper()
-	body, err := os.ReadFile(filepath.Clean(name))
+	body, err := os.ReadFile(name)
 	if err != nil {
-		t.Fatalf("read contract fixture %s: %v", name, err)
+		t.Fatal(err)
 	}
 	return body
 }
 
-func decodeHex(t *testing.T, name, text string) []byte {
+func unhex(t testing.TB, text string) []byte {
 	t.Helper()
 	body, err := hex.DecodeString(text)
 	if err != nil {
-		t.Fatalf("%s has invalid hex: %v", name, err)
+		t.Fatal(err)
 	}
 	return body
 }
 
-func loadNumericVectors(t *testing.T) []numericVector {
+func numericVectors(t testing.TB) []numericVector {
 	t.Helper()
 	var vectors []numericVector
-	if err := json.Unmarshal(readContractFile(t, numericVectorsPath), &vectors); err != nil {
-		t.Fatalf("decode numeric vector JSON: %v", err)
+	if err := json.Unmarshal(readFile(t, numericVectorsPath), &vectors); err != nil {
+		t.Fatal(err)
 	}
 	return vectors
 }
 
-func loadCapturedBodies(t *testing.T, path string) []capturedBody {
+// rows are the lines of a file of the contract that are no comments, in columns.
+func rows(t testing.TB, path string, columns int) [][]string {
 	t.Helper()
-	var bodies []capturedBody
-	for lineNumber, line := range strings.Split(string(readContractFile(t, path)), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
+	var found [][]string
+	for number, line := range strings.Split(string(readFile(t, path)), "\n") {
+		if line = strings.TrimSpace(line); line == "" || line[0] == '#' {
 			continue
 		}
 		fields := strings.Fields(line)
-		if len(fields) != 2 {
-			t.Fatalf("%s:%d: expected name and hex body, got %q", path, lineNumber+1, line)
+		if len(fields) != columns {
+			t.Fatalf("%s:%d: %d columns, want %d", path, number+1, len(fields), columns)
 		}
-		bodies = append(bodies, capturedBody{
-			Name: fields[0],
-			Hex:  fields[1],
-			Body: decodeHex(t, fields[0], fields[1]),
-		})
+		found = append(found, fields)
 	}
-	if len(bodies) == 0 {
-		t.Fatalf("%s has no captured bodies", path)
+	if len(found) == 0 {
+		t.Fatalf("%s has no rows", path)
 	}
-	return bodies
+	return found
 }
 
-func decodeResponse(body []byte) (any, error) {
-	return wire.DecodeFamily("root", "DbResponse", body)
-}
-
-func encodeVectorTree(family, typeName string, decoded any) ([]byte, error) {
-	if family == "root" && typeName == "DbRequest" {
-		return wire.EncodeRequest(decoded)
-	}
-	return msgpack.Encode(decoded)
-}
-
-func TestNumericVectorsByFamily(t *testing.T) {
-	vectors := loadNumericVectors(t)
-	if len(vectors) == 0 {
-		t.Fatal("numeric_vectors.json contains no vectors")
-	}
+// The class of a refusal in the vectors is that of the Rust decoder and no contract: a
+// refused row has to be refused, by a validator that exists.
+func TestNumericVectors(t *testing.T) {
 	accepted, refused := 0, 0
-	for _, vector := range vectors {
-		vector := vector
+	for _, vector := range numericVectors(t) {
 		t.Run(vector.Family+"/"+vector.Name, func(t *testing.T) {
-			body := decodeHex(t, vector.Name, vector.Hex)
-			decoded, err := wire.DecodeFamily(vector.Family, vector.Type, body)
-
+			decoded, err := wire.DecodeType(vector.typeName(), unhex(t, vector.Hex))
+			if errors.Is(err, wire.ErrNoValidator) {
+				t.Fatal(err)
+			}
 			switch vector.Kind {
 			case "accept":
 				accepted++
 				if err != nil {
-					if isUnhandledFamilyError(err) {
-						t.Fatalf("family=%q row=%q type=%q expected=handled family got=unhandled family: %v", vector.Family, vector.Name, vector.Type, err)
-					}
-					t.Fatalf("family=%q row=%q type=%q expected=accept got=reject: %v", vector.Family, vector.Name, vector.Type, err)
+					t.Fatalf("%s is refused: %v", vector.Type, err)
 				}
-				encoded, encodeErr := encodeVectorTree(vector.Family, vector.Type, decoded)
-				if encodeErr != nil {
-					t.Fatalf("family=%q row=%q type=%q expected=encodable tree got=encode error: %v", vector.Family, vector.Name, vector.Type, encodeErr)
+				want := vector.CanonicalHex
+				if want == "" {
+					want = vector.Hex
 				}
-				expectedHex := vector.Hex
-				if vector.CanonicalHex != "" {
-					expectedHex = vector.CanonicalHex
-				}
-				want := decodeHex(t, vector.Name+" expected canonical", expectedHex)
-				if !bytes.Equal(encoded, want) {
-					t.Fatalf("family=%q row=%q type=%q expected=%s got=%x", vector.Family, vector.Name, vector.Type, expectedHex, encoded)
+				if encoded, err := msgpack.Encode(decoded); err != nil || hex.EncodeToString(encoded) != want {
+					t.Fatalf("%s became %x, %v, want %s", vector.Type, encoded, err, want)
 				}
 			case "reject":
 				refused++
 				if err == nil {
-					t.Fatalf("family=%q row=%q type=%q expected=reject class=%q got=accept", vector.Family, vector.Name, vector.Type, vector.Error)
-				}
-				gotClass := wire.ClassifyError(vector.Type, body, err)
-				if gotClass != vector.Error {
-					t.Fatalf("family=%q row=%q type=%q expected=reject class=%q got=%q: %v", vector.Family, vector.Name, vector.Type, vector.Error, gotClass, err)
+					t.Fatalf("%s is accepted: %s", vector.Type, vector.Hex)
 				}
 			default:
-				t.Fatalf("family=%q row=%q type=%q expected=accept or reject got=unknown kind %q", vector.Family, vector.Name, vector.Type, vector.Kind)
+				t.Fatalf("a row of the kind %q", vector.Kind)
 			}
 		})
 	}
-	if accepted == 0 || refused == 0 {
-		t.Fatalf("numeric vector coverage incomplete: accepted=%d refused=%d", accepted, refused)
-	}
-}
-
-func isUnhandledFamilyError(err error) bool {
-	return errors.Is(err, wire.ErrNoFamilyRunner)
-}
-
-func TestMissingFamilyRunnerFailsBeforeDecode(t *testing.T) {
-	_, err := wire.DecodeFamily("no-runner", "UnknownType", []byte{0xc1})
-	if !errors.Is(err, wire.ErrNoFamilyRunner) {
-		t.Fatalf("expected explicit missing-family-runner error before malformed input decode, got %v", err)
+	if accepted < 300 || refused < 300 {
+		t.Errorf("only %d rows were accepted and %d refused", accepted, refused)
 	}
 }
 
 func TestFutureErrorReplies(t *testing.T) {
-	for lineNumber, line := range strings.Split(string(readContractFile(t, futureRepliesPath)), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		fields := strings.Split(line, "\t")
-		if len(fields) != 3 {
-			t.Fatalf("future-replies.txt:%d: expected three tab-separated fields", lineNumber+1)
-		}
-		name, replyHex, expectedCode := fields[0], fields[1], fields[2]
-		t.Run(name, func(t *testing.T) {
-			body := decodeHex(t, name, replyHex)
-			decoded, err := decodeResponse(body)
-			if err != nil {
-				t.Fatalf("future error reply refused: %v", err)
-			}
-			code, ok := topLevelFaultCode(decoded)
-			if !ok {
-				t.Fatalf("future error reply has no numeric fault code in its error body: %#v", decoded)
-			}
-			want, err := expectedFaultCode(expectedCode)
+	for _, row := range rows(t, futureRepliesPath, 3) {
+		t.Run(row[0], func(t *testing.T) {
+			decoded, err := wire.DecodeResponse(unhex(t, row[1]))
 			if err != nil {
 				t.Fatal(err)
 			}
-			if code != want {
-				t.Fatalf("fault code = %d, want %d (%s)", code, want, expectedCode)
+			reply, ok := decoded.(msgpack.Map)
+			if !ok || len(reply) != 1 {
+				t.Fatalf("no error reply: %v", decoded)
+			}
+			var fault *wire.FaultError
+			if err := wire.InterpretFault(reply[0].Value); !errors.As(err, &fault) {
+				t.Fatalf("no fault: %v", err)
+			}
+			known := map[string]uint64{"validation": 6, "internal": 10}
+			if code, named := known[row[2]]; named {
+				if fault.Code != code || fault.Unknown {
+					t.Errorf("got %v, want %s", fault, row[2])
+				}
+			} else if fault.Error() != row[2] || !fault.WriteOutcomeUnknown {
+				t.Errorf("got %v, want %s", fault, row[2])
 			}
 		})
 	}
 }
 
-func topLevelFaultCode(value any) (uint64, bool) {
-	root, ok := value.(msgpack.Map)
-	if !ok {
-		return 0, false
+// The bodies that the binding for Node sends and gets.
+func TestNodeCapturedRequestsAndReplies(t *testing.T) {
+	batches := map[string]bool{"mk": true, "t": true, "dump": true, "touch": true, "w": true, "r": true}
+	for _, row := range rows(t, nodeRequestsPath, 2) {
+		t.Run("request/"+row[0], func(t *testing.T) {
+			typeName, encode := "DbRequest", wire.EncodeRequest
+			if batches[row[0]] {
+				typeName, encode = "BatchRequest", wire.EncodeBatchRequest
+			}
+			decoded, err := wire.DecodeType(typeName, unhex(t, row[1]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if encoded, err := encode(decoded); err != nil || hex.EncodeToString(encoded) != row[1] {
+				t.Errorf("became %x, %v, want %s", encoded, err, row[1])
+			}
+		})
 	}
-	response, ok := mapLookup(root, uint64(14)) // DbResponse::Error
-	if !ok {
-		return 0, false
+	for _, row := range rows(t, nodeRepliesPath, 2) {
+		t.Run("reply/"+row[0], func(t *testing.T) {
+			decoded, err := wire.DecodeResponse(unhex(t, row[1]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if encoded, err := msgpack.Encode(decoded); err != nil || hex.EncodeToString(encoded) != row[1] {
+				t.Errorf("became %x, %v, want %s", encoded, err, row[1])
+			}
+		})
 	}
-	fault, ok := response.(msgpack.Map)
-	if !ok {
-		return 0, false
-	}
-	code, ok := mapLookup(fault, uint64(0))
-	if !ok {
-		return 0, false
-	}
-	numeric, ok := code.(uint64)
-	return numeric, ok
 }
 
-func mapLookup(entries msgpack.Map, key uint64) (any, bool) {
-	for _, entry := range entries {
-		if candidate, ok := entry.Key.(uint64); ok && candidate == key {
-			return entry.Value, true
+func TestSubscriptionBodies(t *testing.T) {
+	for name, test := range map[string]struct {
+		decode func([]byte) (any, error)
+		body   string
+		wrong  string
+	}{
+		"push":   {wire.DecodePush, "83000301010201", "830003010102a0"},
+		"data":   {wire.DecodeSubscriptionData, "81008500a174010002a16b04010501", "81008600a174010102a16b03c004010501"},
+		"result": {wire.DecodeSubscriptionResultValue, "810a8200c30101", "810a8200c20101"},
+	} {
+		body := unhex(t, test.body)
+		decoded, err := test.decode(body)
+		if err != nil {
+			t.Errorf("%s: %v", name, err)
+			continue
+		}
+		if encoded, err := msgpack.Encode(decoded); err != nil || !bytes.Equal(encoded, body) {
+			t.Errorf("%s: %x became %x, %v", name, body, encoded, err)
+		}
+		if _, err := test.decode(unhex(t, test.wrong)); err == nil {
+			t.Errorf("%s: a wrong body was accepted", name)
 		}
 	}
-	return nil, false
-}
-
-func expectedFaultCode(text string) (uint64, error) {
-	known := map[string]uint64{"internal": 10, "validation": 6}
-	if code, ok := known[text]; ok {
-		return code, nil
-	}
-	const prefix = "unknown_fault("
-	if strings.HasPrefix(text, prefix) && strings.HasSuffix(text, ")") {
-		code, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(text, prefix), ")"), 10, 64)
-		if err == nil {
-			return code, nil
-		}
-	}
-	return 0, fmt.Errorf("unrecognized future reply expectation %q", text)
 }
 
 func FuzzReply(f *testing.F) {
-	var vectors []numericVector
-	contents, err := os.ReadFile(filepath.Clean(numericVectorsPath))
-	if err != nil {
-		f.Fatalf("read numeric vector fuzz seeds: %v", err)
-	}
-	if err := json.Unmarshal(contents, &vectors); err != nil {
-		f.Fatalf("decode numeric vector JSON seeds: %v", err)
-	}
-	for _, vector := range vectors {
-		if vector.Type != "DbResponse" || vector.Family != "root" {
-			continue
-		}
-		seed, err := hex.DecodeString(vector.Hex)
-		if err != nil {
-			f.Fatalf("decode reply seed %s: %v", vector.Name, err)
-		}
-		f.Add(seed)
-	}
-	for _, line := range strings.Split(string(mustReadForFuzz(f, futureRepliesPath)), "\n") {
-		fields := strings.Split(line, "\t")
-		if len(fields) == 3 {
-			seed, err := hex.DecodeString(fields[1])
-			if err != nil {
-				f.Fatalf("decode future reply seed %s: %v", fields[0], err)
-			}
-			f.Add(seed)
+	for _, vector := range numericVectors(f) {
+		if vector.Type == "DbResponse" {
+			f.Add(unhex(f, vector.Hex))
 		}
 	}
-	for _, seed := range [][]byte{
-		{0x81, 0x0e, 0x82, 0x00, 0x72, 0x0b, 0xa5, 'l', 'a', 't', 'e', 'r'},
-		{0x81, 0x0e, 0x82, 0x00, 0x0a, 0x0b, 0x01},
-		{0x81, 0x0e, 0x82, 0x00, 0x06, 0x0a, 0x92, 0x81, 0x00, 0x70, 0x82, 0x00, 0x06, 0x0b, 0x01},
-		{0x80}, {0x81, 0x63, 0xc0}, {0x00, 0xff},
-	} {
-		f.Add(seed)
+	for _, row := range rows(f, futureRepliesPath, 3) {
+		f.Add(unhex(f, row[1]))
+	}
+	for _, row := range rows(f, nodeRepliesPath, 2) {
+		f.Add(unhex(f, row[1]))
+	}
+	for _, seed := range []string{"80", "8163c0", "00ff", "8100c0", "810e82000a0b01", "810e8200060a928100708200060b01"} {
+		f.Add(unhex(f, seed))
 	}
 	f.Fuzz(func(t *testing.T, body []byte) {
-		decoded, err := decodeResponse(body)
+		decoded, err := wire.DecodeResponse(body)
 		if err != nil {
 			return
 		}
 		encoded, err := msgpack.Encode(decoded)
 		if err != nil {
-			t.Fatalf("encode accepted reply tree: %v", err)
+			t.Fatalf("an accepted reply cannot be written: %v", err)
 		}
-		decodedAgain, err := decodeResponse(encoded)
+		again, err := wire.DecodeResponse(encoded)
 		if err != nil {
-			t.Fatalf("decode canonical reply encoding: %v", err)
+			t.Fatalf("%x is refused after a round trip: %v", encoded, err)
 		}
-		encodedAgain, err := msgpack.Encode(decodedAgain)
-		if err != nil {
-			t.Fatalf("encode round-tripped reply tree: %v", err)
-		}
-		if !bytes.Equal(encodedAgain, encoded) {
-			t.Fatalf("reply encoding is not stable: first=%x second=%x", encoded, encodedAgain)
+		if second, err := msgpack.Encode(again); err != nil || !bytes.Equal(second, encoded) {
+			t.Fatalf("%x became %x, %v", encoded, second, err)
 		}
 	})
-}
-
-func mustReadForFuzz(f *testing.F, name string) []byte {
-	f.Helper()
-	body, err := os.ReadFile(filepath.Clean(name))
-	if err != nil {
-		f.Fatalf("read fuzz seed fixture %s: %v", name, err)
-	}
-	return body
-}
-
-func nodeRequestCodec(name string) (family, typeName string, ok bool) {
-	switch name {
-	case "mk", "t", "dump", "touch", "w", "r":
-		return "batch", "BatchRequest", true
-	case "tx_begin", "tx_execute", "create_cursor", "get_record":
-		return "root", "DbRequest", true
-	default:
-		return "", "", false
-	}
-}
-
-func TestNodeCapturedRequestsAndReplies(t *testing.T) {
-	requests := loadCapturedBodies(t, nodeRequestsPath)
-	replies := loadCapturedBodies(t, nodeRepliesPath)
-
-	for _, captured := range requests {
-		captured := captured
-		t.Run("request/"+captured.Name, func(t *testing.T) {
-			family, typeName, ok := nodeRequestCodec(captured.Name)
-			if !ok {
-				t.Fatalf("Node request case=%q has no declared family/type expectation", captured.Name)
-			}
-			decoded, err := wire.DecodeFamily(family, typeName, captured.Body)
-			if err != nil {
-				t.Fatalf("family=%q case=%q type=%q expected=accept got=reject: %v", family, captured.Name, typeName, err)
-			}
-			var encoded []byte
-			if typeName == "DbRequest" {
-				encoded, err = wire.EncodeRequest(decoded)
-			} else {
-				encoded, err = msgpack.Encode(decoded)
-			}
-			if err != nil {
-				t.Fatalf("family=%q case=%q type=%q expected=re-encodable got=encode error: %v", family, captured.Name, typeName, err)
-			}
-			if !bytes.Equal(encoded, captured.Body) {
-				t.Fatalf("family=%q case=%q type=%q expected=%s got=%x", family, captured.Name, typeName, captured.Hex, encoded)
-			}
-		})
-	}
-	for _, captured := range replies {
-		captured := captured
-		t.Run("reply/"+captured.Name, func(t *testing.T) {
-			decoded, err := wire.DecodeFamily("root", "DbResponse", captured.Body)
-			if err != nil {
-				t.Fatalf("family=%q case=%q type=%q expected=accept got=reject: %v", "root", captured.Name, "DbResponse", err)
-			}
-			encoded, err := msgpack.Encode(decoded)
-			if err != nil {
-				t.Fatalf("family=%q case=%q type=%q expected=re-encodable got=encode error: %v", "root", captured.Name, "DbResponse", err)
-			}
-			if !bytes.Equal(encoded, captured.Body) {
-				t.Fatalf("family=%q case=%q type=%q expected=%s got=%x", "root", captured.Name, "DbResponse", captured.Hex, encoded)
-			}
-		})
-	}
 }

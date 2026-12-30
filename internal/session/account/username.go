@@ -6,6 +6,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/text/unicode/norm"
+
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 )
 
@@ -43,11 +45,7 @@ func Normalize(name string) (string, error) {
 	}
 	mapped := b.String()
 	if !ascii {
-		tables, err := loadNFC()
-		if err != nil {
-			return "", fault.Wrap(fault.Local, fault.CodeEnvironment, "", "the normalisation data is damaged", err)
-		}
-		mapped = tables.nfc(mapped)
+		mapped = norm.NFC.String(mapped)
 	}
 	if strings.TrimFunc(mapped, unicode.IsSpace) == "" {
 		return "", nameFault("the account name is empty")

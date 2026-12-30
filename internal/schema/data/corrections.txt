@@ -1,0 +1,424 @@
+# Where the wire dictionary does not say what the codec does, or where a place has
+# a form of its own that the dictionary cannot say. One block per reason:
+#
+#   : reason (source below crates/query/shamir-query-types/src)
+#   set OWNER MEMBER       another member under the same number
+#   add OWNER MEMBER       a member the dictionary lacks
+#   drop OWNER NUMBER      a member that is not on the wire
+#   retire OWNER NUMBER    a member that is refused, in a request and in a reply
+#   flatten OWNER FROM N   the members of FROM, numbered from N on
+#   form ENUM FORM         how a named request tells the variants apart
+#   variant ENUM LINE      one variant, in place of the one of that number
+#   include ENUM FROM      the variants of FROM as well
+#   mark FLAG OWNERS       a flag of types or variants, see the package comment
+#   type LINE              a whole type, with the "- " lines of its variants
+#   rule NAMES             types that code describes, not a table
+#   plain NAMES            hand-written codecs that do what the dictionary says
+#   skip NAMES             types that are never on the wire
+#
+# OWNER is a type or Enum::variant; MEMBER, LINE and FLAG are those of tables.txt.
+# The generator fails for a line that changes nothing, for a line whose target is
+# gone, and for a hand-written type of the dictionary that no line names.
+
+: the codec has the scope table (wire/db_message.rs, ops/batch/req/batch_request.rs)
+add DbRequest::create_cursor 4 scopes Scopes
+add DbRequest::get_record 4 scopes Scopes
+add BatchRequest 13 scopes Scopes optional;skip=Vec::is_empty;nonnil
+type newtype Scopes check | 0 0 Vec<(String,Bin<16>)>
+
+: retired, refused by the codec (ops/batch/req/batch_request.rs, batch_response.rs, ops/write/types.rs)
+retire BatchRequest 1
+retire BatchRequest 11
+retire BatchRequest 12
+retire BatchResponse 6
+retire InsertOp 1
+retire WireFault 1
+
+: the wire has slots where the dictionary has names (ops/batch/req/batch_request.rs, ops/batch/ops/query_entry.rs)
+set BatchRequest 0 id RequestId
+set BatchRequest 7 queries Queries
+set BatchRequest 9 return_only Option<Vec<OpAlias>> default;skip=Option::is_none
+type newtype RequestId | 0 0 u64
+type newtype Queries | 0 0 TMap<OpSlot,QueryEntry>
+type newtype OpAlias | 0 0 OpSlot
+
+: the TypeScript client writes `false` for a left-out member, so that `return_result` of each entry decides (builders/write/batch.ts)
+set BatchRequest 8 return_all bool default
+
+: hand-written codec, the dictionary has only a note of the default (ops/batch/ops/query_entry.rs)
+set QueryEntry 1 return_result bool default=default_return_all
+set QueryEntry 2 after Vec<OpAlias> default;skip=Vec::is_empty
+set QueryEntry 3 when Option<Filter> default;skip=Option::is_none
+set QueryEntry 4 abort_on_skip bool default;skip=is_false
+
+: a nested body inherits the scope table and must not have one (ops/batch/ops/sub_batch_op.rs, for_each_op.rs)
+set SubBatchOp 0 batch NestedBatch
+set SubBatchOp 1 bind TMap<BindingSlot,FilterValue> default;skip=TMap::is_empty
+set ForEachOp 2 for_each NestedBatch
+type newtype NestedBatch check | 0 0 BatchRequest
+
+: a variant without a payload is its bare number and never a map with nil (read/clause/agg.rs, read/clause/order_by.rs, read/core/select.rs, ops/write/types.rs, ops/subscription_wire/envelope.rs)
+mark bare SelectItem AggregateField AggFunc OrderDirection NullsOrder UpdateReturnMode PushKind
+
+: the TypeScript builders tag it with `variant`, `op` is that of the root (builders/stream/replication.ts)
+form ReplRequest tag=variant
+
+: the wire carries the ordinal of the item, the label stays with the caller (read/core/select.rs)
+set SelectItem::field 1 alias OutputSlot
+set SelectItem::aggregate 3 alias OutputSlot
+set SelectItem::count_all 0 alias OutputSlot
+set SelectItem::aggregate_fn 4 alias OutputSlot
+set SelectItem::function 2 alias OutputSlot
+set SelectItem::expr 1 alias OutputSlot
+
+: an operand that is given is never nil (read/core/select.rs, read/clause/order_by.rs, ops/subscribe/source.rs)
+set SelectItem::aggregate 2 input Option<FilterValue> default;skip=Option::is_none;nonnil
+set SelectItem::aggregate_fn 2 input Option<FilterValue> default;skip=Option::is_none;nonnil
+set OrderByItem 2 nulls Option<NullsOrder> default;skip=Option::is_none;nonnil
+set SubscriptionSource 4 filter Option<Filter> default;skip=Option::is_none;nonnil
+
+: the direction is always written and has to be there (read/clause/order_by.rs)
+set OrderByItem 1 direction OrderDirection default;required
+
+: the events may be left out on the wire, not in a named request (ops/subscribe/source.rs)
+set SubscriptionSource 2 events EventMask optional
+
+: the aliases are the ordinals of the items, and `all` stands alone (read/core/select.rs)
+mark check Select
+
+: a grouping key is a path, never an output or the record id, and has an output slot (read/clause/group_by.rs)
+set GroupBy 0 fields Vec<IdPath>
+add GroupBy 2 output_slots OutputSlots
+type newtype OutputSlots | 0 0 Vec<OutputSlot>
+mark check GroupBy
+
+: a path of field ids, not of texts (read/clause/agg.rs, admin/types/db/schema_ops.rs)
+set AggregateField::Field 0 0 IdPath
+set CompareDto 0 other IdPath
+
+: hand-written codec with a null of its own, a binding slot and four variants the dictionary lacks (read/filter/filter_value.rs, filter_value_decoder.rs)
+mark bare FilterValue
+set FilterValue::Param 0 $param BindingSlot
+variant FilterValue - 13 LiteralKey struct | 0 key FieldId
+variant FilterValue - 14 Navigation struct | 0 steps Vec<DocumentStep>
+variant FilterValue - 15 LiteralDocument struct | 0 value LiteralDVal
+variant FilterValue - 16 Reactive struct | 0 field ReactiveEventField
+
+: names of the event members as a named request writes them (read/filter/filter_value.rs)
+type enum ReactiveEventField bare
+- 0 table unit
+- 1 op unit
+- 2 key unit
+- 3 commit_version unit
+
+: some functions take keys or a path, not values (read/filter/fn_call.rs)
+mark check FnCall
+
+: the numbers of the codec are not those of the declaration (read/core/query_ref.rs)
+type enum NavStep bare
+- 0 Field newtype | 0 0 FieldId
+- 1 Index newtype | 0 0 u64
+- 2 All unit
+- 3 Count unit
+- 4 ProjectedColumn newtype | 0 0 OutputSlot
+- 5 Identity unit
+- 6 NestedResult newtype | 0 0 OpSlot
+
+: a step into a document value: a key, or an index that may count from the end (read/filter/filter_enum/navigation_step.rs)
+type enum DocumentStep bare
+- 0 Field newtype | 0 0 FieldId
+- 1 Index newtype | 0 0 i64
+
+: a path is written as its array, the others by these numbers, the record id as a map with nil (read/core/field_path.rs)
+type enum FieldTarget rule
+- 0 output newtype | 0 0 OutputSlot
+- 1 record_identity unit
+
+: a write slot takes executable operands (ops/write/operand.rs)
+set UpdateOp 2 set WriteDVal
+set SetOp 1 key WriteDVal
+set SetOp 2 value WriteDVal
+
+: each row is a BIN that holds a map keyed by field ids; a named request calls the member `values` and has to give it (ops/write/types.rs)
+set InsertOp 2 values Vec<InsertRow> skip=Vec::is_empty;optional
+
+: one-segment field paths or the record id (ops/write/types.rs)
+set InsertSelect 0 fields Option<Vec<ReturningField>> default;skip=Option::is_none
+set UpdateSelect 1 fields Option<Vec<ReturningField>> default;skip=Option::is_none
+set DeleteSelect 0 fields Option<Vec<ReturningField>> default;skip=Option::is_none
+type newtype ReturningField check | 0 0 FieldTarget
+
+: each target is a field name, sent as a one-segment path; at least one, none twice (ops/write/insert_conflict.rs)
+set InsertConflict 0 target Vec<FieldName>
+type newtype FieldName check | 0 0 IdPath
+mark check InsertConflict
+
+: only literal values, with maps keyed by field ids (admin/types/db/schema_ops.rs, admin/types/ddl/index_ops.rs)
+set ConstraintsDto 8 one_of Option<Vec<LiteralDVal>> default;skip=Option::is_none
+set CreateIndexOp 10 functional_args Option<Vec<LiteralDVal>> default;skip=Option::is_none;nonnil
+
+: the wire struct FieldRuleWire is flat (admin/types/db/schema_ops.rs)
+set FieldRuleDto 0 path IdPath
+set FieldRuleDto 2 keyset_safe bool default;skip=is_false
+drop FieldRuleDto 3
+flatten FieldRuleDto ConstraintsDto 3
+set ForeignKeyDto 1 ref_field FieldName
+
+: the codec knows the values of three texts (admin/types/ddl/index_ops.rs)
+mark check CreateIndexOp
+
+: the incarnation is BIN, and a member that is given is never nil (admin/types/ddl/interner_ops.rs)
+set InternerDumpOp 1 since Option<u64> default;skip=Option::is_none;nonnil
+set InternerDumpOp 2 incarnation Option<Bin<16>> default;skip=Option::is_none;nonnil
+set InternerTouchOp 2 incarnation Bin<16>
+
+: hand-written codec leaves out `None`, the dictionary has only a note (admin/activity/list_activity_req.rs, admin/shape_stats/list_shape_stats_req.rs)
+set ListActivityReq 2 limit Option<u32> default;skip=Option::is_none
+set ListActivityReq 3 continuation Option<String> default;skip=Option::is_none
+set ListShapeStatsReq 1 limit Option<u32> default;skip=Option::is_none
+
+: the fault stands where the dictionary has two texts (wire/preflight/reply/db_response_payloads.rs)
+set DbResponse::as_of_visibility_timeout 0 fault WireFault
+set DbResponse::as_of_visibility_timeout 1 requested u64
+set DbResponse::as_of_visibility_timeout 2 visible_through u64
+set DbResponse::as_of_visibility_timeout 3 blocking_version u64
+drop DbResponse::as_of_visibility_timeout 4
+variant DbResponse - 14 error newtype | 0 0 ReplyFault
+mark strict DbResponse::as_of_visibility_timeout
+
+: slots, not names (ops/batch/req/batch_response.rs)
+set BatchResponse 0 id RequestId
+set BatchResponse 1 results TMap<OpSlot,QueryResult> default
+set BatchResponse 2 execution_plan Vec<Vec<OpSlot>>
+set BatchResponse 3 edge_provenance TMap<OpSlot,TMap<OpSlot,EdgeKind>> default;skip=TMap::is_empty
+
+: the status decides which other members are there (ops/batch/req/transaction_info.rs)
+mark check TransactionInfo
+mark bare TransactionStatus
+
+: a grant has its subscription or its fault (ops/subscription_wire/grant.rs)
+set SubscribeGrant 2 sub Option<u64> default;skip=Option::is_none;nonnil
+set SubscribeGrant 3 error Option<WireFault> default;skip=Option::is_none;nonnil
+mark check SubscribeGrant UnsubscribeGrant
+
+: members the kind allows; a member that is given is never nil (ops/subscription_wire/envelope.rs)
+set SubscriptionPush 3 data Option<Vec<u8>> default;skip=Option::is_none;nonnil
+set SubscriptionPush 4 gap_at Option<u64> default;skip=Option::is_none;nonnil
+mark check SubscriptionPush
+mark strict SubscriptionPush
+
+: keys and values are literal documents; nil is a value, not an absent one (ops/subscription_wire/data.rs)
+set SubscriptionRecord 2 key LiteralDVal
+set SubscriptionRecord 3 value LiteralDVal optional
+set SubscriptionRecord 6 incarnation Option<[u8;16]> default;skip=Option::is_none;nonnil
+set SubscriptionKeyRecord 2 key LiteralDVal
+set SubscriptionKeyRecord 5 incarnation Option<[u8;16]> default;skip=Option::is_none;nonnil
+mark check SubscriptionRecord
+mark strict SubscriptionRecord SubscriptionKeyRecord SubscriptionResultValue SubscribeGrant UnsubscribeGrant
+mark bare SubscriptionDataOp
+
+: which members a code allows, one level of leaves, and never an unknown member (wire/scalars/wire_fault.rs)
+set WireFault 2 repo Option<u64> default;skip=Option::is_none;nonnil
+set WireFault 3 path Option<IdPath> default;skip=Option::is_none;nonnil
+set WireFault 4 op_trace Option<Vec<OpSlot>> default;skip=Option::is_none;nonnil
+set WireFault 5 row_index Option<u64> default;skip=Option::is_none;nonnil
+set WireFault 6 column Option<OutputSlot> default;skip=Option::is_none;nonnil
+set WireFault 7 iteration_index Option<u64> default;skip=Option::is_none;nonnil
+set WireFault 8 grammar_member Option<u64> default;skip=Option::is_none;nonnil
+set WireFault 9 numeric_limit Option<u64> default;skip=Option::is_none;nonnil
+set WireFault 10 faults Option<Vec<WireFault>> default;skip=Option::is_none;nonnil
+mark check WireFault
+mark strict WireFault
+mark bare WireFaultCode
+
+: values of the wire that have no tag: code reads them (ops/write/operand.rs, ops/table_ref.rs, read/core/results/query_result.rs)
+rule DVal TableRef QueryValue QueryResultValue
+
+: the same document values, and what each place allows of them (ops/write/operand.rs, ops/write/types.rs, read/core/results/query_record.rs)
+rule LiteralDVal WriteDVal InsertRow RowDVal RowMap RowScalar CatalogueLeaf
+
+: a record id as canonical base58, the fault of an error reply that a newer server may send (wire/scalars/record_id_string.rs, wire/preflight/reply/future.rs)
+rule RecordIdText ReplyFault
+
+: a local form of a row, refused on the wire (ops/write/inserted_record.rs)
+rule InsertedRecord
+
+: the numbers of the replies are those of `ReplyTypeId` (read/receipts/typed_reply_id.rs)
+type enum TypedReplyDto
+- 0 export_start newtype | 0 0 ExportStartReceipt
+- 1 export_status newtype | 0 0 ExportStatusReceipt
+- 2 export_cancel newtype | 0 0 ExportCancelReceipt
+- 4 changes_since newtype | 0 0 ChangesSinceResponse
+- 5 schema_migration_apply newtype | 0 0 SchemaMigrationApplyResult
+- 6 schema_migration_plan newtype | 0 0 SchemaMigrationPlanResult
+- 7 schema_migration_status newtype | 0 0 SchemaMigrationStatusResult
+- 8 replication_status newtype | 0 0 SeedSubscriptionLiveStatus
+- 11 list_subscriptions newtype | 0 0 ListSubscriptionsReceipt
+- 12 list_publications newtype | 0 0 ListPublicationsReceipt
+- 13 list_indexes newtype | 0 0 ListIndexesReceipt
+- 15 repo newtype | 0 0 RepoReceiptDto
+- 16 access newtype | 0 0 AccessReceiptDto
+- 17 function_validator newtype | 0 0 FunctionValidatorReceiptDto
+- 18 schema newtype | 0 0 SchemaReceiptDto
+- 20 buffer_config newtype | 0 0 BufferConfigReceipt
+- 21 dictionary newtype | 0 0 DictionaryReceipt
+- 25 describe_table newtype | 0 0 DescribeTableReceipt
+- 26 list_directory newtype | 0 0 ListDirectoryReceipt
+- 27 backup newtype | 0 0 BackupReceiptDto
+
+: the three forms of a row, and the typed replies by their own numbers (read/core/results/query_record.rs)
+type enum QueryRecord
+- 22 full struct | 0 value RowMap | 1 id Option<RecordIdText> default;nonnil
+- 23 projection struct | 0 value TMap<OutputSlot,RowDVal> | 1 id Option<RecordIdText> default;nonnil
+- 24 result struct | 0 value RowScalar | 1 id Option<RecordIdText> default;nonnil
+include QueryRecord TypedReplyDto
+
+: an addition inside a row or a receipt is tolerated wherever it stands (read/core/results/query_record.rs, read/receipts/typed_reply_dto_decode.rs)
+mark lenient QueryRecord TypedReplyDto
+
+: written as an array of numbers, unlike `key` beside it (admin/types/changes_since_response/record_change.rs)
+set ChangesSinceRecordChange 3 value Option<ByteSeq> required
+
+: hand-written receipts (read/receipts/service/replication_catalogue.rs)
+type struct ListSubscriptionsReceipt | 0 subscriptions Vec<SubscriptionCatalogueRow>
+type struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<SeedReceiptRow> default | 9 resync_from_receipt Option<SeedReceiptRow> default | 10 quarantined Option<bool> default | 11 last_terminal_reason Option<String> default | 12 status_message Option<String> default | 13 seed_resume_validated Option<bool> default
+type struct BindingDestination | 0 db String | 1 repo String
+type struct SeedReceiptRow | 0 artifact_digest String | 1 source_db String | 2 source_repo String | 3 source_identity SeedIdentityRow | 4 schema_digest String | 5 source_version u64 | 6 local_baseline u64
+type struct SeedIdentityRow | 0 lineage_id [u8;16] | 1 history_epoch u64
+type struct ListPublicationsReceipt | 0 publications Vec<PublicationCatalogueRow>
+type struct PublicationCatalogueRow | 0 name String | 1 scopes Vec<PublicationScope>
+type struct PublicationScope | 0 db String | 1 repo Option<String> default | 2 table Option<String> default
+
+: hand-written receipts, told apart by member 0 (read/receipts/service/repo_receipt.rs)
+type enum RepoReceiptDto pair
+- 0 describe_repo newtype | 0 0 DescribeRepoReceipt
+- 1 alter_repo newtype | 0 0 AlterRepoDurabilityReceipt
+type struct DescribeRepoReceipt | 0 describe_repo String | 1 repo String | 2 engine String | 3 path Option<String> default | 4 durability RepoDurability | 5 durability_override Option<RepoDurability> default | 6 lineage_id Option<String> default | 7 history_epoch Option<u64> default
+type struct AlterRepoDurabilityReceipt | 0 altered_repo String | 1 altered bool | 2 durability RepoDurability
+type struct RepoDurability | 0 wal_commit Option<RepoWalCommit> default | 1 wal_retention_max_bytes Option<u64> default | 2 on_wal_retention_exceeded Option<RepoRetentionOverflow> default | 3 replication_serve Option<RepoReplicationServe> default | 4 changelog_retention_max_age_secs Option<u64> default | 5 changelog_retention_max_bytes Option<u64> default
+type enum RepoWalCommit bare
+- 0 buffered unit
+- 1 synced unit
+type enum RepoRetentionOverflow bare
+- 0 refuse_writes unit
+- 1 declare_gap unit
+type enum RepoReplicationServe bare
+- 0 durable unit
+- 1 completed_reseed unit
+
+: hand-written receipts, told apart by member 0 (read/receipts/service/access_tree.rs)
+type enum AccessReceiptDto pair
+- 0 access_tree newtype | 0 0 AccessTreeReceipt
+- 1 chmod newtype | 0 0 ChmodAckReceipt
+- 2 chown newtype | 0 0 ChownAckReceipt
+- 3 chgrp newtype | 0 0 ChgrpAckReceipt
+type struct ChmodAckReceipt | 0 resource ResourceRef | 1 mode u16
+type struct ChownAckReceipt | 0 resource ResourceRef | 1 owner u64
+type struct ChgrpAckReceipt | 0 resource ResourceRef | 1 group Option<u64>
+type struct AccessTreeReceipt | 0 resources AccessTreeNode | 1 functions Vec<AccessTreeNode> | 2 principals AccessPrincipals
+type struct AccessTreeNode | 0 name String | 1 kind String | 2 owner u64 | 3 owner_name Option<String> default | 4 group Option<u64> default | 5 group_name Option<String> default | 6 mode u32 | 7 setuid bool | 8 children Option<Vec<AccessTreeNode>> default | 9 builtin Option<bool> default
+type struct AccessPrincipals | 0 users Vec<AccessPrincipal> | 1 groups Vec<AccessGroup>
+type struct AccessPrincipal | 0 id u64 | 1 name String
+type struct AccessGroup | 0 id u64 | 1 name String | 2 members Vec<AccessPrincipal>
+skip AccessAckReceipt
+
+: hand-written receipts, told apart by member 0 (read/receipts/service/describe_function.rs, list_directory.rs)
+type enum FunctionValidatorReceiptDto pair
+- 0 describe_function newtype | 0 0 DescribeFunctionReceipt
+- 1 list_validators newtype | 0 0 ListValidatorsReceipt
+type struct DescribeFunctionReceipt | 0 name String | 1 lang String | 2 origin Option<String> default | 3 abi Option<u32> default | 4 hash Option<String> default | 5 size Option<u64> default | 6 optimize FunctionTierMode | 7 tier Option<DescribeFunctionTier> default | 8 state DescribeFunctionState | 9 lang_version Option<u32> default
+type struct DescribeFunctionTier | 0 tier FunctionTierKind | 1 mode FunctionTierMode | 2 calls_observed u64 | 3 upgrade_state FunctionUpgradeState
+type enum FunctionTierKind bare
+- 0 fast unit
+- 1 optimized unit
+type enum FunctionTierMode bare
+- 0 auto unit
+- 1 now unit
+- 2 never unit
+type enum FunctionUpgradeState bare
+- 0 idle unit
+- 1 scheduled unit
+- 2 failed unit
+- 3 done unit
+- 4 exhausted unit
+type enum DescribeFunctionState inline
+- 0 loaded struct
+- 1 unloadable struct | 1 reason String
+- 2 corrupt struct | 1 expected String | 2 actual String
+type struct ListValidatorsReceipt | 0 validators Vec<ValidatorBindingRow> | 1 table String
+type struct ValidatorBindingRow | 0 validator_id String | 1 priority u16
+type enum ListDirectoryReceipt pair
+- 4 users newtype | 0 0 Vec<UserDirectoryEntry>
+- 5 functions newtype | 0 0 Vec<FunctionDirectoryEntry>
+- 6 validators newtype | 0 0 Vec<ValidatorDirectoryEntry>
+- 7 function_folders newtype | 0 0 Vec<String>
+type struct UserDirectoryEntry | 0 name String | 1 principal64 u64 | 2 superuser bool | 3 database Option<String> default
+type struct FunctionDirectoryEntry | 0 name String | 1 kind String
+type struct ValidatorDirectoryEntry | 0 id String | 1 name String | 2 kind String | 3 bound_in Vec<String>
+
+: hand-written receipts, told apart by the number of their operation (read/receipts/base/schema_receipt.rs)
+type enum SchemaReceiptDto pair
+- 52 set_table_schema newtype | 0 0 SchemaMutationReceipt
+- 53 add_schema_rule newtype | 0 0 SchemaMutationReceipt
+- 54 remove_schema_rule newtype | 0 0 SchemaMutationReceipt
+- 55 get_table_schema newtype | 0 0 SchemaGetReceipt
+type struct SchemaGetReceipt | 0 table String | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64
+type struct SchemaMutationReceipt | 0 table Option<String> default | 1 repo Option<String> default | 2 ok Option<bool> default | 3 schema_version u64 | 4 removed Option<bool> default
+type struct DescribeTableReceipt | 0 table String | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64 | 4 indexes Vec<SchemaIndexEntry> | 5 validators Vec<ValidatorBindingDto> | 6 retention Option<Retention> default | 7 buffer Option<BufferConfigDto> default | 8 owner Option<String> default | 9 group Option<String> default | 10 mode Option<u32> default
+type struct ListIndexesReceipt check | 0 target u8 | 1 indexes Vec<SchemaIndexEntry>
+type struct SchemaIndexEntry | 0 name String | 1 unique bool | 2 kind Option<String> default
+type struct ValidatorBindingDto | 0 validator_id String | 1 priority u16
+
+: hand-written receipts (read/receipts/service/buffer_config.rs)
+type struct BufferConfigReceipt | 0 config Option<BufferConfigDto> default | 1 op_kind BufferConfigOpKind | 2 table String | 3 repo String
+type enum BufferConfigOpKind bare
+- 0 get unit
+- 1 set unit
+- 2 alter unit
+
+: hand-written receipts, told apart by member 0 (read/receipts/base/backup_receipt.rs)
+type enum BackupReceiptDto pair
+- 0 start newtype | 0 0 StartBackupReceipt
+- 1 status newtype | 0 0 StatusBackupReceipt
+- 2 cancel newtype | 0 0 CancelBackupReceipt
+type struct StartBackupReceipt | 0 backup_id String | 1 destination String
+type struct StatusBackupReceipt | 0 backup_id String | 1 destination String | 2 dest_dir Option<String> default | 3 started_at_unix_ns String | 4 running bool | 5 cancel_requested bool | 6 stage String | 7 progress BackupProgress | 8 excluded_repos Vec<String> | 9 repos_in_snapshot u64 | 10 repos_created_during u64 | 11 last_error Option<String> default | 12 schedule Option<BackupSchedule> default
+type struct CancelBackupReceipt | 0 cancelled bool
+type struct BackupProgress | 0 stage String | 1 failed_stage Option<String> default | 2 started_at_unix_ns String | 3 per_repo Vec<BackupRepoProgress> | 4 last_error Option<String> default
+type struct BackupRepoProgress | 0 repo String | 1 bytes_hashed u64 | 2 files_hashed u64
+type struct BackupSchedule | 0 enabled bool | 1 interval_seconds u64 | 2 window Option<String> default | 3 keep_last u64 | 4 run_on_start bool | 5 next_run_unix_ns Option<String> default | 6 last_run Option<BackupScheduleLastRun> default | 7 runs BackupScheduleRuns
+type struct BackupScheduleLastRun | 0 started_at_unix_ns String | 1 result String | 2 stage String | 3 reason Option<String> default
+type struct BackupScheduleRuns | 0 scheduled_started u64 | 1 scheduled_skipped_busy u64 | 2 scheduled_skipped_window u64 | 3 scheduled_failed u64 | 4 scheduled_completed u64 | 5 failure_streak u64 | 6 retention_deleted u64 | 7 retention_failed u64
+
+: hand-written receipts, told apart by the number of their operation (admin/types/ddl/interner_ops.rs)
+type enum DictionaryReceipt inline
+- 60 dump struct | 1 incarnation Bin<16> | 2 watermark u64 | 3 entries DictionaryEntries
+- 61 touch struct | 1 incarnation Bin<16> | 2 observed_high u64 | 3 ids Vec<FieldId>
+type newtype DictionaryEntries check | 0 0 Vec<(FieldId,String)>
+skip DictionaryDumpReceipt DictionaryTouchReceipt
+
+: a row of the catalogue keyed by the order of its names; every member may be missing and none is unknown (admin/types/repl/seed_subscription/catalogue_row.rs)
+type struct SeedCatalogueLiveStatus strict | 0 name CatalogueLeaf optional | 1 upstream CatalogueLeaf optional | 2 publication CatalogueLeaf optional | 3 profile CatalogueLeaf optional | 4 binding_version CatalogueLeaf optional | 5 binding_generation CatalogueLeaf optional | 6 binding_destinations Vec<CatalogueDestination> optional | 7 state CatalogueLeaf optional | 8 seed_receipt CatalogueReceipt optional | 9 resync_from_receipt CatalogueReceipt optional | 10 quarantined CatalogueLeaf optional | 11 last_terminal_reason CatalogueLeaf optional | 12 status_message CatalogueLeaf optional | 13 seed_resume_validated CatalogueLeaf optional
+type struct CatalogueDestination strict | 0 db CatalogueLeaf optional | 1 repo CatalogueLeaf optional
+type struct CatalogueReceipt strict | 0 artifact_digest CatalogueLeaf optional | 1 source_db CatalogueLeaf optional | 2 source_repo CatalogueLeaf optional | 3 source_identity CatalogueIdentity optional | 4 schema_digest CatalogueLeaf optional | 5 source_version CatalogueLeaf optional | 6 local_baseline CatalogueLeaf optional
+type struct CatalogueIdentity strict | 0 lineage_id CatalogueLeaf optional | 1 history_epoch CatalogueLeaf optional
+
+: an id is 16 bytes, a field id is not zero, a path has a field (read/core/field_path.rs)
+mark check FieldId IdPath
+set RecordId 0 0 Bin<16>
+
+: BIN without a map around it (wire/scalars)
+type newtype ByteBuf | 0 0 Vec<u8>
+
+: the arrays around the bodies of a session; the first item is the role (shamir-connect, envelope/numeric)
+type envelope RequestEnvelope 0 | Bin | Option<u32> | Bin
+type envelope ResponseEnvelope 1 | Option<u32> | Bin
+type envelope ErrorEnvelope 2 | Option<u32> | String
+type envelope PushEnvelope 3 | SubscriptionPush
+
+: hand-written codecs that write what the dictionary says (ops/batch/ops, read/clause, admin/types)
+plain BatchOp ReadQuery Filter SelectExpr SelectExprValue OrderBy RefStep OpSlot BindingSlot OutputSlot
+plain DeleteOp SubscriptionData SeedStatusRow SecretString ResetShapeStatsReq DurabilityOverride
+
+: never on the wire, or only as another type (admin/types/db/schema_ops.rs, read/core/field_path.rs, ops/write/write_result.rs)
+skip FieldRuleWire ScopeTable WriteResult SeedRepositoryStatus SchemaMigrationBody TMap TSet serde_bytes::ByteArray<16>
