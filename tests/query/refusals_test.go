@@ -70,7 +70,7 @@ const (
 	noID        = "the record id is given by the server and cannot be written or used as a key"
 	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
 	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
-	noFolder    = "the server knows a function by its folder and its name, such as datetime/now"
+	noFolder    = "the functions of the server itself have a folder, such as datetime/now; a stored function is called by Call"
 	cursorTime  = "a cursor reads the moment in which it was opened, and the server refuses this"
 )
 

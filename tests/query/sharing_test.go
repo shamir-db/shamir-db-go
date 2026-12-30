@@ -207,10 +207,15 @@ func TestPrintedBuilders(t *testing.T) {
 		}
 	}
 	// Package fmt prints a field without a capital letter without asking it for its Format.
-	hidden := struct{ held any }{query.ExecuteRequest("app", batch)}
-	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
-		if got := fmt.Sprintf(verb, hidden); strings.Contains(got, secret) || strings.Contains(got, "password") {
-			t.Errorf("%s: %T in a struct is printed as %s", verb, hidden.held, got)
+	for _, made := range []any{
+		query.ExecuteRequest("app", batch), batch, query.SubBatch(batch).Bind("x", secret), query.ForEach([]any{secret}, "x", batch),
+		query.Subscribe(query.Watch("users").Where(filter)).DeliverBatch(query.SubBatch(batch)),
+	} {
+		hidden := struct{ held any }{made}
+		for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+			if got := fmt.Sprintf(verb, hidden); strings.Contains(got, secret) || strings.Contains(got, "password") {
+				t.Errorf("%s: %T in a struct is printed as %s", verb, hidden.held, got)
+			}
 		}
 	}
 	branch := fmt.Sprintf("%+v", query.Branch{Alias: "a", If: filter, Op: query.Insert("users", record)})

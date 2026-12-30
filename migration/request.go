@@ -77,8 +77,9 @@ func (h Head) part() form.Part {
 }
 
 // Plan tells what the next migration would do, and does nothing. It gets the migrations of
-// the program in their order, at least one that the database has not: those that it has are
-// compared with its journal and may be left out, and the first other one is planned.
+// the program in their order, at least one that the database has not. Those that it has are
+// compared with its journal, and any of them may be left out. The first other one comes right
+// after the head and is planned, and behind it no number is left out.
 func Plan(database value.RecordID, head Head, migrations ...Migration) Op {
 	return about("Plan", "application_schema_plan", database, func(payload *form.Object) {
 		payload.Put("expected_predecessor", head.part(), "head")
@@ -87,23 +88,27 @@ func Plan(database value.RecordID, head Head, migrations ...Migration) Op {
 		}
 		submissions := make([]any, len(migrations))
 		ids := map[string]bool{}
-		before := head.ordinal
+		last := uint64(0)
 		for i, m := range migrations {
 			step := form.Item("migration", i)
 			id, ordinal := m.held.Get().ID, m.held.Get().Ordinal
 			part := m.submission(ordinal <= head.ordinal)
 			payload.Fail(form.In(part.Err, step))
 			submissions[i] = part.Tree
-			// The first one may be a migration that the database has.
-			if isApplied := i == 0 && ordinal <= before; !isApplied && ordinal != before+1 {
+			// The database has everything up to the head, given or not.
+			before := max(last, head.ordinal)
+			switch {
+			case i > 0 && ordinal <= last:
+				payload.Fail(form.In(form.Refuse("it is number %d and stands behind number %d: they are given in their order", ordinal, last), step))
+			case ordinal > head.ordinal && ordinal != before+1:
 				payload.Fail(form.In(form.Refuse("it is number %d and follows number %d: the numbers have no gaps", ordinal, before), step))
 			}
 			if ids[id] {
 				payload.Fail(form.In(form.Refuse("another one has the same id"), step))
 			}
-			ids[id], before = true, ordinal
+			ids[id], last = true, ordinal
 		}
-		if len(migrations) > 0 && before <= head.ordinal {
+		if len(migrations) > 0 && last <= head.ordinal {
 			payload.Fail(form.Refuse("the database has all of these migrations already, so there is nothing to plan"))
 		}
 		payload.Set("migrations", submissions)

@@ -20,8 +20,8 @@
 // The same migration has the same checksum in every client of ShamirDB. But this module
 // always writes what others may leave out: the tokenizer of a full-text index, the metric of
 // a vector index and the language of a source. A migration of another client that was
-// applied without one of these has another checksum here. It stays out of Plan, which needs
-// only those that come after the head.
+// applied without one of these has another checksum here. It stays out of Plan, which does
+// not need those that the database has.
 //
 // # What a migration can do
 //
@@ -110,7 +110,8 @@ func stepOf(step Step) (value.Object, error) {
 		gated := ""
 		switch member.Name {
 		case "hmac":
-			gated = "Confirm"
+			// What needs it is refused before: these members stand in front of it.
+			return nil, form.Refuse("a step takes no Confirm, and this one needs none: leave it out")
 		case "replace":
 			if on, _ := member.Value.(bool); on {
 				gated = "Replace"

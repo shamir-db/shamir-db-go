@@ -11,7 +11,7 @@ import (
 // Entry is an operation of a batch: its members and what stands beside them.
 type Entry struct {
 	Alias   string
-	Members value.Object
+	Members Hidden[value.Object]
 }
 
 // AliasOf is the name of an alias: a leading `@` is no part of it.
@@ -90,7 +90,7 @@ func (w *waiting) refuse(circle []int) error {
 // references finds the operations that an entry waits for. What stands in a body inside
 // refers to that body, and a subscription waits for nothing.
 func (entry Entry) references(found func(alias string)) {
-	for _, member := range entry.Members {
+	for _, member := range entry.Members.Get() {
 		switch member.Name {
 		case "batch", "for_each", "deliver":
 		case "after":
@@ -153,12 +153,13 @@ func Single(node any, name string) (inner any, ok bool) {
 func CheckCompared(entries []Entry) error {
 	for _, entry := range entries {
 		c := comparisons{entries: entries}
-		c.entry(entry.Members)
+		members := entry.Members.Get()
+		c.entry(members)
 		if c.found == nil {
 			continue
 		}
 		s := speaker{path: c.found, words: []string{Quote("operation", entry.Alias)}}
-		s.entry(entry.Members)
+		s.entry(members)
 		return In(Refuse("a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"), s.words...)
 	}
 	return nil
@@ -301,7 +302,7 @@ func (c *comparisons) isWhole(node any) bool {
 	path, _ := memberOf(node, "path").(string)
 	for _, entry := range c.entries {
 		if AliasOf(entry.Alias) == AliasOf(alias) {
-			return endsInRows(entry.Members, path)
+			return endsInRows(entry.Members.Get(), path)
 		}
 	}
 	return false

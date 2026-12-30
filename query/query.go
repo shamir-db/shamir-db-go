@@ -19,6 +19,9 @@
 // A query, a filter or a batch may be extended in several ways and used by many
 // goroutines. What the caller gives, a map or a slice, is copied at once.
 //
+// Two builders are not compared with == or reflect.DeepEqual, which tells even equal ones
+// apart: a test compares the texts that Request.Named gives for them.
+//
 // # Mistakes
 //
 // A step never panics and returns no error. The first mistake is remembered with its
@@ -30,8 +33,9 @@
 //
 // Neither an error nor a printed builder shows a value of the caller, because it may be a
 // secret. Printing has one limit, which is that of package fmt: a struct of the program that
-// has a builder in a field without a capital letter is printed with everything in it. Only a
-// Request keeps its values to itself there too.
+// has a builder in a field without a capital letter is printed with everything in it. A
+// Request, a Batch, and SubBatchOp, ForEachOp and SubscribeOp, which may have a batch inside,
+// keep their values to themselves there too.
 //
 // # Values and expressions
 //

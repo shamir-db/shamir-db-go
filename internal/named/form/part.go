@@ -101,14 +101,15 @@ func Name(name, what string) error {
 }
 
 // Function checks the name of a function that the server works out. All of them have their
-// folder in front, and a client cannot add one. The server takes any other name, and then a
-// filter holds for no record or for every one.
-func Function(name string) error {
+// folder in front, as example has, and a client cannot add one. The server takes any other
+// name, and then a filter holds for no record or for every one. stored says what is done with
+// a function that somebody has stored: it is none of these, whatever its name is.
+func Function(name, example, stored string) error {
 	if err := Name(name, "a function"); err != nil {
 		return err
 	}
 	if folder, own, _ := strings.Cut(name, "/"); folder == "" || own == "" {
-		return Refuse("the server knows a function by its folder and its name, such as datetime/now")
+		return Refuse("the functions of the server itself have a folder, such as %s; a stored function %s", example, stored)
 	}
 	return nil
 }

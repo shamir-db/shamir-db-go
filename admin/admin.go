@@ -110,14 +110,20 @@ func labels(roles []string) form.Part {
 	return part
 }
 
+// The roles that are rights.
+const (
+	superuser  = "superuser"
+	replicator = "replicator"
+)
+
 // label takes a role that is a label. The two others are rights of their own: as labels they
 // would be there and give nothing, or a user would be made without them.
 func label(role string) form.Part {
 	part := draft.Name(role, "a role")
 	switch role {
-	case "superuser":
+	case superuser:
 		part.Err = form.Refuse("superuser is no label but a right: GrantSuperuserRequest gives it, RevokeSuperuserRequest takes it")
-	case "replicator":
+	case replicator:
 		part.Err = form.Refuse("replicator is no label but a right: GrantReplicatorRequest gives it, RevokeReplicatorRequest takes it")
 	}
 	return part
@@ -162,13 +168,23 @@ func DropUser(name string) DropOp {
 func ListUsers() Op { return Op{operation{newOp("ListUsers", "list").Set("list", "users")}} }
 
 // GrantRole gives a user a label, see CreateUserOp.Roles. It needs Confirm.
-func GrantRole(role, user string) GatedOp { return roleOp("GrantRole", "grant_role", role, user) }
+func GrantRole(role, user string) GatedOp {
+	return roleOp("GrantRole", "grant_role", role, user, label(role).Err)
+}
 
-// RevokeRole takes a label from a user. It needs Confirm.
-func RevokeRole(role, user string) GatedOp { return roleOp("RevokeRole", "revoke_role", role, user) }
+// RevokeRole takes a label from a user. It needs Confirm. It also takes the label
+// `replicator`, which other clients can give and which means nothing: the right of this name
+// stays until RevokeReplicatorRequest.
+func RevokeRole(role, user string) GatedOp {
+	var err error
+	if role != replicator {
+		err = label(role).Err
+	}
+	return roleOp("RevokeRole", "revoke_role", role, user, err)
+}
 
-func roleOp(call, member, role, user string) GatedOp {
-	made := newGated(call, member, "user").Named(member, role, "a role").Note(label(role).Err)
+func roleOp(call, member, role, user string, err error) GatedOp {
+	made := newGated(call, member, "user").Named(member, role, "a role").Note(err)
 	return GatedOp{operation{made.Put("user", draft.Name(user, "a user"), "user")}}
 }
 

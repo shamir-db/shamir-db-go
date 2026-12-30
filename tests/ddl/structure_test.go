@@ -315,11 +315,12 @@ func schemaCases() []testCase {
 				"foreign_key": {"ref_table": "totals", "ref_field": "id", "on_delete": "no_action"}
 			}
 		}`),
-		rule("go: add_schema_rule with functions in its default", ddl.Rule(name, ddl.Any).Default([]any{
-			nil, query.Fn("strings/concat", "a", 1, query.Fn("strings/upper", "b")), query.Literal("c"),
-		}), `{"path": ["name"], "type": "any", "default": [
-			null, {"$fn": {"name": "strings/concat", "args": ["a", 1, {"$fn": {"name": "strings/upper", "args": ["b"]}}]}}, "c"
-		]}`),
+		rule("go: add_schema_rule with functions in its default",
+			ddl.Rule(name, ddl.Any).Default(query.Fn("strings/concat", "a", 1, query.Fn("strings/upper", nil))),
+			`{"path": ["name"], "type": "any", "default":
+				{"$fn": {"name": "strings/concat", "args": ["a", 1, {"$fn": {"name": "strings/upper", "args": [null]}}]}}}`),
+		rule("go: add_schema_rule with a list of constants as its default", ddl.Rule(name, ddl.List).Default([]any{nil, []int{1}, query.Literal("c")}),
+			`{"path": ["name"], "type": "list", "default": [null, [1], "c"]}`),
 		rule("go: add_schema_rule with whole floats", ddl.Rule(total, ddl.Float).MinFloat(math.Copysign(0, -1)).MaxFloat(1),
 			`{"path": ["total"], "type": "f64", "min": {"$f64": "-0"}, "max": {"$f64": "1"}}`),
 		rule("go: add_schema_rule with one value and one length", ddl.Rule(total, ddl.Any).Min(5).MaxFloat(5).MinLen(2).MaxLen(2),
