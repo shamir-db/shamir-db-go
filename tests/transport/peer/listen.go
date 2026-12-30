@@ -21,7 +21,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 )
 
-// Kinds are all transports, by the names of their tests.
+// Kinds are all transports that this module brings, by the names of their tests.
 var Kinds = map[string]address.Kind{
 	"tls": address.TLS, "plain": address.Plain, "websocket": address.WebSocket, "local": address.Local,
 }
@@ -53,19 +53,50 @@ var certificate = sync.OnceValues(func() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: leaf}, err
 })
 
-// Roots has the certificate of every listener.
-func Roots(t testing.TB) *x509.CertPool {
+// Certificate is that of every listener.
+func Certificate(t testing.TB) tls.Certificate {
 	t.Helper()
 	own, err := certificate()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return own
+}
+
+// Roots has the certificate of every listener.
+func Roots(t testing.TB) *x509.CertPool {
+	t.Helper()
 	roots := x509.NewCertPool()
-	roots.AddCert(own.Leaf)
+	roots.AddCert(Certificate(t).Leaf)
 	return roots
 }
 
-// Listen opens a listener that is closed with the test.
+// Secured is a connection with TLS within it, as QUIC has it.
+type Secured interface {
+	net.Conn
+	ConnectionState() tls.ConnectionState
+	// Cut ends the connection without a word of the server. Close is the word.
+	Cut()
+}
+
+type cutter struct{ Secured }
+
+func (c cutter) Close() error {
+	c.Cut()
+	return nil
+}
+
+// On takes the connections of a listener that another module brings, all of them Secured. It
+// is closed with the test.
+func On(t testing.TB, endpoint address.Endpoint, inner net.Listener) *Listener {
+	t.Helper()
+	t.Cleanup(func() { _ = inner.Close() })
+	return &Listener{Endpoint: endpoint, inner: inner}
+}
+
+// Listen opens a listener that is closed with the test. The one of the kind QUIC is no QUIC,
+// which this module does not have: it has its TLS over TCP, to test what a client does with
+// the connections of a dialer.
 func Listen(t testing.TB, kind address.Kind) *Listener {
 	t.Helper()
 	var inner net.Listener
@@ -117,6 +148,10 @@ func (l *Listener) Accept() (*Conn, error) {
 }
 
 func (l *Listener) finish(raw net.Conn) (*Conn, error) {
+	if own, isSecured := raw.(Secured); isSecured {
+		binding, err := identity.QUICTLS(own.ConnectionState())
+		return newConn(own, cutter{own}, binding), err
+	}
 	switch l.Endpoint.Kind() {
 	case address.Local:
 		return newConn(raw, raw, identity.LocalSocket()), nil
@@ -125,7 +160,7 @@ func (l *Listener) finish(raw net.Conn) (*Conn, error) {
 		return newConn(raw, raw, binding), err
 	}
 	c, err := l.secure(raw)
-	if err != nil || l.Endpoint.Kind() == address.TLS {
+	if err != nil || l.Endpoint.Kind() != address.WebSocket {
 		return c, err
 	}
 	request, err := c.ReadUpgrade()
@@ -152,13 +187,16 @@ func (l *Listener) secure(raw net.Conn) (*Conn, error) {
 	// A client that says nothing must not hold the end of the test.
 	_ = raw.SetDeadline(time.Now().Add(10 * time.Second))
 	defer func() { _ = raw.SetDeadline(time.Time{}) }()
-	stream := tls.Server(raw, &tls.Config{Certificates: []tls.Certificate{own}, MinVersion: tls.VersionTLS13})
+	config, bind := &tls.Config{Certificates: []tls.Certificate{own}, MinVersion: tls.VersionTLS13}, identity.TLS
+	switch l.Endpoint.Kind() {
+	case address.WebSocket:
+		bind = identity.WebSocketTLS
+	case address.QUIC:
+		config.NextProtos, bind = []string{"shamir/1"}, identity.QUICTLS
+	}
+	stream := tls.Server(raw, config)
 	if err := stream.Handshake(); err != nil {
 		return nil, fmt.Errorf("the TLS handshake: %w", err)
-	}
-	bind := identity.TLS
-	if l.Endpoint.Kind() == address.WebSocket {
-		bind = identity.WebSocketTLS
 	}
 	binding, err := bind(stream.ConnectionState())
 	return newConn(stream, raw, binding), err

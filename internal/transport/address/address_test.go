@@ -33,6 +33,8 @@ func TestParse(t *testing.T) {
 		{"shamir+tcp://10.0.0.5:7331?plain=0&accept_new_host=1", TLS, "10.0.0.5:7331", "", false, true, "shamir+tcp://10.0.0.5:7331"},
 		{"shamir+ws://db", WebSocket, "db:7332", "", false, false, "shamir+ws://db:7332"},
 		{"shamir+ws://[2001:DB8:0:0::1]:7332/", WebSocket, "[2001:db8::1]:7332", "", false, false, "shamir+ws://[2001:db8::1]:7332"},
+		{"shamir+quic://alice@db?pin=" + inHex, QUIC, "db:7331", "alice", true, false, "shamir+quic://db:7331"},
+		{"shamir+quic://[2001:db8::1]:7341", QUIC, "[2001:db8::1]:7341", "", false, false, ""},
 		{"shamir+tcp://a%20b@[::1]:7331", TLS, "[::1]:7331", "a b", false, false, "shamir+tcp://[::1]:7331"},
 		{"SHAMIR+TCP://my_db.svc.:65535", TLS, "my_db.svc.:65535", "", false, false, "shamir+tcp://my_db.svc.:65535"},
 	}
@@ -83,6 +85,7 @@ func TestParseRefuses(t *testing.T) {
 		"plain without a port":    "shamir+tcp://127.0.0.1?plain=1",
 		"plain on a network":      "shamir+tcp://10.0.0.5:7331?plain=1",
 		"plain WebSocket":         "shamir+ws://127.0.0.1:7332?plain=1",
+		"plain QUIC":              "shamir+quic://127.0.0.1:7331?plain=1",
 		"plain of another value":  "shamir+tcp://127.0.0.1:7331?plain=yes",
 		"an unknown parameter":    "shamir+tcp://db:7331?bootstrap=1",
 		"a parameter twice":       "shamir+tcp://db:7331?plain=0&plain=1",

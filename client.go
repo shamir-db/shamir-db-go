@@ -45,13 +45,15 @@ type Client struct {
 //
 //	shamir+tcp://alice@db.example.com:7331
 //	shamir+ws://db.example.com:7332
+//	shamir+quic://db.example.com:7331
 //	shamir+tcp://127.0.0.1:7334?plain=1
 //	/run/shamir.sock
 //	\\.\pipe\shamir
 //
 // and may have the pin of the server: ?pin=... Without a pin from anywhere the server is
 // refused, unless TrustNewServer or ?accept_new_host=1 says otherwise and there is a store
-// for the pin; the error has its pin.
+// for the pin; the error has its pin. QUIC needs the option quic.Transport() of the module
+// github.com/shamir-db/shamir-db-go/quic.
 //
 // Every error is an *Error. Close ends the client.
 func Open(ctx context.Context, addr string, credentials Credentials, opts ...Option) (*Client, error) {
@@ -108,7 +110,7 @@ func (c *Client) start(endpoint address.Endpoint, trust link.Trust, with link.Cr
 			Credentials: with,
 			Link: link.Config{
 				Endpoint: endpoint, Trust: trust,
-				Channel:      channel.Options{Timeout: o.limits.Connect, Roots: o.roots, ServerName: o.serverName},
+				Channel:      channel.Options{Timeout: o.limits.Connect, Roots: o.roots, ServerName: o.serverName, QUIC: o.quic},
 				LoginTimeout: o.limits.Login, WriteTimeout: o.limits.Write, InFlight: cmp.Or(o.limits.Requests, defaultRequests),
 			},
 		},

@@ -21,6 +21,8 @@ const (
 	WebSocket Transport = 2
 	// Local is a Unix socket or a named pipe.
 	Local Transport = 3
+	// QUIC is the native profile of QUIC.
+	QUIC Transport = 4
 )
 
 // Mode says how the login is bound to the channel under it.
@@ -70,7 +72,7 @@ func (b Binding) Check() error {
 	switch b.Transport {
 	case TCP:
 		good = good && (b.Mode == NoTLS || b.Mode == TLSExporter)
-	case WebSocket:
+	case WebSocket, QUIC:
 		good = good && b.Mode == TLSExporter
 	case Local:
 		good = good && b.Mode == NoTLS

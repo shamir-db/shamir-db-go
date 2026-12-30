@@ -50,6 +50,12 @@
   batch or a call for each change, all with names. The end of a subscription is always an
   error that says why and how to go on. `Do` still refuses a subscription.
 - `value.NewRecordID`, a new id for an operation on an index whose state is asked for later.
+- QUIC, for addresses of the form `shamir+quic://db.example.com:7331`, with the option
+  `quic.Transport()` of the new module `github.com/shamir-db/shamir-db-go/quic`. It is a module
+  of its own, so that `github.com/quic-go/quic-go` comes only to those who use it.
+  `shamir.WithQUIC` is what it registers its connections with: the client makes the TLS
+  configuration, takes the value that binds the login out of the TLS state itself, and refuses a
+  connection that asks less of the server.
 
 ### Fixed
 - `query.Insert` refuses field names such as `$ref` and `$fn`, which the server takes in no

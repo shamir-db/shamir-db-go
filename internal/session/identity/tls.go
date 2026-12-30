@@ -25,17 +25,32 @@ func WebSocketTLS(state tls.ConnectionState) (Binding, error) {
 	return exported("ws", WebSocket, state)
 }
 
+// QUICTLS returns the binding of a QUIC connection; state is the one of the TLS
+// handshake within it.
+func QUICTLS(state tls.ConnectionState) (Binding, error) { return exported("quic", QUIC, state) }
+
 func exported(listener string, transport Transport, state tls.ConnectionState) (Binding, error) {
 	if !state.HandshakeComplete || state.Version != tls.VersionTLS13 {
 		return Binding{}, fault.New(fault.Local, fault.CodeInput, "", "the login needs a complete TLS 1.3 handshake")
 	}
-	exporter, err := state.ExportKeyingMaterial(exporterLabel, nil, exporterBytes)
+	exporter, err := export(state)
 	if err != nil {
 		return Binding{}, fault.Wrap(fault.Local, fault.CodeInput, "", "the TLS connection has no exporter", err)
 	}
 	b := Binding{Listener: listener, Transport: transport, Mode: TLSExporter, Exporter: crypto.NewSecret(exporter)}
 	clear(exporter)
 	return b, b.Check()
+}
+
+// export asks a state for the exporter. One that somebody has put together without a
+// handshake of crypto/tls has none, and panics.
+func export(state tls.ConnectionState) (exporter []byte, err error) {
+	defer func() {
+		if recover() != nil {
+			err = errors.New("the state is not that of a handshake")
+		}
+	}()
+	return state.ExportKeyingMaterial(exporterLabel, nil, exporterBytes)
 }
 
 // EndWatch goes between the connection and crypto/tls and tells how the

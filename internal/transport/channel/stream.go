@@ -2,6 +2,7 @@ package channel
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -14,17 +15,17 @@ import (
 
 // stream is a channel over a stream of bytes.
 type stream struct {
-	conn net.Conn
+	conn io.ReadWriteCloser
 	// raw is the connection under TLS, or conn itself. Closing it ends every call
 	// at once: closing a TLS connection may wait for a peer that does not read.
-	raw     net.Conn
+	raw     io.Closer
 	watch   *identity.EndWatch
 	binding identity.Binding
 	ending  ending
 	closing sync.Once
 }
 
-func newStream(conn, raw net.Conn, watch *identity.EndWatch, binding identity.Binding) *stream {
+func newStream(conn io.ReadWriteCloser, raw io.Closer, watch *identity.EndWatch, binding identity.Binding) *stream {
 	return &stream{conn: conn, raw: raw, watch: watch, binding: binding}
 }
 
@@ -74,6 +75,34 @@ func (s *stream) Close(farewell time.Duration) {
 		}
 		_ = s.raw.Close()
 	})
+}
+
+// foreign is the stream of a QUIC connection. An end that the server or the path has
+// brought is net.ErrClosed for the library: that is hidden, because the link takes it for
+// a connection that somebody has closed on this side.
+type foreign struct{ QUICConn }
+
+func (f foreign) Write(p []byte) (int, error) {
+	n, err := f.QUICConn.Write(p)
+	if errors.Is(err, net.ErrClosed) {
+		err = gone{err}
+	}
+	return n, err
+}
+
+// gone is an error that errors.Is finds nothing in, and errors.As all that is there.
+type gone struct{ cause error }
+
+func (g gone) Error() string { return g.cause.Error() }
+
+func (g gone) As(target any) bool { return errors.As(g.cause, target) }
+
+// aborter ends a QUIC connection as raw of a stream has to.
+type aborter struct{ conn QUICConn }
+
+func (a aborter) Close() error {
+	a.conn.Abort()
+	return nil
 }
 
 // within runs op, and closes raw under it when op takes longer than limit.

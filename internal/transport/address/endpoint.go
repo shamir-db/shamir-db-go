@@ -1,4 +1,4 @@
-// Package address says where a server is: the four ways to reach one, their
+// Package address says where a server is: the ways to reach one, their
 // written forms and the authority a login with a key signs.
 package address
 
@@ -28,12 +28,16 @@ const (
 	WebSocket
 	// Local is a Unix socket or, on Windows, a named pipe.
 	Local
+	// QUIC is the native profile of QUIC, which has TLS 1.3 within it.
+	QUIC
 )
 
-// Ports of the server's example configuration. TCP without TLS has none there.
+// Ports of the server's example configuration. TCP without TLS has none there. The one
+// of QUIC is a port of UDP.
 const (
 	DefaultTLSPort       = 7331
 	DefaultWebSocketPort = 7332
+	DefaultQUICPort      = 7331
 )
 
 // Endpoint is one address of a server. Make it with New, NewLocal or Parse;
@@ -49,9 +53,9 @@ type Endpoint struct {
 // New returns the endpoint of a host. An IPv6 address may have its brackets.
 func New(kind Kind, host string, port uint16) (Endpoint, error) {
 	switch kind {
-	case TLS, Plain, WebSocket:
+	case TLS, Plain, WebSocket, QUIC:
 	default:
-		return Endpoint{}, bad("a host is for TCP and WebSocket only")
+		return Endpoint{}, bad("a host is for TCP, WebSocket and QUIC only")
 	}
 	if port == 0 {
 		return Endpoint{}, bad("the port is missing")
@@ -114,6 +118,8 @@ func (e Endpoint) String() string {
 		return schemeTCP + "://" + e.Authority() + "?plain=1"
 	case WebSocket:
 		return schemeWebSocket + "://" + e.Authority()
+	case QUIC:
+		return schemeQUIC + "://" + e.Authority()
 	case Local:
 		return e.path
 	default:
