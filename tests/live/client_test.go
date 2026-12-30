@@ -18,6 +18,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -449,7 +450,7 @@ func TestLongQueryThatIsCancelled(t *testing.T) {
 	done := begin(ctx)
 	request := begun(done)
 	leave()
-	err := <-done
+	err := peer.Soon(t, "the end of the call", done)
 	wantRefusal(t, "a query that nobody waits for", err, shamir.ErrCanceled, shamir.NotApplied)
 	if !errors.Is(err, context.Canceled) {
 		t.Errorf("the error does not say that the context has ended: %v", err)
@@ -461,7 +462,7 @@ func TestLongQueryThatIsCancelled(t *testing.T) {
 
 	done = begin(patient(t))
 	cancel(begun(done))
-	wantRefusal(t, "a query that an operator has cancelled", <-done, "cancelled", shamir.NotApplied)
+	wantRefusal(t, "a query that an operator has cancelled", peer.Soon(t, "the answer to the cancelled query", done), "cancelled", shamir.NotApplied)
 
 	// The connection is good for the next request.
 	if rows := mustRun(t, client, db, query.From("numbers").Limit(1)).Rows; len(rows) != 1 {

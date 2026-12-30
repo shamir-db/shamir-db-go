@@ -301,6 +301,18 @@ func TestNamesOfAReply(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.wantLog(t)
+	// A refusal that says nothing about the dictionary leaves it as it is.
+	var failed *Error
+	s.refuse = "server_busy"
+	if err := c.Read(ctx, scope, map[string][]uint64{"main": {3}}); errors.Is(err, ErrReplaced) || !errors.As(err, &failed) || failed.Refused != "server_busy" {
+		t.Errorf("a server that is busy: %v", err)
+	}
+	if _, err := c.Resolve(ctx, "app", wanted(named.Read, "unknown")); !errors.As(err, &failed) || failed.Refused != "server_busy" {
+		t.Errorf("a server that is busy: %v", err)
+	}
+	s.refuse = ""
+	resolve(t, c, named.Read, "name", "late")
+	s.wantLog(t, "read after 2", "read after 2")
 	s.incarnation = 2
 	if err := c.Read(ctx, scope, map[string][]uint64{"main": {3}}); !errors.Is(err, ErrReplaced) {
 		t.Errorf("got %v", err)
@@ -425,6 +437,32 @@ func TestAnAnswerThatIsAFailure(t *testing.T) {
 	})
 }
 
+// Somebody else may have read the dictionary between the look of a caller and its question.
+// Then the question is about a name of that caller, and its failure is nobody else's.
+func TestWhoseFailureItIs(t *testing.T) {
+	ctx, at := context.Background(), address{"app", "main"}
+	for _, test := range []struct {
+		refuse, refuseNames string
+		isKnown, forAll     bool
+	}{
+		{refuseNames: "access_denied", isKnown: true, forAll: false},
+		{refuse: "access_denied", isKnown: false, forAll: true},
+	} {
+		s := &server{incarnation: 1, refuse: test.refuse, refuseNames: test.refuseNames}
+		c := opened(t, s)
+		if test.isKnown {
+			c.Apply(grant(1, true, "name"))
+		}
+		p := c.enter(at)
+		forAll, err := c.learnMore(ctx, at, p, wanted(named.Write, "age")[0].Fields, c.tick())
+		c.exit(at, p)
+		var failed *Error
+		if forAll != test.forAll || !errors.As(err, &failed) || failed.Refused != "access_denied" {
+			t.Errorf("%+v: got %v, %v", test, forAll, err)
+		}
+	}
+}
+
 // A name that is only wished for is registered, and where that is refused the read goes on.
 func TestNamesThatAreWished(t *testing.T) {
 	s := &server{incarnation: 1, names: []string{"name"}}
@@ -443,6 +481,10 @@ func TestNamesThatAreWished(t *testing.T) {
 		}
 		// They are not asked for again, but somebody else may have made them.
 		s.wantLog(t, "read all", "register 2", "read after 1")
+		// In a new session the user may have the right.
+		c.AskAgain()
+		resolve(t, c, named.Wish, "_version", "_ts")
+		s.wantLog(t, "read after 1", "register 2")
 		s.names = append(s.names, "_version", "_ts")
 		if scope := resolve(t, c, named.Wish, "_version", "_ts"); scope.Lacks("main", "_version", "_ts") {
 			t.Error("the names of another writer were not found")

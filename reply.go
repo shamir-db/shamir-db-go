@@ -98,7 +98,7 @@ type Result struct {
 	// Unnumbered: the rows are the versions of a full history, and they lack `_version` and
 	// `_ts`, their number and their time. The user may not register these two field names in
 	// the repository, or its server only reads: let somebody who may write read a full
-	// history once.
+	// history once. After a refusal the client asks for them again in its next session.
 	Unnumbered bool
 	// Transaction is the commit of a write that belongs to no transaction.
 	Transaction *Transaction

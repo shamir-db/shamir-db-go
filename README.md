@@ -75,8 +75,9 @@ example after a lost connection. The client does not begin them anew by itself; 
 | `value` | record ids, exact decimals and other values that Go has no type for |
 
 The first login needs the pin of the server, SHA-256 of its public key: ask its
-administrator, or accept the first server that answers with `shamir.TrustNewServer()`. That
-needs a place where the pin is kept for the next start, `WithPinFile` or `WithPins`.
+administrator, and give it with `shamir.WithPin` beside `WithPinFile`: the file keeps it once
+the login has proven it. `shamir.TrustNewServer()` accepts the first server that answers
+instead, and also needs a place where the pin is kept, `WithPinFile` or `WithPins`.
 
 Every error is a `*shamir.Error` and says whether the request is in effect: applied, not
 applied, or unknown. The client repeats nothing that may have run.

@@ -77,10 +77,12 @@ type Config struct {
 // Trust says which server is accepted and where its pin is kept.
 type Trust struct {
 	// Pins has the pin of a known server and gets the one of a new server. The
-	// first pin comes from outside: save it here under Server, or set AcceptNew.
+	// first pin comes from outside: it is First, or set AcceptNew.
 	Pins identity.Store
 	// Server is the name in Pins; the authority of the endpoint when empty.
 	Server string
+	// First is the expected pin while Pins has none. The login that proves it saves it there.
+	First *identity.Pin
 	// AcceptNew takes whatever server answers while Pins has none, and saves its pin.
 	AcceptNew bool
 	// AcceptRotation follows a change of the key that the old key signed, and
@@ -222,7 +224,7 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 			return nil, &OpenError{Stage: StageOpen, Err: canceled(ctx.Err())}
 		}
 	}
-	trust := identity.Trust{Pin: known, AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
+	trust := identity.Trust{Pin: cmp.Or(known, c.Trust.First), AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
 	way := exchange{derived: derived}
 	if with.derives() {
 		way.answer = c.AnswerTimeout

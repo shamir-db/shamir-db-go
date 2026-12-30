@@ -207,6 +207,27 @@ func TestDecodeSaysWhatDoesNotFit(t *testing.T) {
 	}
 }
 
+// texted is a struct for a record that is read from a text elsewhere.
+type texted struct {
+	Name string `shamir:"name"`
+}
+
+func (*texted) UnmarshalText([]byte) error { return errors.New("this is no text") }
+
+// The tags decide how a record is read, also where the type can be read from a text.
+func TestDecodeByTheTags(t *testing.T) {
+	from := rows(map[string]any{"name": "Ada"})
+	if own, err := shamir.Decode[[]texted](from); err != nil || own[0].Name != "Ada" {
+		t.Errorf("got %+v, %v", own, err)
+	}
+	if promoted, err := shamir.Decode[struct {
+		time.Time
+		Name string `shamir:"name"`
+	}](from); err != nil || promoted.Name != "Ada" {
+		t.Errorf("got %+v, %v", promoted, err)
+	}
+}
+
 // A type that Decode cannot use is refused, whatever the record has.
 func TestDecodeRefusesTypes(t *testing.T) {
 	from := rows(map[string]any{"name": "Ada"})
@@ -245,9 +266,10 @@ func TestDecodeRefusesTypes(t *testing.T) {
 			_, err := shamir.Decode[struct{ hidden string }](from)
 			return err
 		}, "no field with a tag"},
-		"a time":          {func() error { _, err := shamir.Decode[time.Time](from); return err }, "a record does not fit a time.Time"},
-		"a large integer": {func() error { _, err := shamir.Decode[*big.Int](from); return err }, "a record does not fit a big.Int"},
-		"a list of times": {func() error { _, err := shamir.Decode[[]time.Time](from); return err }, "a record does not fit a time.Time"},
+		"a time":          {func() error { _, err := shamir.Decode[time.Time](from); return err }, "the struct time.Time has no field with a tag"},
+		"a large integer": {func() error { _, err := shamir.Decode[*big.Int](from); return err }, "the struct big.Int has no field with a tag"},
+		"a list of times": {func() error { _, err := shamir.Decode[[]time.Time](from); return err }, "the struct time.Time has no field with a tag"},
+		"a record id":     {func() error { _, err := shamir.Decode[value.RecordID](from); return err }, "an object is no record id"},
 		"a skipped call": {func() error {
 			_, err := shamir.Decode[*int](&shamir.Result{Skipped: true})
 			return err

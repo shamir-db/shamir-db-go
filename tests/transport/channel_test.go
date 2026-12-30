@@ -66,7 +66,7 @@ func TestFrames(t *testing.T) {
 		if got, err := client.Read(ctx, limit); err != nil || !bytes.Equal(got, large) {
 			t.Fatalf("a large frame: %d bytes, %v", len(got), err)
 		}
-		if err := <-echoed; err != nil {
+		if err := peer.Soon(t, "the echo of the large frame", echoed); err != nil {
 			t.Fatal(err)
 		}
 		if large[0] != 1 {
@@ -227,14 +227,14 @@ func TestPingDuringALargeWrite(t *testing.T) {
 		if pongs == 0 {
 			t.Error("no ping was answered before the end of the message")
 		}
-		if err := <-writes; err != nil {
+		if err := peer.Soon(t, "the end of the writing", writes); err != nil {
 			t.Error(err)
 		}
 		// The rest of the answers, and the connection goes on.
 		if err := server.Write([]byte("done")); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-reads; err != nil {
+		if err := peer.Soon(t, "the last frame", reads); err != nil {
 			t.Error(err)
 		}
 	})
@@ -322,10 +322,10 @@ func TestClose(t *testing.T) {
 			heard <- err
 		}()
 		client.Close(patience)
-		if err := <-reads; err == nil {
+		if err := peer.Soon(t, "the end of the read", reads); err == nil {
 			t.Error("a read outlives the close")
 		}
-		if err := <-heard; !errors.Is(err, peer.ErrGoodbye) {
+		if err := peer.Soon(t, "the farewell", heard); !errors.Is(err, peer.ErrGoodbye) {
 			t.Errorf("the server heard %v", err)
 		}
 		client.Close(patience)
@@ -346,6 +346,6 @@ func TestClose(t *testing.T) {
 		if took := time.Since(begin); took > 4*time.Second {
 			t.Errorf("the farewell took %v", took)
 		}
-		wantFault(t, "a write during the close", <-writes, fault.ErrTransport)
+		wantFault(t, "a write during the close", peer.Soon(t, "the end of the write", writes), fault.ErrTransport)
 	})
 }

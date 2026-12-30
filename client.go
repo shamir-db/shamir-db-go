@@ -120,6 +120,9 @@ func (c *Client) start(endpoint address.Endpoint, trust link.Trust, with link.Cr
 // opened hears of every new connection before a request goes over it.
 func (c *Client) opened(l *link.Link) {
 	c.names.Apply(l.Session().Dictionaries())
+	if !l.Resumed() {
+		c.names.AskAgain()
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	for old := range c.sessions {
@@ -148,8 +151,8 @@ func (c *Client) sessionOf(l *link.Link) uint64 {
 // that write with an unknown outcome. The error says that the server did not confirm the end:
 // it then keeps the session until it runs out. Closing twice is no error.
 //
-// The logout has 2 seconds even when ctx has ended already, as after a signal, longer when the
-// deadline of ctx is later, and 5 seconds when ctx has none.
+// The logout has the time of ctx, but 2 seconds in any case, also when ctx has ended already,
+// as after a signal, or ends meanwhile, and 5 seconds at most when ctx has no deadline.
 func (c *Client) Close(ctx context.Context) error {
 	c.mu.Lock()
 	first := !c.closed

@@ -253,6 +253,13 @@ func (c clock) nowNS() (uint64, error) {
 	return uint64(now.UnixNano()), nil
 }
 
+// expired is the error of a challenge that is too old. The server gives its end by its own
+// clock, a few seconds ahead.
+func expired(step string) error {
+	return fault.New(fault.Protocol, fault.CodeExpired, step,
+		"the challenge has expired: it came late, or the clock of this computer is ahead of that of the server")
+}
+
 func (c clock) check() error {
 	if c == nil {
 		return fault.New(fault.Local, fault.CodeInput, "", "a clock is missing")

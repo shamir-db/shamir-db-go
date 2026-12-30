@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -105,6 +106,50 @@ func TestPinsOfTheCaller(t *testing.T) {
 	for name, option := range map[string]shamir.Option{"no store": shamir.WithPins(nil), "no function": shamir.WithPinFunc(nil)} {
 		_, err := shamir.Open(patient(t), addr, password, option)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+	}
+}
+
+// A pin beside a store is that of the first login, which the store keeps when it was proven.
+func TestAPinForAStore(t *testing.T) {
+	server := peer.NewServer(t)
+	server.Handle = newDatabase().Handle
+	l := peer.Listen(t, peer.Kinds["plain"])
+	server.Serve(t, l)
+	addr, password := l.Endpoint.String(), shamir.Password(peer.Account, peer.Password)
+	name := l.Endpoint.Authority()
+	store := &memory{pins: map[string]shamir.Pin{}}
+	known := shamir.WithPins(store)
+	pin := shamir.Pin(server.Pin())
+	wrong := pin
+	wrong[0]++
+
+	_, err := shamir.Open(patient(t), addr, password, known, shamir.WithPin(wrong))
+	wantError(t, "a wrong pin for an empty store", err, shamir.ErrPinMismatch, shamir.NotApplied)
+	if len(store.pins) != 0 {
+		t.Errorf("a pin that nobody has proven is kept: %v", store.pins)
+	}
+	opens(t, "the right pin", addr, password, known, shamir.WithPin(pin))
+	if store.pins[name] != pin {
+		t.Errorf("the store has %v", store.pins)
+	}
+	opens(t, "the store alone", addr, password, known)
+	opens(t, "the same pin beside the store", addr+"&pin="+pin.String(), password, known)
+
+	before := len(server.Events())
+	_, err = shamir.Open(patient(t), addr, password, known, shamir.WithPin(wrong))
+	if failure := wantError(t, "another pin than the stored one", err, shamir.ErrPinMismatch, shamir.NotApplied); !strings.Contains(failure.Message, pin.String()) {
+		t.Errorf("the error does not name the stored pin: %q", failure.Message)
+	}
+	if store.pins[name] != pin || len(server.Events()) != before {
+		t.Errorf("the store has %v, and the server saw %q", store.pins, server.Events())
+	}
+
+	// The server has changed its key before the first login of this store.
+	server.Rotate(t)
+	clear(store.pins)
+	opens(t, "a change of the key that is followed", addr, password, known, shamir.WithPin(pin), shamir.TrustRotation())
+	if store.pins[name] != shamir.Pin(server.Pin()) {
+		t.Errorf("the store has %v", store.pins)
 	}
 }
 

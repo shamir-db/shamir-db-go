@@ -25,7 +25,7 @@ type Dictionary struct {
 	// mark: all names with ids up to here are known, when whole is set.
 	mark  uint64
 	whole bool
-	// refused are the names that the user may not register.
+	// refused are the names that the user may not register in this session.
 	refused map[string]struct{}
 }
 
@@ -99,6 +99,12 @@ func (d *Dictionary) refuse(names []string) {
 	for _, name := range names {
 		d.refused[name] = struct{}{}
 	}
+}
+
+func (d *Dictionary) askAgain() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.refused = nil
 }
 
 func (d *Dictionary) name(id uint64) (string, bool) {

@@ -11,7 +11,8 @@ import (
 
 const (
 	// maxWaiting bounds the bytes of the pushes that wait on one link, of all subscriptions
-	// together. Each push counts pushCost more than its data. Beyond that nobody reads them.
+	// together. Each push counts pushCost more than its data. Beyond that the subscription
+	// with the most of them loses its own: nobody reads them.
 	maxWaiting = 64 << 20
 	pushCost   = 128
 	// maxQueues bounds the subscriptions of one link.
@@ -101,7 +102,7 @@ func (p *Pushes) expect(l *link.Link) (settle func()) {
 		a.lost = false
 		for number, q := range a.queues {
 			if !q.taken {
-				q.empty()
+				q.finish(ErrDropped)
 				delete(a.queues, number)
 			}
 		}
@@ -117,7 +118,9 @@ func (p *Pushes) Take(l *link.Link, subscription uint64) *Queue {
 	q := a.queues[subscription]
 	if q == nil {
 		q = p.newQueue(l, a)
-		q.full = a.lost
+		if a.lost {
+			q.end = ErrOverflow
+		}
 		a.queues[subscription] = q
 	}
 	q.taken = true
@@ -125,7 +128,7 @@ func (p *Pushes) Take(l *link.Link, subscription uint64) *Queue {
 }
 
 // Drop is for a subscription that has ended: what has come and what still comes is thrown
-// away, and the number is free for another one.
+// away, whoever waits in Next gets ErrDropped, and the number is free for another one.
 func (p *Pushes) Drop(l *link.Link, subscription uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -133,7 +136,7 @@ func (p *Pushes) Drop(l *link.Link, subscription uint64) {
 	if a == nil || a.queues[subscription] == nil {
 		return
 	}
-	a.queues[subscription].empty()
+	a.queues[subscription].finish(ErrDropped)
 	delete(a.queues, subscription)
 }
 
@@ -147,41 +150,74 @@ type Queue struct {
 
 	// The mutex of pushes is for the rest.
 	waiting []frame.Push
-	taken   bool
-	// full: a push was lost, and none is kept after it.
-	full bool
+	// bytes is the cost of those that wait.
+	bytes int
+	taken bool
+	// end is why no push is kept any more: ErrOverflow or ErrDropped.
+	end error
 }
 
-// ErrOverflow says that pushes were lost because nobody has read the queue.
-var ErrOverflow error = fault.New(fault.Local, "push_overflow", "", "pushes of a subscription were lost: nobody has read them")
+var (
+	// ErrOverflow says that pushes were lost because nobody has read the queue.
+	ErrOverflow error = fault.New(fault.Local, "push_overflow", "", "pushes of a subscription were lost: nobody has read them")
+	// ErrDropped says that this program has given up the subscription.
+	ErrDropped error = fault.New(fault.Local, "push_dropped", "", "the subscription was given up")
+)
 
 func costOf(push frame.Push) int { return pushCost + len(push.Data) }
 
 func (q *Queue) add(push frame.Push) {
-	if q.full {
+	if q.end != nil {
 		return
 	}
-	if cost := costOf(push); q.arrivals.bytes+cost > maxWaiting {
-		q.full = true
-	} else {
-		q.waiting = append(q.waiting, push)
-		q.arrivals.bytes += cost
+	cost := costOf(push)
+	for q.arrivals.bytes+cost > maxWaiting {
+		fullest := q.arrivals.fullest(q)
+		if fullest == q {
+			// What waits is still read, and then the loss.
+			q.end = ErrOverflow
+			q.wake()
+			return
+		}
+		fullest.finish(ErrOverflow)
 	}
+	q.waiting = append(q.waiting, push)
+	q.count(cost)
+	q.wake()
+}
+
+// fullest is the queue with the most bytes, q when no other one has more.
+func (a *arrivals) fullest(q *Queue) *Queue {
+	for _, other := range a.queues {
+		if other.bytes > q.bytes {
+			q = other
+		}
+	}
+	return q
+}
+
+func (q *Queue) count(bytes int) {
+	q.bytes += bytes
+	q.arrivals.bytes += bytes
+}
+
+func (q *Queue) wake() {
 	select {
 	case q.more <- struct{}{}:
 	default:
 	}
 }
 
-func (q *Queue) empty() {
-	for _, push := range q.waiting {
-		q.arrivals.bytes -= costOf(push)
-	}
-	q.waiting = nil
+// finish throws away what waits. Next gives cause from now on.
+func (q *Queue) finish(cause error) {
+	q.waiting, q.end = nil, cause
+	q.count(-q.bytes)
+	q.wake()
 }
 
 // Next waits for the next push. After the last one of a link that has ended it gives the
-// cause of the end, and ErrOverflow where pushes were lost. One goroutine may call it.
+// cause of the end, ErrOverflow where pushes were lost, and ErrDropped after Drop. One
+// goroutine may call it.
 func (q *Queue) Next(ctx context.Context) (frame.Push, error) {
 	for {
 		// Before the look at the queue: what the link had read is there then.
@@ -191,12 +227,12 @@ func (q *Queue) Next(ctx context.Context) (frame.Push, error) {
 			gone = true
 		default:
 		}
-		push, full, ok := q.first()
+		push, end, ok := q.first()
 		switch {
 		case ok:
 			return push, nil
-		case full:
-			return frame.Push{}, ErrOverflow
+		case end != nil:
+			return frame.Push{}, end
 		case gone:
 			return frame.Push{}, q.link.Err()
 		}
@@ -209,15 +245,15 @@ func (q *Queue) Next(ctx context.Context) (frame.Push, error) {
 	}
 }
 
-func (q *Queue) first() (push frame.Push, full, ok bool) {
+func (q *Queue) first() (push frame.Push, end error, ok bool) {
 	q.pushes.mu.Lock()
 	defer q.pushes.mu.Unlock()
 	if len(q.waiting) == 0 {
-		return frame.Push{}, q.full, false
+		return frame.Push{}, q.end, false
 	}
 	push = q.waiting[0]
 	q.waiting[0] = frame.Push{}
 	q.waiting = q.waiting[1:]
-	q.arrivals.bytes -= costOf(push)
-	return push, false, true
+	q.count(-costOf(push))
+	return push, nil, true
 }

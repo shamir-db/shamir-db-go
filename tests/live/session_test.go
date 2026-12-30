@@ -17,6 +17,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
 // Numbers of replies in wire-dictionary.json.
@@ -331,7 +332,7 @@ func TestReconnectAfterACut(t *testing.T) {
 		}
 		mustPing(t, l)
 		relay.cut()
-		<-l.Over()
+		peer.Soon(t, "the end of the connection", l.Over())
 		next, err := k.Link(patient(t))
 		if err != nil {
 			t.Fatal(err)

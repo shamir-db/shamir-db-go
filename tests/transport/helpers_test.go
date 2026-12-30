@@ -89,9 +89,9 @@ func connect(t testing.TB, kind address.Kind, o channel.Options) (channel.Channe
 	client, err := channel.Open(patient(t), l.Endpoint, o)
 	if err != nil {
 		l.Close()
-		t.Fatalf("open: %v; the listener: %v", err, (<-arrived).err)
+		t.Fatalf("open: %v; the listener: %v", err, peer.Soon(t, "the listener", arrived).err)
 	}
-	server := <-arrived
+	server := peer.Soon(t, "the connection at the listener", arrived)
 	if server.err != nil {
 		t.Fatal(server.err)
 	}
