@@ -239,7 +239,11 @@ func TestRefusedChangeOfThePassword(t *testing.T) {
 		"a password of one character": {peer.Password, strings.Repeat("a", 20), keep, shamir.ErrInvalidPassword},
 	} {
 		err := client.ChangePassword(patient(t), test.old, test.fresh, test.keys)
-		wantFailure(t, name, err, test.code, shamir.NotApplied)
+		failure := wantFailure(t, name, err, test.code, shamir.NotApplied)
+		// The refusal may be the trace of an earlier call that was in effect.
+		if test.code == shamir.ErrAccessDenied && !strings.Contains(failure.Message, "this call has changed nothing, but an earlier one") {
+			t.Errorf("%s: the error does not say what is known: %v", name, failure)
+		}
 	}
 	ended, end := context.WithCancel(context.Background())
 	end()

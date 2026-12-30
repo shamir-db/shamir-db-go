@@ -115,8 +115,8 @@ var ErrClosed error = fault.New(fault.Local, CodeClosed, "", "the connection was
 // errEnded is why a link takes no more requests after DoEnding. Another session helps.
 var errEnded error = fault.New(fault.Refused, fault.CodePrimaryLogin, "request", "a request of this program has ended the session, and the next one opens another")
 
-// errUnsettled is why a link takes no more requests when the ping of DoDoubting has no answer.
-var errUnsettled error = fault.New(fault.Transport, fault.CodeIO, "request", "a request of this program may have ended the session, and the server does not answer a ping since")
+// errUnsettled is why a link ends when the ping of DoDoubting has no answer.
+var errUnsettled error = fault.New(fault.Transport, fault.CodeIO, "", "the connection was given up: the server did not answer a ping after a request that may have ended the session")
 
 func start(c Config, ch channel.Channel, session *login.Session, resumed bool) *Link {
 	l := &Link{
@@ -191,8 +191,9 @@ type hearing struct {
 	// ended the session, or may have.
 	late         func(reply []byte)
 	ends, doubts func(reply []byte) bool
-	// ping settles a doubt.
-	ping []byte
+	// ping settles a doubt, and answer is how long that may take.
+	ping   []byte
+	answer time.Duration
 }
 
 // DoLate is Do for a request whose reply matters also when nobody waits for it any more:
@@ -213,10 +214,11 @@ func (l *Link) DoEnding(ctx context.Context, body []byte, ends func(reply []byte
 // DoDoubting is Do for a request that may end the session without a word about it: the server
 // reads nothing more then, and closes the connection after a while. When doubts says of the
 // reply that this can be so, the link takes no other request before the server has answered
-// ping, and the caller hears of the reply only then. ping belongs to the link from now on;
-// doubts runs where ends of DoEnding does.
-func (l *Link) DoDoubting(ctx context.Context, body, ping []byte, doubts func(reply []byte) bool) ([]byte, error) {
-	return l.do(ctx, l.slots, body, hearing{doubts: doubts, ping: ping})
+// ping, and the caller hears of the reply only then. Without an answer within the time for it
+// the link ends: a server that is there but silent would keep all who wait for ever. ping
+// belongs to the link from now on; doubts runs where ends of DoEnding does.
+func (l *Link) DoDoubting(ctx context.Context, body, ping []byte, answer time.Duration, doubts func(reply []byte) bool) ([]byte, error) {
+	return l.do(ctx, l.slots, body, hearing{doubts: doubts, ping: ping, answer: answer})
 }
 
 // Unsure is nil, or it is closed once it is known whether the session still lives, see
@@ -229,7 +231,7 @@ func (l *Link) Unsure() <-chan struct{} {
 
 // doubt holds all requests back until the server has answered a ping or the link is over. It
 // runs on the goroutine that reads.
-func (l *Link) doubt(ping []byte) {
+func (l *Link) doubt(ping []byte, answer time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.unsure == nil {
@@ -237,16 +239,14 @@ func (l *Link) doubt(ping []byte) {
 	}
 	l.doubts++
 	l.late.Go(func() {
-		// As long as the server may take to close the connection.
-		ctx, cancel := context.WithTimeout(context.Background(), l.config.Linger)
+		ctx, cancel := context.WithTimeout(context.Background(), answer)
 		defer cancel()
-		_, err := l.Ping(ctx, ping)
+		if _, err := l.Ping(ctx, ping); err != nil && ctx.Err() != nil {
+			// Whoever comes next tries to continue the session, which tells whether it lives.
+			l.end(errUnsettled)
+		}
 		l.mu.Lock()
 		defer l.mu.Unlock()
-		if err != nil && ctx.Err() != nil {
-			// Whoever comes next tries to continue the session, which tells.
-			l.stop(errUnsettled)
-		}
 		if l.doubts--; l.doubts == 0 {
 			close(l.unsure)
 			l.unsure = nil
@@ -523,7 +523,7 @@ func (l *Link) handle(payload []byte) error {
 		case heard.ends != nil && heard.ends(got.Response.Body):
 			l.retire(errEnded)
 		case heard.doubts != nil && heard.doubts(got.Response.Body):
-			l.doubt(heard.ping)
+			l.doubt(heard.ping, heard.answer)
 		}
 		r.reply <- reply{body: got.Response.Body}
 		return nil

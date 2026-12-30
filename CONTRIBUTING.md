@@ -176,7 +176,7 @@ What Go does not have, and why:
 | `sessionId`, `hmacTagHex`, `signOp` | the step `Confirm` of a request says that it is meant, and the client makes the tag |
 | `dictionaries`, `onUnroutedFrame` | nobody sees the numbers of field names, and a frame that belongs to nothing ends the connection with an error |
 | `trustedPin` | the store of the program has it, and after a login it is `Session().Pin` |
-| `kdfUpgradeRequired` | the server never sets it, and a change of the password keeps the parameters of the account |
+| `kdfUpgradeRequired` | it asks for a change of the password when the administrator has raised `kdf_defaults`, but such a change keeps the parameters of the account, so it would not help |
 | `openRestSession` | a Go program has the connection itself; the REST session is for what has only HTTP |
 | `readLog`, `readAudit`, `serverMetrics` | the contract copy of this repository is older than these operations: they come with the next one |
 

@@ -171,9 +171,9 @@ func (x *Exchange) DoEnding(ctx context.Context, l *link.Link, body []byte, ends
 }
 
 // DoDoubting is Do for a request that may end the session without a word about it, see
-// link.Link.DoDoubting.
+// link.Link.DoDoubting. The ping has the time of every other one.
 func (x *Exchange) DoDoubting(ctx context.Context, l *link.Link, body []byte, doubts func(reply []byte) bool) ([]byte, error) {
-	reply, err := l.DoDoubting(ctx, body, bytes.Clone(x.config.Ping), doubts)
+	reply, err := l.DoDoubting(ctx, body, bytes.Clone(x.config.Ping), x.config.Answer, doubts)
 	return reply, x.explain(l, err)
 }
 

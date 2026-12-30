@@ -12,6 +12,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -44,14 +45,16 @@ func WaitEvery(pause time.Duration) WaitOption {
 //
 // ask gives done with the last state, and an error beside it when that is a failure. An error
 // without done says that nobody could be asked. After one that is Error.Retryable, such as a
-// broken connection, it is asked again, and a second one before the next state ends the
-// waiting. ErrCanceled does not count while ctx lives: then only the time of one question is
-// over, Limits.Request or one of ask's own. So a server may be away for about two minutes,
-// which is how long the client tries to connect.
+// broken connection, or after a question without an answer in its time, which is
+// Limits.Request, it is asked again, and a second one before the next state ends the waiting.
+// A question whose time is over before there was a connection does not count. So a server may
+// be away for about two minutes, which is how long the client tries to connect.
+//
+// A question that was cancelled while ctx lives, by a context of ask itself, ends the waiting.
 //
 // Only ctx bounds the time. When it ends, the error is ErrCanceled with OutcomeUnknown, and
-// what was waited for is left alone. The state is the last one that is known, with an error
-// too.
+// what was waited for is left alone. Two questions without an answer give ErrCanceled too, and
+// ctx.Err tells which it was. The state is the last one that is known, with an error too.
 func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, done bool, err error), options ...WaitOption) (T, error) {
 	w := waiting{every: waitPause}
 	for _, option := range options {
@@ -68,6 +71,7 @@ func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, do
 	var missed error
 	for failed := false; ; {
 		state, done, err := ask(ctx)
+		isLate := errors.Is(err, ErrCanceled) && !errors.Is(err, context.Canceled)
 		switch {
 		case done:
 			return state, err
@@ -75,9 +79,9 @@ func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, do
 			return last, givenUp(ctx, missed)
 		case err == nil:
 			last, missed, failed = state, nil, false
-		case errors.Is(err, ErrCanceled):
+		case isLate && !wasSent(err):
 			missed = err
-		case failed || !isRetryable(err):
+		case failed || !isLate && !isRetryable(err):
 			return last, err
 		default:
 			missed, failed = err, true
@@ -97,12 +101,39 @@ func isRetryable(err error) bool {
 	return errors.As(err, &failure) && failure.Retryable
 }
 
+// wasSent reports whether a request without an answer has gone to the server, where it keeps its
+// place among those of the connection. The Outcome does not tell it for one that only reads.
+func wasSent(err error) bool {
+	var failure *Error
+	var request *link.RequestError
+	return errors.As(err, &failure) && failure.Outcome == OutcomeUnknown || errors.As(err, &request) && request.Outcome != link.NotApplied
+}
+
 func givenUp(ctx context.Context, missed error) error {
 	failure := &Error{Code: ErrCanceled, Message: "the waiting was given up before its end was known", Outcome: OutcomeUnknown, Err: ctx.Err()}
 	if missed != nil {
 		failure.Message += "; the last question had no answer: " + missed.Error()
 	}
 	return failure
+}
+
+// steady tells what stays from what only passes: between two writes of the server there is a
+// moment in which nothing seems to go on.
+type steady struct {
+	what  string
+	since time.Time
+}
+
+// settling is how long something has to stay, whatever the pause between two questions is.
+const settling = time.Second
+
+// lasts reports whether every look has seen the same for that long, this one included.
+func (s *steady) lasts(what string) bool {
+	if s.since.IsZero() || s.what != what {
+		*s = steady{what, time.Now()}
+		return false
+	}
+	return time.Since(s.since) >= settling
 }
 
 // ended is the failure of a job. left is what it has left behind.
@@ -185,12 +216,13 @@ func (c *Client) WaitExport(ctx context.Context, db, id string, options ...WaitO
 //
 // The server has no question for this very index. So the client waits until no request of this
 // user creates one in the database, and then looks whether the table has it: if not, the error
-// is ErrNotFound. Two cases it cannot see: an index that another user builds is in the table
-// already, and ddl.CreateIndex beside other operations in one batch has no name of its own
-// among the requests.
+// is ErrNotFound. A batch with other operations beside ddl.CreateIndex does not say what it
+// does, so each one that is at work when this call begins is waited for. An index that another
+// user builds is in the table before it is ready, and that nobody can see.
 func (c *Client) WaitIndex(ctx context.Context, db, repo, table, index string, options ...WaitOption) error {
+	work := watch{client: c, db: db, operations: []string{"admin:create_index"}}
 	_, err := Wait(ctx, func(ctx context.Context) (none struct{}, done bool, err error) {
-		if isBusy, err := c.isAtWork(ctx, db, "admin:create_index"); err != nil || isBusy {
+		if isBusy, err := work.goesOn(ctx); err != nil || isBusy {
 			return none, false, err
 		}
 		list, err := Fetch[receipt.Indexes](ctx, c, db, ddl.ListIndexes(table).Repo(repo))
@@ -212,26 +244,28 @@ func (c *Client) WaitIndex(ctx context.Context, db, repo, table, index string, o
 // be left; the code of Error.Fault says why. Without a Fault the server does not know the end:
 // it has begun the change, and no request of this user is at work on it any more. Then the
 // change was refused, for example because there is no such index, or it has stopped half way
-// and is ended by the next start of the server; ddl.ListIndexes shows what the table has.
+// and is ended by the next start of the server; ddl.ListIndexes shows what the table has. A
+// batch with other operations beside the change is waited for when it is at work as this call
+// begins.
 //
 // ErrNotFound says that the server knows no change with this id: it has never begun, or it was
 // long ago.
 func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id value.RecordID, options ...WaitOption) error {
-	// idle is the state in which the last question has found the change with nobody at work on it.
-	const never = "never asked"
-	idle := never
+	work := watch{client: c, db: db, operations: []string{"admin:drop_index", "admin:rename_index"}}
+	// idle has the state in which nobody is at work on the change.
+	var idle steady
 	_, err := Wait(ctx, func(ctx context.Context) (none struct{}, done bool, err error) {
 		reply, err := c.Do(ctx, admin.DDLOpStatusRequest(db, repo, table, id))
 		if err != nil {
 			return none, false, err
 		}
-		work, err := Decode[receipt.IndexWork](reply)
+		known, err := Decode[receipt.IndexWork](reply)
 		if err != nil {
 			return none, false, err
 		}
 		state, fault := "", map[string]any(nil)
-		if work.Status != nil {
-			state, fault = indexState(work.Status.State)
+		if known.Status != nil {
+			state, fault = indexState(known.Status.State)
 		}
 		switch state {
 		case "succeeded", "succeeded_via_crash_recovery":
@@ -244,15 +278,14 @@ func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id
 		}
 		// It may wait for its turn and not be known yet. And it may end between these two
 		// answers: then the state is another one at the next question.
-		isBusy, err := c.isAtWork(ctx, db, "admin:drop_index", "admin:rename_index")
+		isBusy, err := work.goesOn(ctx)
 		switch {
 		case err != nil:
 			return none, false, err
 		case isBusy:
-			idle = never
+			idle = steady{}
 			return none, false, nil
-		case idle != state:
-			idle = state
+		case !idle.lasts(state):
 			return none, false, nil
 		case state == "":
 			return none, true, lostTrack("the server knows no change of an index of the table %q with the id %s", table, id)
@@ -263,21 +296,43 @@ func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id
 	return err
 }
 
-// isAtWork reports whether a request of this user is running that is one of these operations,
-// by the names that they have in the list of activities.
-func (c *Client) isAtWork(ctx context.Context, db string, operations ...string) (bool, error) {
+// watch looks for the requests of this user that may be at work on an index of a database.
+type watch struct {
+	client *Client
+	db     string
+	// operations are the names that such a request has in the list of activities when it does
+	// nothing else.
+	operations []string
+	// mixed are the requests of several operations that the first look has found and that are
+	// still at work, by their numbers; nil before that look. Later ones do not count, or a
+	// program with much to write would wait for ever.
+	mixed map[uint64]bool
+}
+
+// ofSeveral is the name of a batch with different operations in the list of activities
+// (shamir-server, repo_admin/execute.rs).
+const ofSeveral = "write"
+
+// goesOn reports whether one of them is at work.
+func (w *watch) goesOn(ctx context.Context) (bool, error) {
+	isBusy, mixed := false, map[uint64]bool{}
 	for list := admin.ListActivity(admin.Own, admin.Requests); ; {
-		activities, err := Fetch[receipt.Activities](ctx, c, db, list)
+		activities, err := Fetch[receipt.Activities](ctx, w.client, w.db, list)
 		if err != nil {
 			return false, err
 		}
 		for _, row := range activities.Page.Rows {
-			if row.Database == db && slices.Contains(operations, row.Operation) {
-				return true, nil
+			switch {
+			case row.Database != w.db:
+			case slices.Contains(w.operations, row.Operation):
+				isBusy = true
+			case row.Operation == ofSeveral && (w.mixed == nil || w.mixed[row.Request]):
+				isBusy, mixed[row.Request] = true, true
 			}
 		}
 		if activities.Page.Continuation == "" {
-			return false, nil
+			w.mixed = mixed
+			return isBusy, nil
 		}
 		list = admin.ListActivity(admin.Own, admin.Requests).After(activities.Page.Continuation)
 	}
@@ -308,13 +363,13 @@ func indexState(v any) (state string, fault map[string]any) {
 // moves it before somebody has looked: one that is paused, and one that the server has stopped,
 // for example because the leader has another table of the same name. ErrResyncRequired says that
 // the replica cannot go on and needs a new first copy, which the administrators of the two
-// hosts make. ReplicaState has the SubscriptionState, and StatusMessage or LastTerminalReason
-// say more.
+// hosts make. ReplicaState has the SubscriptionState, and StatusMessage says more;
+// LastTerminalReason may be of a stop long ago.
 func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint64, options ...WaitOption) (*receipt.ReplicaState, error) {
 	// The server follows a leader only for what is active. A subscription that is being made is
 	// pending for the time of one write, and stays so when that was interrupted.
 	const active, pending = "active", "pending_durable"
-	wasPending := false
+	var made steady
 	return Wait(ctx, func(ctx context.Context) (*receipt.ReplicaState, bool, error) {
 		status, err := Fetch[receipt.Replication](ctx, c, db, admin.ReplicationStatus())
 		if err != nil {
@@ -339,10 +394,9 @@ func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint6
 		case has >= version:
 			return state, true, nil
 		case state.SubscriptionState == active:
-			wasPending = false
+			made = steady{}
 			return state, false, nil
-		case state.SubscriptionState == pending && !wasPending:
-			wasPending = true
+		case state.SubscriptionState == pending && !made.lasts(pending):
 			return state, false, nil
 		}
 		stopped := ended(NotApplied, "the subscription %q is %s, so the replica stays at the version %d of its leader", state.Name, state.SubscriptionState, has)
@@ -350,8 +404,8 @@ func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint6
 			stopped.Code = ErrResyncRequired
 			stopped.Message += " until it gets a new first copy"
 		}
-		if why := cmp.Or(state.StatusMessage, state.LastTerminalReason); why != "" {
-			stopped.Message += ": " + why
+		if state.StatusMessage != "" {
+			stopped.Message += ": " + state.StatusMessage
 		}
 		return state, true, stopped
 	}, options...)

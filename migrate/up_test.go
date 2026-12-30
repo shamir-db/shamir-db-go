@@ -7,10 +7,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/migrate"
 	"github.com/shamir-db/shamir-db-go/migration"
@@ -636,6 +638,85 @@ func TestStoppedHalfWay(t *testing.T) {
 		if tries := l.count("apply orders"); tries != test.tries {
 			t.Errorf("%s: the migration was sent %d times, want %d", test.code, tries, test.tries)
 		}
+	}
+}
+
+// heldSigner logs in once. Every further login waits for the word of the test.
+type heldSigner struct {
+	shamir.Signer
+	times          atomic.Int32
+	asked, release chan struct{}
+}
+
+func (s *heldSigner) Sign(ctx context.Context, message []byte) ([]byte, error) {
+	if s.times.Add(1) > 1 {
+		s.asked <- struct{}{}
+		peer.Held(s.release)
+	}
+	return s.Signer.Sign(ctx, message)
+}
+
+// The connection is away for longer than one request may take, before a migration is sent. The
+// context of Up lives, so it goes on when the connection is back.
+func TestUpDuringAnOutage(t *testing.T) {
+	t.Parallel()
+	const requestLogout, replySessionsEnded, limit = 32, 32, time.Second
+	l := newLedger()
+	var mu sync.Mutex
+	var held *peer.Asked
+	var status any
+	asked, reached := 0, make(chan struct{}, 1)
+	server := peer.NewServer(t)
+	server.Handle = peer.Numeric(func(a *peer.Asked) (any, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if a.Kind == requestLogout {
+			// The client leaves the connection, and only then it gets the journal.
+			if err := a.Answer(peer.Tree(replySessionsEnded, peer.Tree(0, 1))); err != nil {
+				return nil, err
+			}
+			return nil, held.Last(status)
+		}
+		reply, err := l.answer(a)
+		if asked++; asked != 2 {
+			return reply, err
+		}
+		held, status = a, reply
+		reached <- struct{}{}
+		return nil, err
+	})
+	listener := peer.Listen(t, peer.Kinds["plain"])
+	server.Serve(t, listener)
+	signer := &heldSigner{Signer: server.Signer(), asked: make(chan struct{}, 1), release: make(chan struct{})}
+	client, err := shamir.Open(patient(t), listener.Endpoint.String(), shamir.Key(peer.Account, peer.KeyID, signer),
+		shamir.WithPin(shamir.Pin(server.Pin())), shamir.WithLimits(shamir.Limits{Request: limit}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(patient(t)) })
+
+	// No deadline: then the limit of the client counts.
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	defer time.AfterFunc(peer.Patience, leave).Stop()
+	ends := make(chan error, 1)
+	go func() {
+		_, err := all.Up(ctx, client, "shop", often)
+		ends <- err
+	}()
+	peer.Soon(t, "the question for the journal", reached)
+	if _, err := client.Do(patient(t), admin.LogoutEverywhereRequest()); err != nil {
+		t.Fatal(err)
+	}
+	peer.Soon(t, "the next login", signer.asked)
+	// The migration waits for the connection, and its time is over before that comes.
+	time.AfterFunc(2*limit, func() { close(signer.release) })
+	if err := peer.Soon(t, "the end of Up", ends); err != nil {
+		t.Error(err)
+	}
+	l.want(t, "users orders invoices")
+	if tries := l.count("apply users"); tries != 1 {
+		t.Errorf("the migration was sent %d times", tries)
 	}
 }
 

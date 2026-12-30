@@ -222,3 +222,51 @@ func TestAServerThatSpeaks(t *testing.T) {
 		t.Errorf("the connection was given up: %v", err)
 	}
 }
+
+// The server hangs behind a request that may have ended the session. The connection is given up
+// like any other silent one, although no other ping is due: nobody waits on it for ever.
+func TestDoubtWithoutAnAnswer(t *testing.T) {
+	reached := make(chan struct{}, 1)
+	x, server := exchanged(t, func(s *peer.Session, r peer.Request) error {
+		switch string(r.Body) {
+		case "subscribe", "doubt":
+			return s.Reply(r.ID, r.Body)
+		case "long":
+			reached <- struct{}{}
+		}
+		return nil
+	}, exchange.Config{Quiet: -1, Answer: 20 * time.Millisecond})
+	l, settle := mustSubscribe(t, x)
+	queue := x.Pushes().Take(l, 1)
+	settle()
+	pushes, answers := make(chan error, 1), make(chan error, 1)
+	go func() {
+		_, err := queue.Next(context.Background())
+		pushes <- err
+	}()
+	go func() {
+		_, err := x.Do(context.Background(), l, []byte("long"))
+		answers <- err
+	}()
+	peer.Soon(t, "the long request at the server", reached)
+
+	reply, err := x.DoDoubting(patient(t), l, []byte("doubt"), func([]byte) bool { return true })
+	if err != nil || string(reply) != "doubt" {
+		t.Errorf("the request got %q, %v", reply, err)
+	}
+	if err := peer.Soon(t, "the end of the subscription", pushes); !errors.Is(err, fault.ErrTransport) {
+		t.Errorf("the subscription ends with %v", err)
+	}
+	var failed *link.RequestError
+	if err := peer.Soon(t, "the end of the long request", answers); !errors.As(err, &failed) || failed.Outcome != link.Unknown || !errors.Is(err, fault.ErrTransport) {
+		t.Errorf("the long request ends with %v", err)
+	}
+	peer.Soon(t, "the end of the connection", l.Gone())
+	// The session may live, and the next request finds out.
+	if _, err := x.Link(patient(t)); err != nil {
+		t.Error(err)
+	}
+	if events := server.Events(); len(events) != 2 || events[1] != "reconnect" {
+		t.Errorf("the server saw %q", events)
+	}
+}

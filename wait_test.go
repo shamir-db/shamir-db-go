@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,6 +110,8 @@ func TestErrorsWhileWaiting(t *testing.T) {
 	lost := &shamir.Error{Code: shamir.ErrConnection, Message: "lost", Outcome: shamir.NotApplied, Retryable: true}
 	refused := &shamir.Error{Code: shamir.ErrAccessDenied, Message: "refused", Outcome: shamir.NotApplied}
 	late := &shamir.Error{Code: shamir.ErrCanceled, Message: "no connection yet", Outcome: shamir.NotApplied}
+	unanswered := &shamir.Error{Code: shamir.ErrCanceled, Message: "no answer", Outcome: shamir.OutcomeUnknown}
+	canceled := &shamir.Error{Code: shamir.ErrCanceled, Message: "canceled by ask", Outcome: shamir.NotApplied, Err: context.Canceled}
 	type turn struct {
 		state string
 		done  bool
@@ -124,6 +127,10 @@ func TestErrorsWhileWaiting(t *testing.T) {
 		"two lost":              {[]turn{{"a", false, nil}, {"", false, lost}, {"", false, lost}, {"b", true, nil}}, "a", lost},
 		"away for long":         {[]turn{{"", false, lost}, {"", false, late}, {"", false, late}, {"", false, late}, {"b", true, nil}}, "b", nil},
 		"away for too long":     {[]turn{{"a", false, nil}, {"", false, lost}, {"", false, late}, {"", false, lost}, {"b", true, nil}}, "a", lost},
+		"one without an answer": {[]turn{{"", false, unanswered}, {"b", true, nil}}, "b", nil},
+		"two without an answer": {[]turn{{"a", false, nil}, {"", false, unanswered}, {"", false, unanswered}, {"b", true, nil}}, "a", unanswered},
+		"lost and no answer":    {[]turn{{"a", false, nil}, {"", false, lost}, {"", false, unanswered}, {"b", true, nil}}, "a", unanswered},
+		"its own context":       {[]turn{{"a", false, nil}, {"", false, canceled}, {"b", true, nil}}, "a", canceled},
 		"a refusal":             {[]turn{{"a", false, nil}, {"", false, refused}, {"b", true, nil}}, "a", refused},
 		"a failure":             {[]turn{{"a", false, nil}, {"b", true, refused}}, "b", refused},
 		"a failure that passes": {[]turn{{"b", true, lost}, {"c", true, nil}}, "b", lost},
@@ -160,6 +167,31 @@ func TestErrorsWhileWaiting(t *testing.T) {
 	}, often)
 	if failure := wantFailure(t, "a wait during an outage", err, shamir.ErrCanceled, shamir.OutcomeUnknown); !strings.Contains(failure.Message, late.Message) {
 		t.Errorf("the error does not say that nobody was there: %v", failure)
+	}
+}
+
+// A server that answers pings and not the question gets it twice. More of them would take all
+// places on the connection.
+func TestQuestionsWithoutAnAnswer(t *testing.T) {
+	var asked atomic.Int32
+	server, addr := serve(t, func(*peer.Asked) (any, error) {
+		asked.Add(1)
+		return nil, nil
+	})
+	client, err := shamir.Open(patient(t), addr, shamir.Key(peer.Account, peer.KeyID, server.Signer()),
+		shamir.WithPin(shamir.Pin(server.Pin())), shamir.WithLimits(shamir.Limits{Request: 50 * time.Millisecond}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(patient(t)) })
+	// The context has no deadline, else the limit of the client would not count.
+	ctx, leave := context.WithCancel(context.Background())
+	defer leave()
+	defer time.AfterFunc(peer.Patience, leave).Stop()
+	_, err = client.WaitBackup(ctx, "app", "ob-1", often)
+	wantFailure(t, "a question without an answer", err, shamir.ErrCanceled, shamir.NotApplied)
+	if ctx.Err() != nil || asked.Load() > 2 {
+		t.Errorf("the server was asked %d times", asked.Load())
 	}
 }
 
@@ -295,14 +327,15 @@ func indexes(names ...string) any {
 	return peer.Batch(peer.Tree(recordIndexes, peer.Tree(0, 3, 1, list)))
 }
 
+// withNames lets the login bring a dictionary: the request for the list of indexes declares the
+// repository (list_indexes in named_vectors.json), so the client needs it.
+func withNames(server *peer.Server) {
+	server.Dictionaries = []frame.Dictionary{{Database: "app", Repo: "main", Incarnation: [16]byte{1}, Complete: true}}
+}
+
 // The build is over when no request of the user makes an index in this database. The list of
 // indexes has it before that, so it is asked only then.
 func TestWaitIndex(t *testing.T) {
-	// The request for the list declares the repository (list_indexes in named_vectors.json), so
-	// the client needs its dictionary. The login brings it, and nothing else is asked for.
-	withNames := func(server *peer.Server) {
-		server.Dictionaries = []frame.Dictionary{{Database: "app", Repo: "main", Incarnation: [16]byte{1}, Complete: true}}
-	}
 	for name, test := range map[string]struct {
 		list any
 		code shamir.Code
@@ -347,6 +380,29 @@ func TestWaitIndex(t *testing.T) {
 	}
 }
 
+// A batch with other operations beside the index does not say so. One that was there at first is
+// waited for, and not those that come later.
+func TestWaitIndexInABatchWithOthers(t *testing.T) {
+	batch := func(number int) any {
+		return peer.Tree(1, peer.Tree(0, number, 2, "alice", 3, "app", 4, "write", 5, 0, 6, 9))
+	}
+	page := func(rows ...any) any { return peer.Tree(replyActivity, peer.Tree(0, peer.Tree(0, rows))) }
+	activities := scripted(page(batch(4), batch(5)), page(batch(5), batch(6)), page(batch(6), batch(7)))
+	lists := scripted(indexes("by_name"))
+	client, _ := startWithKey(t, func(a *peer.Asked) (any, error) {
+		if number, _ := a.Operation(); number == opListActivity {
+			return activities.answer(a)
+		}
+		return lists.answer(a)
+	}, withNames)
+	if err := client.WaitIndex(patient(t), "app", "main", "orders", "by_name", often); err != nil {
+		t.Error(err)
+	}
+	if activities.asked() != 3 || lists.asked() != 1 {
+		t.Errorf("the activities were asked for %d times, and the list %d times", activities.asked(), lists.asked())
+	}
+}
+
 func indexStatus(state any) any {
 	status := any(nil)
 	if state != nil {
@@ -357,9 +413,10 @@ func indexStatus(state any) any {
 
 func TestWaitIndexChange(t *testing.T) {
 	inProgress, succeeded := indexStatus(uint64(0)), indexStatus(peer.Tree(1, peer.Tree(0, 5)))
-	quiet, busy := activity(""), activity("", [2]string{"app", "admin:drop_index"})
+	quiet, busy, mixed := activity(""), activity("", [2]string{"app", "admin:drop_index"}), activity("", [2]string{"app", "write"})
 	for name, test := range map[string]struct {
-		// states and activities are asked in turn.
+		// states and activities are asked in turn. asked is -1 where the same has to stay for a
+		// second.
 		states, activities []any
 		code, fault        shamir.Code
 		asked              int
@@ -370,13 +427,17 @@ func TestWaitIndexChange(t *testing.T) {
 		"done between":              {[]any{inProgress, succeeded}, []any{quiet}, "", "", 2},
 		"begun and done between":    {[]any{indexStatus(nil), inProgress, succeeded}, []any{quiet}, "", "", 3},
 		"failed":                    {[]any{indexStatus(peer.Tree(3, peer.Tree(0, peer.Tree(0, faultUniqueViolation))))}, []any{errCut}, shamir.ErrJobFailed, shamir.ErrUniqueViolation, 1},
-		"not known":                 {[]any{indexStatus(nil)}, []any{quiet}, shamir.ErrNotFound, "", 2},
+		"not known":                 {[]any{indexStatus(nil)}, []any{quiet}, shamir.ErrNotFound, "", -1},
+		"beside others":             {[]any{inProgress, inProgress, inProgress, succeeded}, []any{mixed, mixed, quiet}, "", "", 4},
+		"behind others":             {[]any{indexStatus(nil), indexStatus(nil), succeeded}, []any{mixed}, "", "", 3},
+		"others come later":         {[]any{inProgress}, []any{quiet, mixed}, shamir.ErrJobFailed, "", -1},
 		// The server writes no end for these (shamir-db, admin_ddl/admin_index_ops.rs).
-		"refused":           {[]any{inProgress}, []any{quiet}, shamir.ErrJobFailed, "", 2},
-		"stopped half way":  {[]any{inProgress}, []any{busy, busy, quiet}, shamir.ErrJobFailed, "", 4},
+		"refused":           {[]any{inProgress}, []any{quiet}, shamir.ErrJobFailed, "", -1},
+		"stopped half way":  {[]any{inProgress}, []any{busy, busy, quiet}, shamir.ErrJobFailed, "", -1},
 		"at work in pauses": {[]any{inProgress, inProgress, inProgress, succeeded}, []any{quiet, busy, quiet}, "", "", 4},
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			states, activities := scripted(test.states...), scripted(test.activities...)
 			client, _ := startWithKey(t, func(a *peer.Asked) (any, error) {
 				if a.Kind == requestIndexStatus {
@@ -387,7 +448,8 @@ func TestWaitIndexChange(t *testing.T) {
 				}
 				return activities.answer(a)
 			})
-			err := client.WaitIndexChange(patient(t), "app", "main", "orders", ada, often)
+			began := time.Now()
+			err := client.WaitIndexChange(patient(t), "app", "main", "orders", ada, shamir.WaitEvery(20*time.Millisecond))
 			if test.code == "" && err != nil {
 				t.Error(err)
 			} else if test.code != "" {
@@ -396,7 +458,10 @@ func TestWaitIndexChange(t *testing.T) {
 			if test.fault != "" && !errors.Is(err, test.fault) {
 				t.Errorf("the error does not say why: %v", err)
 			}
-			if got := states.asked(); got != test.asked {
+			switch got, took := states.asked(), time.Since(began); {
+			case test.asked < 0 && took < time.Second:
+				t.Errorf("the end was told after %v", took)
+			case test.asked >= 0 && got != test.asked:
 				t.Errorf("the state was asked for %d times, want %d", got, test.asked)
 			}
 		})
@@ -411,7 +476,7 @@ func replicated(rows ...any) any {
 		for number := 5; number < 22; number++ {
 			row = append(row, peer.Tree(number, nil)...)
 		}
-		row[5].Value, row[9].Value = "why it is so", uint64(rows[i+2].(int))
+		row[5].Value, row[6].Value, row[9].Value = "why it is so", "an old stop", uint64(rows[i+2].(int))
 		list = append(list, peer.Tree(0, append(row, peer.Tree(22, 2)...)))
 	}
 	return peer.Batch(peer.Tree(recordReplication, peer.Tree(0, list)))
@@ -451,7 +516,7 @@ func TestWaitReplica(t *testing.T) {
 				t.Error(err)
 			} else if test.code != "" {
 				failure := wantFailure(t, "the end", err, test.code, test.outcome)
-				if test.code != shamir.ErrNotFound && !strings.Contains(failure.Message, "why it is so") {
+				if test.code != shamir.ErrNotFound && !strings.Contains(failure.Message, "why it is so") || strings.Contains(failure.Message, "an old stop") {
 					t.Errorf("the error does not say what the server says: %v", failure)
 				}
 			}
