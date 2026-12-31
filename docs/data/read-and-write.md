@@ -25,8 +25,9 @@ added Lea
 added Tom
 ```
 
-A record is a map, or a `value.Object` where the order of the fields matters. A table does not
-say which fields there are, so Tom needs no age. Both records are stored together, or none of
+A record is a map, a [struct with tags](values.md#records-and-structs), or a `value.Object` where
+the order of the fields matters; `query.Insert("users", list)` takes a slice of them. A table does
+not say which fields there are, so Tom needs no age. Both records are stored together, or none of
 them. The answer has them as they were stored, each with the id that the server has given it, in
 `Row.ID`; `Returning` keeps the answer small.
 
@@ -167,6 +168,40 @@ The fields of the map are set and all others stay. A list or an object is one va
 takes the place of the whole old one. An update that finds nothing is no error. The answer does
 not say how many records were changed: that is what `Returning` is for. `query.UpdateAll` changes
 every record of the table; there is no way to do that by leaving something out.
+
+### Read, change, write back
+
+An update takes a struct as well:
+
+```go
+isBo := query.Field("email").Eq("bo@example.com")
+bo, err := shamir.Fetch[User](ctx, client, db, query.From("users").Where(isBo))
+if err != nil {
+	return err
+}
+bo.Name = "Bob"
+bo.Age++
+changed, err := client.Run(ctx, db, query.Update("users", bo, isBo).Returning(query.ReturnChanged))
+if err != nil {
+	return err
+}
+fmt.Println(changed.Rows[0].Fields)
+```
+
+```text
+map[age:41 email:bo@example.com name:Bob]
+```
+
+The struct sets all of its fields, also those that nobody has changed, and an empty one becomes
+empty. So it is for a record that was read into it before; a single field is set with a map. The
+`_id` that the struct has from reading is left out and chooses nothing: that is what the condition
+is for. A field of the record that the struct does not have stays as it was. An object inside is
+replaced as a whole, so its struct needs a `rest` when it may have more fields.
+
+When somebody else changes the record between the two requests, that change is overwritten. Both
+belong into a [transaction](transactions.md#two-at-the-same-time) then.
+
+### Change or add
 
 `query.Upsert` changes the record with this key, or adds it:
 

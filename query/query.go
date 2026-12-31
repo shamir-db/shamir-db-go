@@ -60,7 +60,7 @@
 // A Go integer stays an integer and a Go float a float: 5 and 5.0 are different values in
 // a record, and equal in a comparison. What json.Unmarshal puts into an any is a float
 // also where the text has an integer; json.Decoder.UseNumber keeps them apart. A type of
-// the program that is based on one of these has to be converted.
+// the program that is based on one of these has to be converted, except in a field of a struct.
 //
 // The server has no decimals. A value.Decimal is stored and compared as its text, where
 // "9.5" comes after "10", so it is refused where numbers are put in an order or
@@ -69,6 +69,44 @@
 // Data and expressions cannot be confused. A map is data whatever its keys are, `$fn`
 // included, and an expression comes only from a function of this package. The server
 // refuses an inserted record with one of its own words as a key.
+//
+// # Structs
+//
+// A struct whose fields have the tag `shamir` is a record, and so is a pointer to one. The tags
+// are those that Decode of package shamir reads, so a record goes into a struct and back again:
+//
+//	type User struct {
+//		ID    value.RecordID `shamir:"_id"`
+//		Name  string         `shamir:"name"`
+//		Phone string         `shamir:"phone,omitzero"`
+//		Home  *Address       `shamir:"home"`
+//		Since time.Time      `shamir:"since"`
+//		Rest  map[string]any `shamir:",rest"`
+//	}
+//
+// Every field is written, also an empty one: a pointer, a slice and a map that are nil as null,
+// an empty text as an empty text. Only an option behind the name changes that:
+//
+//	omitzero    the zero value is left out: a new record does not have the field, and an update
+//	            keeps the stored one. It is the omitzero of encoding/json, with the method IsZero
+//	nullzero    the zero value is written as null, and null is read as the zero value
+//
+// A rule of the table takes null only when it is Nullable, and gives its Default only to a field
+// that is not there, which is what omitzero is for. There is no omitempty: it would leave out an
+// empty slice too, which would be nil when it is read again.
+//
+// The members of the rest are written beside the fields. The field `_id` of the record itself is
+// never written, see Insert and Update; one of a struct inside of it is a field like others.
+//
+// A field may have every type that Decode reads: booleans, numbers, texts, bytes, big.Int,
+// value.Decimal, value.RecordID, types that are based on one of the simple ones, pointers, slices,
+// arrays and maps of all these, other structs with tags, and types with UnmarshalText, which are
+// written by their MarshalText. So a time.Time is a text, `2026-03-01T09:30:00Z`. A type that
+// Decode can not read is refused, whatever its value is. An expression stands in a field of the
+// type any, or in the rest.
+//
+// In a map[string]any such a struct stands for a map: map[string]any{"home": home}. Pointers to
+// structs, and slices and maps of them, are values there too.
 package query
 
 import (

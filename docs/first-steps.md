@@ -205,10 +205,9 @@ func run() error {
 		return err
 	}
 
-	for title, year := range map[string]int{"Walden": 1854, "Emma": 1815, "Ulysses": 1922} {
+	for _, book := range []Book{{"Walden", 1854}, {"Emma", 1815}, {"Ulysses", 1922}} {
 		_, err := client.Run(ctx, "library", query.Upsert("books",
-			map[string]any{"title": title},
-			map[string]any{"title": title, "year": year}))
+			map[string]any{"title": book.Title}, book))
 		if err != nil {
 			return err
 		}

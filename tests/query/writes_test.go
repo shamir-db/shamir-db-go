@@ -1,9 +1,12 @@
 package query_test
 
 import (
+	"bytes"
 	"math"
 	"math/big"
 	"strings"
+	"testing"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -188,4 +191,186 @@ func storedCases() []testCase {
 		cases = append(cases, operation(mark+"insert "+stored.name, query.Insert("users", body), `{"insert_into": "users", "values": [{"body": `+stored.want+`}]}`))
 	}
 	return cases
+}
+
+type town struct {
+	City string `shamir:"city"`
+	Zip  *int32 `shamir:"zip"`
+}
+
+type member struct {
+	ID    value.RecordID `shamir:"_id"`
+	Name  string         `shamir:"name"`
+	Phone string         `shamir:"phone,omitzero"`
+	Nick  string         `shamir:"nick,nullzero"`
+	Home  *town          `shamir:"home"`
+	Extra any            `shamir:"extra"`
+	Rest  map[string]any `shamir:",rest"`
+}
+
+func structCases() []testCase {
+	zip := int32(75001)
+	bob := member{Name: "Bob"}
+	eve := member{
+		ID: recordID, Name: "Eve", Phone: "1", Nick: "e", Home: &town{City: "Paris", Zip: &zip},
+		Extra: query.Fn("datetime/now"), Rest: map[string]any{"b": true, "zz": query.Param("p")},
+	}
+	unknown := eve
+	unknown.ID, unknown.Rest = value.RecordID{}, nil
+	const (
+		bobWant  = `{"extra": null, "home": null, "name": "Bob", "nick": null}`
+		eveWant  = `{"extra": {"$fn": "datetime/now"}, "home": {"city": "Paris", "zip": 75001}, "name": "Eve", "nick": "e", "phone": "1"}`
+		restWant = `{"b": true, "extra": {"$fn": "datetime/now"}, "home": {"city": "Paris", "zip": 75001}, "name": "Eve", "nick": "e", "phone": "1", "zz": {"$param": "p"}}`
+	)
+	inserts := func(records string) string { return `{"insert_into": "users", "values": [` + records + `]}` }
+	return []testCase{
+		operation("go: insert a struct", query.Insert("users", bob), inserts(bobWant)),
+		operation("go: insert pointers to structs", query.Insert("users", &bob, &unknown), inserts(bobWant+`, `+eveWant)),
+		operation("go: insert the structs of a slice", query.Insert("users", []member{bob, unknown}...), inserts(bobWant+`, `+eveWant)),
+		operation("go: insert a slice of structs", query.Insert("users", []member{bob, unknown}), inserts(bobWant+`, `+eveWant)),
+		operation("go: insert two slices of pointers", query.Insert("users", []*member{&bob}, []*member{&unknown, &bob}),
+			inserts(bobWant+`, `+eveWant+`, `+bobWant)),
+		operation("go: insert a slice of maps", query.Insert("users", []map[string]any{{"a": 1}, {}}), inserts(`{"a": 1}, {}`)),
+		operation("go: insert records of several types", query.Insert[any]("users", bob, map[string]any{"a": 1}, []any{ada, &unknown}),
+			inserts(bobWant+`, {"a": 1}, `+adaWant+`, `+eveWant)),
+		// The id that was read stays behind.
+		operation("go: update to a struct", query.UpdateAll("users", member{ID: recordID, Name: "Bob"}), `{"update": "users", "set": `+bobWant+`}`),
+		queries("go: upsert a struct by a struct", query.NewBatch().Add("all", query.SubBatch(query.NewBatch().Add("a",
+			query.Upsert("users", struct {
+				Name string `shamir:"name"`
+			}{"Eve"}, &eve))).Bind("p", 1)),
+			`{"all": {"batch": {"id": 1, "queries": {"a": {"set": "users", "key": {"name": "Eve"}, "value": `+restWant+`}}}, "bind": {"p": 1}}}`),
+		operation("go: structs inside of a map", query.UpdateAll("users", map[string]any{
+			"one": town{City: "Bonn"}, "pointer": &town{City: "Rome"}, "none": (*town)(nil),
+			"list": []town{{City: "Bonn"}}, "map": map[string]*town{"b": nil, "a": {City: "Rome"}}, "deep": []any{[1][]town{{{City: "Bonn"}}}},
+		}), `{"update": "users", "set": {
+			"deep": [[[{"city": "Bonn", "zip": null}]]],
+			"list": [{"city": "Bonn", "zip": null}],
+			"map": {"a": {"city": "Rome", "zip": null}, "b": null},
+			"none": null,
+			"one": {"city": "Bonn", "zip": null},
+			"pointer": {"city": "Rome", "zip": null}
+		}}`),
+		// The record id of a struct inside of the record is a field like others.
+		operation("go: a struct with an id inside of another one", query.Insert("users", struct {
+			Friend struct {
+				ID   value.RecordID `shamir:"_id"`
+				Name string         `shamir:"name"`
+			} `shamir:"friend"`
+		}{struct {
+			ID   value.RecordID `shamir:"_id"`
+			Name string         `shamir:"name"`
+		}{recordID, "Ada"}}), inserts(`{"friend": {"_id": "`+recordText+`", "name": "Ada"}}`)),
+		operation("go: a struct that looks like a tag", query.UpdateAll("users", struct {
+			Inner struct {
+				Number string `shamir:"$i64"`
+			} `shamir:"inner"`
+			Word int `shamir:"$fn"`
+		}{Word: 1}), `{"update": "users", "set": {"$map": {"$fn": 1, "inner": {"$map": {"$i64": ""}}}}}`),
+		operation("go: a struct with an embedded time that has a name", query.UpdateAll("users", struct {
+			time.Time `shamir:"at"`
+			Name      string `shamir:"name"`
+		}{time.Unix(0, 0).UTC(), "Ada"}), `{"update": "users", "set": {"at": "1970-01-01T00:00:00Z", "name": "Ada"}}`),
+		// A type that only wraps another one is the text of that.
+		operation("go: a struct around a time", query.UpdateAll("users", struct {
+			At struct{ time.Time } `shamir:"at"`
+		}{struct{ time.Time }{time.Unix(0, 0).UTC()}}), `{"update": "users", "set": {"at": "1970-01-01T00:00:00Z"}}`),
+		operation("go: a zero value by the method IsZero", query.UpdateAll("users", struct {
+			Local   time.Time  `shamir:"local,omitzero"`
+			Pointer *time.Time `shamir:"pointer,omitzero"`
+			Null    time.Time  `shamir:"null,nullzero"`
+			Both    []int      `shamir:"both,nullzero,omitzero"`
+			Empty   []int      `shamir:"empty,omitzero"`
+		}{Local: time.Time{}.Local(), Pointer: new(time.Time), Empty: []int{}}), `{"update": "users", "set": {"empty": [], "null": null}}`),
+	}
+}
+
+type level string
+
+type origin struct {
+	Version uint8     `shamir:"version"`
+	Created time.Time `shamir:"created_at"`
+}
+
+// everything has a field of each type that Decode reads.
+type everything struct {
+	origin
+	Active   bool                 `shamir:"active"`
+	Age      *int                 `shamir:"age"`
+	Small    int8                 `shamir:"small"`
+	Most     uint64               `shamir:"most"`
+	Wait     time.Duration        `shamir:"wait"`
+	Level    level                `shamir:"level"`
+	Score    float64              `shamir:"score"`
+	Share    float32              `shamir:"share"`
+	Balance  value.Decimal        `shamir:"balance"`
+	Huge     big.Int              `shamir:"huge"`
+	Hugest   *big.Int             `shamir:"hugest"`
+	Friend   value.RecordID       `shamir:"friend"`
+	Friends  []value.RecordID     `shamir:"friends"`
+	Key      []byte               `shamir:"key"`
+	Digest   [2]byte              `shamir:"digest"`
+	Flags    [2]flag              `shamir:"flags"`
+	Levels   []level              `shamir:"levels"`
+	Pair     [2]int32             `shamir:"pair"`
+	Home     town                 `shamir:"home"`
+	Others   []*town              `shamir:"others"`
+	Counts   map[level]int64      `shamir:"counts"`
+	Moments  map[string]time.Time `shamir:"moments"`
+	List     value.List           `shamir:"list"`
+	Anything any                  `shamir:"anything"`
+	Local    func()               `shamir:"-"`
+	hidden   int
+}
+
+type flag uint8
+
+// A struct gives the same request as the map with the same values, text and bytes.
+func TestAStructIsWrittenLikeAMap(t *testing.T) {
+	number, created := 37, time.Date(2026, time.March, 1, 9, 30, 0, 5_000_000, time.FixedZone("", 3600))
+	given := everything{
+		origin: origin{Version: 255, Created: created},
+		Active: true, Age: &number, Small: -128, Most: math.MaxUint64, Wait: time.Second, Level: "high", Score: 5, Share: 0.1,
+		Balance: "12.50", Huge: *big.NewInt(-5), Hugest: big.NewInt(7), Friend: recordID, Friends: []value.RecordID{recordID, {}},
+		Key: []byte{1, 2}, Digest: [2]byte{3, 4}, Flags: [2]flag{5, 6}, Levels: []level{"low", ""}, Pair: [2]int32{7, 8},
+		Home: town{City: "Paris"}, Others: []*town{nil, {City: "Bonn"}}, Counts: map[level]int64{"b": 2, "a": 1},
+		Moments: map[string]time.Time{"end": created.UTC()}, List: value.List{1, "a"}, Anything: map[string]any{"x": []any{1.5}},
+		Local: func() {}, hidden: 1,
+	}
+	want := map[string]any{
+		"version": 255, "created_at": "2026-03-01T09:30:00.005+01:00",
+		"active": true, "age": 37, "small": -128, "most": uint64(math.MaxUint64), "wait": int64(time.Second), "level": "high", "score": 5.0, "share": float32(0.1),
+		"balance": value.Decimal("12.50"), "huge": -5, "hugest": big.NewInt(7), "friend": recordID, "friends": []any{recordID, value.RecordID{}},
+		"key": []byte{1, 2}, "digest": []byte{3, 4}, "flags": []byte{5, 6}, "levels": []string{"low", ""}, "pair": []int{7, 8},
+		"home": map[string]any{"city": "Paris", "zip": nil}, "others": []any{nil, map[string]any{"city": "Bonn", "zip": nil}},
+		"counts": map[string]any{"a": 1, "b": 2}, "moments": map[string]any{"end": "2026-03-01T08:30:00.005Z"},
+		"list": []any{1, "a"}, "anything": map[string]any{"x": []any{1.5}},
+	}
+	none := map[string]any{}
+	for name := range want {
+		none[name] = nil
+	}
+	for name, zero := range map[string]any{
+		"version": 0, "created_at": "0001-01-01T00:00:00Z", "active": false, "small": 0, "most": 0, "wait": 0, "level": "", "score": 0.0, "share": 0.0,
+		"balance": value.Decimal("0"), "huge": 0, "friend": value.RecordID{}, "digest": []byte{0, 0}, "flags": []byte{0, 0}, "pair": []int{0, 0},
+		"home": map[string]any{"city": "", "zip": nil},
+	} {
+		none[name] = zero
+	}
+	for name, pair := range map[string][2]query.Operation{
+		"insert":                 {query.Insert("users", given), query.Insert("users", want)},
+		"insert of a pointer":    {query.Insert("users", &given), query.Insert("users", want)},
+		"insert of a slice":      {query.Insert("users", []everything{given, given}), query.Insert("users", want, want)},
+		"update":                 {query.UpdateAll("users", given), query.UpdateAll("users", want)},
+		"upsert":                 {query.Upsert("users", town{City: "Bonn"}, given), query.Upsert("users", map[string]any{"city": "Bonn", "zip": nil}, want)},
+		"a struct without data":  {query.Insert("users", everything{Balance: "0"}), query.Insert("users", none)},
+		"a struct inside of any": {query.Insert("users", map[string]any{"in": []any{&given}}), query.Insert("users", map[string]any{"in": []any{want}})},
+	} {
+		structs, maps := in(pair[0]), in(pair[1])
+		if got, want := namedText(t, structs), namedText(t, maps); got != want {
+			t.Errorf("%s:\ngot  %s\nwant %s", name, got, want)
+		} else if !bytes.Equal(encode(t, lower(t, structs)), encode(t, lower(t, maps))) {
+			t.Errorf("%s: the same text has other bytes", name)
+		}
+	}
 }

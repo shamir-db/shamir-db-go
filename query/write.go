@@ -8,16 +8,16 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// Record is a record to write: a map of its fields, or a value.Object, whose fields keep
-// their order. A value in it is data or an expression, see the package comment.
-type Record interface {
-	map[string]any | value.Object
-}
+// Record is a record to write: a map of its fields, a value.Object, whose fields keep their
+// order, a struct whose fields have the tag `shamir`, or a pointer to one of these. A value in it
+// is data or an expression, see the package comment.
+//
+// The type system of Go has no word for such a struct, so any type is accepted here, and one that
+// is no record is a mistake like others: the request is refused before it is sent.
+type Record any
 
 // Change is a Record, or an expression that gives one: Param of a loop over records.
-type Change interface {
-	map[string]any | value.Object | Expr
-}
+type Change any
 
 // InsertOp is the operation that Insert makes. Its answer has the new records.
 type InsertOp struct {
@@ -29,25 +29,25 @@ type InsertOp struct {
 	conflict []any
 }
 
-// Insert adds records, at least one, to a table of the repository `main`. Several Go
-// records in a slice are given as Insert("users", records...).
+// Insert adds records, at least one, to a table of the repository `main`. A slice of them is
+// given as Insert("users", records...), or as it is, Insert("users", records).
 //
 // A FieldPath in a record can stand only in the arguments of a function, Fn: it reads a
 // field of the same new record. The record id, `_id`, is given by the server and refused as
-// a field here, in Update and in Upsert: leave it out of a record that came from a reply.
+// a field of a map here, in Update and in Upsert: leave it out of a record that came from a
+// reply. In a struct the field for the id has to be empty here: a record that was read is
+// changed by Update or Upsert, and to add a copy of it clear the field.
 // The server also takes no new record with a field `$ref`, `$query`, `$fn`, `$expr`, `$cond`,
 // `$param` or `$event`, however deep.
 func Insert[R Record](into string, records ...R) InsertOp {
-	op := InsertOp{records: make([]any, len(records))}
+	var op InsertOp
 	op.table = op.first.Table(into, "Insert")
-	if len(records) == 0 {
+	trees, err := form.NewRecords(records)
+	if err == nil && len(trees) == 0 {
 		op.first.Note(form.Refuse("there is no record to insert"), "Insert")
 	}
-	for i, record := range records {
-		part := form.NewRecord(record)
-		op.first.Note(part.Err, form.Item("record", i))
-		op.records[i] = part.Tree
-	}
+	op.first.Note(err)
+	op.records = trees
 	return op
 }
 
@@ -166,6 +166,10 @@ type UpdateOp struct {
 // Fn("strings/lower", Field("name"))} stores "new" as `old`. To go on from a stored value,
 // such as a counter, read the record first: take the value from its Result in the same
 // batch, or calculate and write with ExpectedVersion.
+//
+// A struct sets all of its fields, empty ones too unless they have the option omitzero: it is for
+// a record that was read into it before. To set one field take a map. The record id that Decode
+// has put into the struct is left out; it does not choose the record, the filter does.
 func Update[C Change](name string, changes C, where Filter) UpdateOp {
 	op := UpdateAll(name, changes)
 	op.where = &where
@@ -177,7 +181,7 @@ func Update[C Change](name string, changes C, where Filter) UpdateOp {
 func UpdateAll[C Change](name string, changes C) UpdateOp {
 	var op UpdateOp
 	op.table = op.first.Table(name, "Update")
-	part := form.Record(changes)
+	part := form.Record(&changes, form.Changed)
 	op.first.Note(part.Err, "changes")
 	op.changes = part.Tree
 	return op
@@ -239,14 +243,15 @@ type UpsertOp struct {
 // Upsert sets the fields of the record whose fields are equal to those of the key, and
 // adds a new record when there is none. The key is not added to the new record by itself.
 // Without a unique index on the key two of these at once may add two records. For fields
-// in the key and in the record the same holds as for the changes of Update.
+// in the key and in the record the same holds as for the changes of Update, and a record id in
+// the struct of the record is left out too. In that of the key it is refused.
 func Upsert[K, V Change](name string, key K, record V) UpsertOp {
 	var op UpsertOp
 	op.table = op.first.Table(name, "Upsert")
-	part := form.Record(key)
+	part := form.Record(&key, form.Key)
 	op.first.Note(part.Err, "key")
 	op.key = part.Tree
-	part = form.Record(record)
+	part = form.Record(&record, form.Changed)
 	op.first.Note(part.Err, "record")
 	op.record = part.Tree
 	return op

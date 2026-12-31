@@ -136,6 +136,26 @@ func Example_update() {
 	// the order 1 is paid
 }
 
+func Example_writeBack() {
+	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
+		isBo := query.Field("email").Eq("bo@example.com")
+		bo, err := shamir.Fetch[User](ctx, client, db, query.From("users").Where(isBo))
+		if err != nil {
+			return err
+		}
+		bo.Name = "Bob"
+		bo.Age++
+		changed, err := client.Run(ctx, db, query.Update("users", bo, isBo).Returning(query.ReturnChanged))
+		if err != nil {
+			return err
+		}
+		fmt.Println(changed.Rows[0].Fields)
+		return nil
+	})
+	// Output:
+	// map[age:41 email:bo@example.com name:Bob]
+}
+
 func Example_upsert() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		_, err := client.Run(ctx, db, query.Upsert("users",

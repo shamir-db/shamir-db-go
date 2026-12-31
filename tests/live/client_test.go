@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"reflect"
 	"slices"
 	"strings"
@@ -164,6 +165,122 @@ func TestClientOnEveryTransport(t *testing.T) {
 				t.Errorf("an unknown field matches %+v", none)
 			}
 		})
+	}
+}
+
+type (
+	class  string
+	digit  uint8
+	stages struct {
+		Visited []visit `shamir:"visited"`
+		Next    *stages `shamir:"next"`
+	}
+	visit struct {
+		City string    `shamir:"city"`
+		Days *int32    `shamir:"days"`
+		At   time.Time `shamir:"at"`
+	}
+	// traveller has a field of each type.
+	traveller struct {
+		stages
+		ID       value.RecordID       `shamir:"_id"`
+		Name     string               `shamir:"name"`
+		Nick     string               `shamir:"nick,nullzero"`
+		Phone    string               `shamir:"phone,omitzero"`
+		Active   bool                 `shamir:"active"`
+		Age      *int                 `shamir:"age"`
+		Small    int8                 `shamir:"small"`
+		Most     uint64               `shamir:"most"`
+		Wait     time.Duration        `shamir:"wait"`
+		Class    class                `shamir:"class"`
+		Score    float64              `shamir:"score"`
+		Share    float32              `shamir:"share"`
+		Balance  value.Decimal        `shamir:"balance"`
+		Huge     big.Int              `shamir:"huge"`
+		Friend   *value.RecordID      `shamir:"friend"`
+		Key      []byte               `shamir:"key"`
+		Digest   [2]byte              `shamir:"digest"`
+		Digits   [2]digit             `shamir:"digits"`
+		Classes  []class              `shamir:"classes"`
+		Pair     [2]float64           `shamir:"pair"`
+		Counts   map[class]int64      `shamir:"counts"`
+		Moments  map[string]time.Time `shamir:"moments"`
+		List     value.List           `shamir:"list"`
+		Anything any                  `shamir:"anything"`
+		Rest     map[string]any       `shamir:",rest"`
+	}
+)
+
+// Structs are written and read as they were, changed, and written back.
+func TestStructsAreRecords(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "travellers")
+	age, days, friend := 37, int32(-3), value.NewRecordID()
+	at := time.Date(2026, time.March, 1, 9, 30, 0, 1, time.UTC)
+	given := []traveller{
+		{
+			stages: stages{Visited: []visit{{City: "Paris", Days: &days, At: at}, {}}, Next: &stages{Next: &stages{}}},
+			Name:   "Ada", Nick: "a", Phone: "1", Active: true, Age: &age, Small: math.MinInt8, Most: math.MaxUint64, Wait: -time.Second,
+			Class: "first", Score: 5, Share: 0.1, Balance: "12.50", Huge: *big.NewInt(math.MinInt64), Friend: &friend, Key: []byte{0, 255},
+			Digest: [2]byte{1, 2}, Digits: [2]digit{3, 4}, Classes: []class{"a", ""}, Pair: [2]float64{0.5, 1},
+			Counts: map[class]int64{"$i64": 1, "b": 2}, Moments: map[string]time.Time{"end": at}, List: value.List{int64(1), "b", nil},
+			Anything: map[string]any{"list": []any{int64(1), 1.5, []byte{1}, map[string]any{"$map": true}}},
+			Rest:     map[string]any{"more": []any{}, "none": nil},
+		},
+		{Name: "Bo", Balance: "0", Rest: map[string]any{}},
+		{
+			stages: stages{Visited: []visit{}}, Name: "Kim", Balance: "0", Friend: new(value.RecordID), Key: []byte{}, Classes: []class{},
+			Counts: map[class]int64{}, Moments: map[string]time.Time{}, List: value.List{}, Anything: []any{}, Rest: map[string]any{},
+		},
+	}
+	mustRun(t, client, db, query.Insert("travellers", given))
+	read := fetch[[]traveller](t, client, db, byName("travellers"))
+	if len(read) != len(given) {
+		t.Fatalf("read %d records", len(read))
+	}
+	for i, want := range given {
+		want.ID = read[i].ID
+		if want.ID == (value.RecordID{}) || !reflect.DeepEqual(read[i], want) {
+			t.Errorf("record %d:\ngot  %+v\nwant %+v", i, read[i], want)
+		}
+	}
+	_, err := client.Run(patient(t), db, query.Insert("travellers", read[0]))
+	wantRefusal(t, "a record that was read as a new one", err, shamir.ErrInvalid, shamir.NotApplied)
+
+	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+		found, err := tx.Run(ctx, query.From("travellers").Where(isNamed("Ada")))
+		if err != nil {
+			return err
+		}
+		ada, err := shamir.Decode[traveller](found)
+		if err != nil {
+			return err
+		}
+		ada.Age, ada.Nick, ada.Phone, ada.Visited = nil, "", "", nil
+		_, err = tx.Execute(ctx, query.NewBatch().
+			Add("changed", query.Update("travellers", &ada, isNamed("Ada"))).
+			Add("added", query.Upsert("travellers", struct {
+				Name string `shamir:"name"`
+			}{"Eve"}, traveller{Name: "Eve", Balance: "1"})))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := mustRun(t, client, db, byName("travellers")).Rows
+	if len(rows) != 4 || rows[0].ID != read[0].ID || rows[2].Fields["name"] != "Eve" {
+		t.Fatalf("the records are %+v", rows)
+	}
+	// A field that is left out stays, and one that is null is there.
+	for name, want := range map[string]any{"phone": "1", "nick": nil, "age": nil, "visited": nil, "score": 5.0, "more": []any{}} {
+		if got, isThere := rows[0].Fields[name]; !isThere || !reflect.DeepEqual(got, want) {
+			t.Errorf("after the change %s is %v, want %v", name, got, want)
+		}
+	}
+	for i, name := range []string{"_id", "phone"} {
+		if got, isThere := rows[2*i].Fields[name]; isThere {
+			t.Errorf("%v has the field %s, %v", rows[2*i].Fields["name"], name, got)
+		}
 	}
 }
 

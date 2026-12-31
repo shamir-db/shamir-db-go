@@ -2,34 +2,109 @@
 
 ## Records and structs
 
-A struct says with the tag `shamir` which field goes where:
+A struct says with the tag `shamir` which field goes where, when it is read and when it is written:
 
 ```go
+type Size struct {
+	Width  int `shamir:"width"`
+	Height int `shamir:"height"`
+}
+
 type Product struct {
-	Name   string        `shamir:"name"`
-	Price  value.Decimal `shamir:"price"`
-	Weight *float64      `shamir:"weight"`
-	Tags   []string      `shamir:"tags"`
-	Size   struct {
-		Width  int `shamir:"width"`
-		Height int `shamir:"height"`
-	} `shamir:"size"`
-	Since time.Time      `shamir:"since"`
-	Rest  map[string]any `shamir:",rest"`
+	Name   string         `shamir:"name"`
+	Price  value.Decimal  `shamir:"price"`
+	Weight *float64       `shamir:"weight"`
+	Tags   []string       `shamir:"tags"`
+	Size   Size           `shamir:"size"`
+	Since  time.Time      `shamir:"since"`
+	Note   string         `shamir:"note,omitzero"`
+	Rest   map[string]any `shamir:",rest"`
 }
 ```
 
-Structs are for reading. What is written is a map, whose values are ordinary Go values:
+`query.Insert`, `query.Update` and `query.Upsert` take such a struct, or a pointer to one, in the
+place of a map:
 
 ```go
 since := time.Date(2026, time.March, 1, 9, 30, 0, 0, time.UTC)
+_, err := client.Run(ctx, db, query.Insert("products", Product{
+	Name:  "lamp",
+	Price: "19.90",
+	Tags:  []string{"light", "home"},
+	Size:  Size{Width: 12, Height: 40},
+	Since: since,
+	Rest:  map[string]any{"colour": "red"},
+}))
+if err != nil {
+	return err
+}
+read, err := client.Run(ctx, db, query.From("products"))
+if err != nil {
+	return err
+}
+fmt.Println(read.Rows[0].Fields)
+lamp, err := shamir.Decode[Product](read)
+if err != nil {
+	return err
+}
+fmt.Println(lamp.Name, lamp.Price, lamp.Size.Height, lamp.Since.Equal(since), lamp.Rest)
+```
+
+```text
+map[colour:red name:lamp price:19.90 since:2026-03-01T09:30:00Z size:map[height:40 width:12] tags:[light home] weight:<nil>]
+lamp 19.90 40 true map[colour:red]
+```
+
+| Tag | Read | Written |
+|---|---|---|
+| `shamir:"name"` | the field `name` | the same, also when it is empty |
+| `shamir:"name,omitzero"` | the same | left out when it is the zero value |
+| `shamir:"name,nullzero"` | null is the zero value | the zero value is null |
+| `shamir:",rest"` | all fields that have no place of their own, in a `map[string]any` | its entries, beside the other fields |
+| `shamir:"_id"` | the id of the record, a `value.RecordID` | never, see below |
+| `shamir:"-"` | not a field of the record | not either |
+
+Every exported field needs a tag. Fields of the record that the struct does not have are passed
+over unless there is a `rest`, and a field that the record does not have stays zero: a program
+that has to tell the difference takes a pointer.
+
+**What is empty is written too.** A pointer, a slice and a map that are nil are stored as null, an
+empty text as an empty text, and a slice without items as an empty list. `omitzero` is the option of
+`encoding/json` with this name: a new record does not have the field then, and an update leaves the
+stored one as it was. So an update can not empty a field with this option. `omitempty` is refused.
+
+A [rule of the table](../server/schema.md) takes null only when it is `Nullable`, and it gives its
+`Default` only to a field that is not there. The fields of such rules want `omitzero`.
+
+**The id belongs to the server.** An update and an upsert leave out the `_id` that a struct has from
+reading, so a record can be [read, changed and written back](read-and-write.md#read-change-write-back).
+A new record has none yet: `query.Insert` refuses a struct whose `_id` is set, because the record
+would get another one. To store a copy of a record, clear the field.
+
+**A struct that can not be read again is refused**, before anything is sent. So is a value that has
+no form, and the error says where it is, here in the second record:
+
+```go
+_, err := client.Run(ctx, db, query.Insert("products", []Product{
+	{Name: "cup", Price: "3"},
+	{Name: "pen"},
+}))
+fmt.Println(err)
+```
+
+```text
+shamir: operation "result": record 1: "price": the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+` [invalid_input, not applied]
+```
+
+Structs may stand inside of a map too, alone, in slices and in maps. That is the way to write a
+few fields, and those that the server works out:
+
+```go
 _, err := client.Run(ctx, db, query.Insert("products", map[string]any{
-	"name":   "lamp",
-	"price":  value.Decimal("19.90"),
-	"tags":   []string{"light", "home"},
-	"size":   map[string]any{"width": 12, "height": 40},
-	"since":  since.Format(time.RFC3339Nano),
-	"colour": "red",
+	"name":  "lamp",
+	"size":  Size{Width: 12, Height: 40},
+	"boxes": []Size{{20, 50}, {60, 50}},
+	"seen":  query.Fn("datetime/now"),
 }))
 if err != nil {
 	return err
@@ -38,26 +113,14 @@ lamp, err := shamir.Fetch[Product](ctx, client, db, query.From("products"))
 if err != nil {
 	return err
 }
-fmt.Println(lamp.Name, lamp.Price, lamp.Tags, lamp.Size.Height)
-fmt.Println(lamp.Weight == nil, lamp.Since.Equal(since), lamp.Rest)
+fmt.Println(lamp.Size.Height, lamp.Rest["boxes"])
 ```
 
 ```text
-lamp 19.90 [light home] 40
-true true map[colour:red]
+40 [map[height:50 width:20] map[height:50 width:60]]
 ```
 
-| Tag | Meaning |
-|---|---|
-| `shamir:"name"` | the field `name` |
-| `shamir:"_id"` | the id of the record, a `value.RecordID` |
-| `shamir:"name,nullzero"` | a null is the zero value |
-| `shamir:",rest"` | all fields that have no place of their own, in a `map[string]any` |
-| `shamir:"-"` | not a field of the record |
-
-Every exported field needs a tag. Fields of the record that the struct does not have are passed
-over unless there is a `rest`, and a field that the record does not have stays zero: a program
-that has to tell the difference takes a pointer.
+In a struct an expression such as `query.Fn` stands in a field of the type `any`, or in the `rest`.
 
 ## Nothing is rounded
 
@@ -94,11 +157,16 @@ bytes: []uint8 [0 255]
 | `int` and its like | integer | `int64`, or `uint64` above its range |
 | `float64`, `float32` | float | `float64` |
 | `string`, `bool`, `nil` | the same | the same |
-| `[]byte` | bytes | `[]byte` |
+| `[]byte`, in a struct also `[32]byte` | bytes | `[]byte` |
 | slices | list | `[]any` |
-| `map[string]any`, `value.Object` | object | `map[string]any` |
+| `map[string]any`, `value.Object`, structs | object | `map[string]any` |
 | `value.Decimal`, `value.RecordID` | their text | `string`; a struct field of the type reads it again |
-| `time.Time` | refused: write a text or a number | `string` or `int64` |
+| `time.Time` in a struct | its text | `string`; a struct field of the type reads it again |
+| `time.Time` in a map | refused: write a text or a number | `string` or `int64` |
+
+A field of a struct may also have a type that is based on one of these, such as
+`type Level string`, and any type that has `MarshalText` and `UnmarshalText`. In a map they are
+converted first.
 
 A rule of the table that asks for `ddl.Float` takes no integer: write `float64(n)`.
 
@@ -107,9 +175,11 @@ and comes back as it was, but the server compares it as a text, where "9" comes 
 amounts are compared or added up, store an integer of the smallest unit: 1990 cents. A text from
 outside becomes a decimal by `value.ParseDecimal`, which refuses what is none.
 
-**Times.** `time.RFC3339Nano` in UTC is readable, and `time.Time` in a struct reads it. For
-comparisons in a query an integer is better, `t.UnixMilli()`: the function
-`query.Fn("datetime/now")` counts in milliseconds too.
+**Times.** A `time.Time` in a struct is stored as a text, `2026-03-01T09:30:00Z`; in a map
+`t.Format(time.RFC3339Nano)` gives the same. The offset of its place stays in the text, so call
+`t.UTC()` where all of them should look alike. For comparisons in a query an integer is better,
+`t.UnixMilli()` in a field of the type `int64`: the function `query.Fn("datetime/now")` counts in
+milliseconds too.
 
 ## When a value does not fit
 

@@ -9,8 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"sync"
 
+	"github.com/shamir-db/shamir-db-go/internal/ids/layout"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -81,7 +81,8 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 // `_id` is the record id. `shamir:"name,nullzero"` takes null for the zero value of the
 // field. `shamir:",rest"` on a map[string]any takes the members that have no field; without
 // it they are passed over. The fields of an embedded struct without a tag belong to the
-// struct around it.
+// struct around it. query.Insert, Update and Upsert write a struct by the same tags; the option
+// omitzero is for them and changes nothing here.
 //
 // Nothing is changed on the way: an integer has to fit its field, a float does not become an
 // integer, an integer becomes a float only when that is exact, and null needs a pointer, a
@@ -323,7 +324,7 @@ func decodeList(target reflect.Value, v any) error {
 		if target.Len() != len(data) {
 			return refuse("%d bytes do not fit a %s", len(data), target.Type())
 		}
-		reflect.Copy(target, reflect.ValueOf(data))
+		copy(target.Bytes(), data)
 		return nil
 	}
 	items, ok := v.([]any)
@@ -362,106 +363,32 @@ func decodeMap(target reflect.Value, v any) error {
 }
 
 func decodeStruct(target reflect.Value, members map[string]any, id any) error {
-	layout := layoutOf(target.Type())
-	if layout.err != nil {
-		return layout.err
+	l := layout.Of(target.Type())
+	if l.Err != nil {
+		return l.Err
 	}
-	for _, field := range layout.fields {
-		member, given := members[field.name]
-		if !given && field.name == idMember && id != nil {
+	for _, field := range l.Fields {
+		member, given := members[field.Name]
+		if !given && field.Name == idMember && id != nil {
 			member, given = id, true
 		}
-		if !given || member == nil && field.nullZero {
+		if !given || member == nil && field.NullZero {
 			continue
 		}
-		if err := decode(target.FieldByIndex(field.index), member); err != nil {
-			return inside(err, fmt.Sprintf("field %q", field.name))
+		if err := decode(target.FieldByIndex(field.Index), member); err != nil {
+			return inside(err, fmt.Sprintf("field %q", field.Name))
 		}
 	}
-	if layout.rest == nil {
+	if l.Rest == nil {
 		return nil
 	}
 	rest := map[string]any{}
 	for name, member := range members {
-		if _, known := layout.names[name]; !known {
+		if !l.Has(name) {
 			rest[name] = member
 		}
 	}
-	target.FieldByIndex(layout.rest).Set(reflect.ValueOf(rest))
-	return nil
-}
-
-// layout is how the members of a struct are found.
-type layout struct {
-	fields []layoutField
-	names  map[string]struct{}
-	// rest is the field for all other members, nil when there is none.
-	rest []int
-	err  error
-}
-
-type layoutField struct {
-	name  string
-	index []int
-	// nullZero: null is the zero value.
-	nullZero bool
-}
-
-// layouts keeps the layout of each type.
-var layouts sync.Map
-
-func layoutOf(typ reflect.Type) *layout {
-	if known, ok := layouts.Load(typ); ok {
-		return known.(*layout)
-	}
-	l := &layout{names: map[string]struct{}{}}
-	if l.err = l.read(typ, nil); l.err == nil && len(l.fields) == 0 && l.rest == nil {
-		l.err = fmt.Errorf("the struct %s has no field with a tag, so it takes nothing of a record", typ)
-	}
-	known, _ := layouts.LoadOrStore(typ, l)
-	return known.(*layout)
-}
-
-// tagName is the key of the tags of a struct.
-const tagName = "shamir"
-
-func (l *layout) read(typ reflect.Type, above []int) error {
-	for i := range typ.NumField() {
-		field := typ.Field(i)
-		index := append(slices.Clip(above), i)
-		tag, tagged := field.Tag.Lookup(tagName)
-		name, option, _ := strings.Cut(tag, ",")
-		switch {
-		case tag == "-":
-			continue
-		case field.Anonymous && !tagged && field.Type.Kind() == reflect.Struct:
-			if err := l.read(field.Type, index); err != nil {
-				return err
-			}
-			continue
-		case field.Anonymous && !tagged && field.Type.Kind() == reflect.Pointer:
-			return fmt.Errorf("the struct %s embeds a pointer: embed the struct itself, or give the field a tag", typ)
-		case !field.IsExported() && !tagged:
-			continue
-		case !field.IsExported():
-			return fmt.Errorf("the field %s.%s has a tag and is not exported", typ, field.Name)
-		case option == "rest" && name == "":
-			if field.Type != reflect.TypeFor[map[string]any]() || l.rest != nil {
-				return fmt.Errorf("the field %s.%s for the rest has to be the only one, and a map[string]any", typ, field.Name)
-			}
-			l.rest = index
-			continue
-		case option != "" && option != "nullzero":
-			return fmt.Errorf("the tag of %s.%s has the unknown option %q", typ, field.Name, option)
-		case name == "":
-			return fmt.Errorf("the field %s.%s has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`", typ, field.Name)
-		}
-		if _, twice := l.names[name]; twice {
-			return fmt.Errorf("two fields of %s have the name %q", typ, name)
-		}
-		l.names[name] = struct{}{}
-		l.fields = append(l.fields, layoutField{name: name, index: index, nullZero: option == "nullzero"})
-	}
+	target.FieldByIndex(l.Rest).Set(reflect.ValueOf(rest))
 	return nil
 }
 

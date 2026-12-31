@@ -228,6 +228,24 @@ func TestDecodeByTheTags(t *testing.T) {
 	}
 }
 
+// The option omitzero is for writing. It stands beside the other one in any order.
+func TestDecodeWithTheOptionsOfWriting(t *testing.T) {
+	type digit uint8
+	type counted struct {
+		Name   string   `shamir:"name,omitzero"`
+		Nick   string   `shamir:"nick,omitzero,nullzero"`
+		Mail   string   `shamir:"mail,nullzero,omitzero"`
+		Digits [2]digit `shamir:"digits,omitzero"`
+	}
+	got, err := shamir.Decode[counted](rows(map[string]any{"name": "Ada", "nick": nil, "mail": nil, "digits": []byte{1, 2}}))
+	if want := (counted{Name: "Ada", Digits: [2]digit{1, 2}}); err != nil || got != want {
+		t.Errorf("got %+v, %v, want %+v", got, err, want)
+	}
+	if _, err := shamir.Decode[counted](rows(map[string]any{"name": nil})); !errors.Is(err, shamir.ErrDecode) {
+		t.Errorf("null for a field without nullzero: %v", err)
+	}
+}
+
 // A type that Decode cannot use is refused, whatever the record has.
 func TestDecodeRefusesTypes(t *testing.T) {
 	from := rows(map[string]any{"name": "Ada"})
@@ -238,10 +256,16 @@ func TestDecodeRefusesTypes(t *testing.T) {
 		"without a tag": {func() error { _, err := shamir.Decode[struct{ Name string }](from); return err }, "has no name"},
 		"an unknown option": {func() error {
 			_, err := shamir.Decode[struct {
+				Name string `shamir:"name,nullzero,other"`
+			}](from)
+			return err
+		}, `unknown option "other"`},
+		"an option of package json": {func() error {
+			_, err := shamir.Decode[struct {
 				Name string `shamir:"name,omitempty"`
 			}](from)
 			return err
-		}, `unknown option "omitempty"`},
+		}, `the option "omitempty": write omitzero`},
 		"twice the same": {func() error {
 			_, err := shamir.Decode[struct {
 				A string `shamir:"name"`

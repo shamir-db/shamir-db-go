@@ -3,6 +3,7 @@ package query_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/big"
 	"strings"
@@ -68,6 +69,8 @@ const (
 	noPlain     = "the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`"
 	noReturn    = "only Insert gives the record id back; here the server would leave it out: read it before"
 	noID        = "the record id is given by the server and cannot be written or used as a key"
+	readID      = noID + ": clear the field. Only the changes of an Update and the record of an Upsert may have one that was read, and leave it out"
+	noRecord    = " is no record: give a map[string]any, a value.Object, or a struct whose fields have the tag shamir"
 	noWord      = "the server takes no new record with a field of this name, which is a word of its expressions"
 	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
 	wholeCursor = "a cursor gives all rows, page by page, and the server would ignore this"
@@ -480,6 +483,123 @@ func TestRefusedRequests(t *testing.T) {
 	}
 }
 
+// Types that a struct may not have in a field, or not be.
+type (
+	halfText struct{}
+	badText  struct{ secret string }
+	stamped  struct {
+		time.Time
+		Name string `shamir:"name"`
+	}
+	pointed  struct{ *time.Time }
+	untagged struct{ Name string }
+	lazy     struct {
+		Name string `shamir:"name,omitempty"`
+	}
+	odd struct {
+		Name string `shamir:"name,omitzero,other"`
+	}
+	node struct {
+		Score float64 `shamir:"score"`
+		Next  *node   `shamir:"next"`
+	}
+	broken struct {
+		Work func()  `shamir:"work"`
+		Next *broken `shamir:"next"`
+	}
+	// one is a struct with one field of a type.
+	one[T any] struct {
+		X T `shamir:"x"`
+	}
+)
+
+func (*halfText) UnmarshalText([]byte) error { return nil }
+
+func (*badText) UnmarshalText([]byte) error    { return nil }
+func (b badText) MarshalText() ([]byte, error) { return nil, errors.New("no text: " + b.secret) }
+
+// What Decode could not read again is refused before it is sent, whatever its value is.
+func TestRefusedTypesOfStructs(t *testing.T) {
+	const x = `operation "a": record 0: "x"`
+	row := func(record any) query.Request { return in(query.Insert("users", record)) }
+	check(t, []refused{
+		{"function", row(one[func()]{}), x, "Decode reads nothing into a func(), so it is not written"},
+		{"pointer to a channel", row(one[*chan int]{}), x, "Decode reads nothing into a chan int, so it is not written"},
+		{"complex number", row(one[complex128]{}), x, "Decode reads nothing into a complex128, so it is not written"},
+		{"interface with a method", row(one[fmt.Stringer]{}), x, "Decode reads nothing into a fmt.Stringer, so it is not written"},
+		{"numbers as names", row(one[map[int]string]{}), x, "the keys of a map[int]string are no texts, and names of fields are"},
+		{"expression", row(one[query.Expr]{X: query.Param("p")}), x, "Decode reads no query.Expr: an expression stands in a field of the type any"},
+		{"list of fields", row(one[[]query.FieldPath]{}), x, "Decode reads no query.FieldPath: an expression stands in a field of the type any"},
+		{"set", row(one[value.Set]{}), x, "a request carries no sets: give a list"},
+		{"object", row(one[*value.Object]{}), x, "Decode reads no value.Object: give the field a map[string]any or a struct"},
+		{"json.Number", row(one[json.Number]{}), x, "a json.Number is written as a number, and Decode reads none into it: give the field an integer, a float64 or a value.Decimal"},
+		{"text that is only read", row(one[halfText]{}), x, "a query_test.halfText is read by its UnmarshalText, and has no MarshalText to be written"},
+		{"deep inside of a type", row(one[map[string][]*one[func()]]{}), x + `: "x"`, "Decode reads nothing into a func(), so it is not written"},
+		{"type that contains itself", row(&broken{}), `operation "a": record 0: "work"`, "Decode reads nothing into a func(), so it is not written"},
+		{"struct in a map", inserted(broken{}), `operation "a": record 0: "body": "work"`, "Decode reads nothing into a func(), so it is not written"},
+		{"field without a tag", row(untagged{}), `operation "a": record 0`,
+			"the field query_test.untagged.Name has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`"},
+		{"field without a tag in a list of a map", inserted([]*untagged{}), `operation "a": record 0: "body"`,
+			"the field query_test.untagged.Name has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`"},
+		{"option of another package", row(one[lazy]{}), x, `the tag of query_test.lazy.Name has the option "omitempty": write omitzero, which leaves out the zero value`},
+		{"unknown option", row(odd{}), `operation "a": record 0`, `the tag of query_test.odd.Name has the unknown option "other"`},
+		{"struct without fields", row(time.Time{}), `operation "a": record 0`, "the struct time.Time has no field with a tag, so no field of a record belongs to it"},
+		{"embedded value without a field", row(stamped{}), `operation "a": record 0`,
+			"the struct query_test.stamped embeds a time.Time whose value belongs to no field: give it a tag, or `shamir:\"-\"`"},
+		{"fields beside the text of an embedded value", row(one[stamped]{}), x,
+			"the struct query_test.stamped embeds a time.Time and is read from a text like that, without its other fields: give it a name in place of embedding it"},
+		{"embedded pointer to a text", row(one[pointed]{}), x, "the struct query_test.pointed embeds a *time.Time, which may be nil: embed the type itself"},
+		{"embedded pointer", row(pointed{}), `operation "a": record 0`, "the struct query_test.pointed embeds a pointer: embed the struct itself, or give the field a tag"},
+	})
+}
+
+func TestRefusedValuesOfStructs(t *testing.T) {
+	const x = `operation "a": record 0: "x"`
+	row := func(record any) query.Request { return in(query.Insert("users", record)) }
+	circle := &node{}
+	circle.Next = circle
+	var itself any
+	itself = &itself
+	check(t, []refused{
+		{"third record of a slice", in(query.Insert("users", []node{{}, {}, {Next: &node{Score: math.NaN()}}})), `operation "a": record 2: "next": "score"`, notFinite},
+		{"third record of two slices", in(query.Insert("users", []node{{}}, []node{{}, {Score: math.Inf(1)}})), `operation "a": record 2: "score"`, notFinite},
+		{"item of a list", row(one[[]float32]{X: []float32{1, float32(math.NaN())}}), x + ": item 1", notFinite},
+		{"first wrong name of a map", row(one[map[string]level]{X: map[string]level{"b": "\xff", "c": "\xff", "a": ""}}), x + `: "b"`, "the text is not valid UTF-8"},
+		{"decimal that was never set", row(one[value.Decimal]{}), x, noPlain},
+		{"integer beyond 64 bits", row(one[big.Int]{X: *power(64)}), x, "an integer beyond 64 bits has no form on the wire"},
+		{"time beyond the year 9999", row(one[time.Time]{X: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}), x, "the MarshalText of the time.Time has failed"},
+		{"text that is not made", row(one[badText]{}), x, "the MarshalText of the query_test.badText has failed"},
+		{"field of the record as an expression", row(one[any]{X: name}), x, noCopy},
+		{"parameter that is not there", row(one[any]{X: []any{query.Param("p")}}), x + `: item 0: Param "p"`, `there is no binding "p" here`},
+		{"parameter in the rest", row(member{Rest: map[string]any{"p": query.Param("p")}}), `operation "a": record 0: "p": Param "p"`, `there is no binding "p" here`},
+		{"wrong value in the rest", row(member{Rest: map[string]any{"p": struct{}{}}}), `operation "a": record 0: "p"`, noForm},
+		{"field twice", row(member{Rest: map[string]any{"name": 1}}), `operation "a": record 0: "name"`, "the struct has a field of this name, and its rest has one too"},
+		{"record id twice", row(member{Rest: map[string]any{"_id": 1}}), `operation "a": record 0: "_id"`, "the struct has a field of this name, and its rest has one too"},
+		{"record id in the rest", in(query.UpdateAll("users", struct {
+			Rest map[string]any `shamir:",rest"`
+		}{map[string]any{"_id": 1}})), `operation "a": changes: "_id"`, noID},
+		{"insert with an id that was read", in(query.Insert("users", member{}, member{ID: recordID})), `operation "a": record 1: "_id"`, readID},
+		{"upsert by an id that was read", in(query.Upsert("users", &member{ID: recordID}, member{})), `operation "a": key: "_id"`, readID},
+		{"insert with a word of the server", row(struct {
+			Word int `shamir:"$fn"`
+		}{}), `operation "a": record 0: "$fn"`, noWord},
+		{"struct that contains itself", row(circle), `operation "a": record 0` + strings.Repeat(`: "next"`, 129), "values are nested deeper than 256 levels"},
+		{"pointer to itself", row(itself), `operation "a": record 0`, "nil is no record"},
+		{"nil as a record", in(query.Insert("users", (*node)(nil))), `operation "a": record 0`, "nil is no record"},
+		{"nil among records", in(query.Insert("users", []*node{{}, nil})), `operation "a": record 1`, "nil is no record"},
+		{"nothing as changes", in(query.UpdateAll[any]("users", nil)), `operation "a": changes`, "nil is no record"},
+		{"no struct in a slice", in(query.Insert("users", []node{})), `operation "a": Insert`, "there is no record to insert"},
+		{"number as a record", row(5), `operation "a": record 0`, "a int" + noRecord},
+		{"bytes as a record", row([]byte{1}), `operation "a": record 0`, "a uint8" + noRecord},
+		{"slices in a slice", row([][]node{{}}), `operation "a": record 0`, "a []query_test.node" + noRecord},
+		{"map of another type as a record", row(map[string]string{}), `operation "a": record 0`, "a map[string]string" + noRecord},
+		{"slice as changes", in(query.UpdateAll("users", []node{{}})), `operation "a": changes`, "a []query_test.node" + noRecord},
+		{"slice as a key", in(query.Upsert("users", []node{{}}, ada)), `operation "a": key`, "a []query_test.node" + noRecord},
+		{"expression as a new record", row(query.Param("p")), `operation "a": record 0`,
+			"an expression is no new record: give a map or a struct, which may have expressions in it"},
+	})
+}
+
 // A value may be a secret, so no mistake shows it.
 func TestMistakesShowNoValue(t *testing.T) {
 	const secret = "hunter2"
@@ -495,6 +615,8 @@ func TestMistakesShowNoValue(t *testing.T) {
 		"argument":        in(query.Call("login", secret, value.Decimal(secret))),
 		"nothing here":    in(query.Call("login", secret, query.Param("nobody"))),
 		"stored too long": in(query.Insert("users", map[string]any{"password": []any{secret, power(80)}})),
+		"text of a type":  in(query.Insert("users", one[badText]{X: badText{secret}})),
+		"text of a field": in(query.Insert("users", one[level]{X: secret + "\xff"})),
 	} {
 		_, err := request.Named()
 		if err == nil || strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "1234567") {

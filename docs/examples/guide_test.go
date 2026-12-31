@@ -461,9 +461,9 @@ func receiver(function *ast.FuncDecl) string {
 // word is a name without a package: a step of a builder, a field, or a code of the server.
 var word = regexp.MustCompile(`^([A-Z]\w*|[a-z0-9]+_\w+)$`)
 
-// others are words of the guide that are no names of the client: those of SQL, of the first steps
-// and of the examples.
-var others = strings.Fields("SELECT INSERT UPDATE DELETE JOIN CHECK REFERENCES PIN kdf_defaults Coloured Order by_email")
+// others are words of the guide that are no names of the client: those of SQL, of Go, of the first
+// steps and of the examples.
+var others = strings.Fields("SELECT INSERT UPDATE DELETE JOIN CHECK REFERENCES MarshalText UnmarshalText PIN kdf_defaults Coloured Order by_email")
 
 // Every name of the client that the text of the guide has is one: `query.Field`, or `Client.Run`
 // and `ErrNotFound` for what belongs to the package shamir. A name alone, such as `OrderBy`, is a

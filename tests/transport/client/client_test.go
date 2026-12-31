@@ -8,17 +8,23 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
+	"math/big"
+	"net/netip"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func TestOpen(t *testing.T) {
@@ -775,4 +781,150 @@ func TestACursorWhoseRowsHaveNoNames(t *testing.T) {
 	_, err := client.Cursor(patient(t), "app", query.From("users"))
 	wantError(t, "a page without names", err, shamir.ErrProtocol, shamir.Applied)
 	wantLast(t, d, "open 7", "read main", "cancel 7")
+}
+
+// echo gives the records of an insert back, as the server stores them.
+func echo(a *asked) error {
+	number, members := a.operation()
+	records, _ := member(members, 2).([]any)
+	if number != opInsert || len(records) == 0 {
+		return fmt.Errorf("the request %d is no insert of records", number)
+	}
+	rows := make([]any, len(records))
+	for i, record := range records {
+		rows[i] = m(recordFull, m(0, record, 1, someID))
+	}
+	return a.reply(batch(m(1, rows)))
+}
+
+type (
+	class string
+	digit uint8
+	stage struct {
+		City string    `shamir:"city"`
+		Days *int32    `shamir:"days"`
+		At   time.Time `shamir:"at"`
+	}
+	travel struct {
+		Stages []stage `shamir:"stages"`
+		Next   *travel `shamir:"next"`
+	}
+	// traveller has a field of each type.
+	traveller struct {
+		travel
+		ID       value.RecordID       `shamir:"_id"`
+		Name     string               `shamir:"name"`
+		Nick     string               `shamir:"nick,nullzero"`
+		Phone    string               `shamir:"phone,omitzero"`
+		Active   bool                 `shamir:"active"`
+		Age      *int                 `shamir:"age"`
+		Small    int8                 `shamir:"small"`
+		Most     uint64               `shamir:"most"`
+		Wait     time.Duration        `shamir:"wait"`
+		Class    class                `shamir:"class"`
+		Score    float64              `shamir:"score"`
+		Share    float32              `shamir:"share"`
+		Balance  value.Decimal        `shamir:"balance"`
+		Huge     big.Int              `shamir:"huge"`
+		Host     netip.Addr           `shamir:"host"`
+		Friend   *value.RecordID      `shamir:"friend"`
+		Key      []byte               `shamir:"key"`
+		Digest   [2]byte              `shamir:"digest"`
+		Digits   [2]digit             `shamir:"digits"`
+		Classes  []class              `shamir:"classes"`
+		Pair     [2]float64           `shamir:"pair"`
+		Counts   map[class]int64      `shamir:"counts"`
+		Moments  map[string]time.Time `shamir:"moments"`
+		List     value.List           `shamir:"list"`
+		Anything any                  `shamir:"anything"`
+		Rest     map[string]any       `shamir:",rest"`
+	}
+)
+
+// A struct that is written is read as it was, whatever stands in it.
+func TestStructsThereAndBack(t *testing.T) {
+	d := newDatabase()
+	d.answer = echo
+	client, _ := start(t, d)
+	id, err := value.ParseRecordID(someID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	age, days, at := 37, int32(-3), time.Date(2026, time.March, 1, 9, 30, 0, 1, time.UTC)
+	full := traveller{
+		travel: travel{Stages: []stage{{City: "Paris", Days: &days, At: at}, {}}, Next: &travel{Next: &travel{}}},
+		Name:   "Ada", Nick: "a", Phone: "1", Active: true, Age: &age, Small: math.MinInt8, Most: math.MaxUint64, Wait: -time.Second,
+		Class: "first", Score: 5, Share: 0.1, Balance: "12.50", Huge: *big.NewInt(math.MinInt64), Host: netip.MustParseAddr("10.0.0.1"),
+		Friend: &id, Key: []byte{0, 255}, Digest: [2]byte{1, 2}, Digits: [2]digit{3, 4}, Classes: []class{"a", ""}, Pair: [2]float64{0.5, 1},
+		Counts: map[class]int64{"$i64": 1, "b": 2}, Moments: map[string]time.Time{"end": at}, List: value.List{int64(1), "b", nil},
+		Anything: map[string]any{"list": []any{int64(1), 1.5, uint64(math.MaxUint64), []byte{1}, map[string]any{"$map": true}}},
+		Rest:     map[string]any{"more": []any{}, "none": nil},
+	}
+	empty := traveller{Balance: "0", Rest: map[string]any{}}
+	hollow := traveller{
+		travel: travel{Stages: []stage{}}, Balance: "0", Friend: new(value.RecordID), Key: []byte{}, Classes: []class{},
+		Counts: map[class]int64{}, Moments: map[string]time.Time{}, List: value.List{}, Anything: []any{}, Rest: map[string]any{},
+	}
+	given := []traveller{full, empty, hollow}
+	got, err := shamir.Fetch[[]traveller](patient(t), client, "app", query.Insert("travellers", given))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range given {
+		given[i].ID = id
+		if i >= len(got) || !reflect.DeepEqual(got[i], given[i]) {
+			t.Errorf("record %d:\ngot  %+v\nwant %+v", i, got, given[i])
+		}
+	}
+	// The mistake is placed before anything is sent.
+	given[1].ID, given[0].ID, given[1].Balance = value.RecordID{}, value.RecordID{}, ""
+	_, err = client.Run(patient(t), "app", query.Insert("travellers", given))
+	if failure := wantError(t, "a wrong record", err, shamir.ErrInvalid, shamir.NotApplied); failure.Place != `operation "result": record 1: "balance"` {
+		t.Errorf("the mistake is at %q", failure.Place)
+	}
+}
+
+func FuzzStruct(f *testing.F) {
+	type fuzzed struct {
+		Text   string           `shamir:"text"`
+		Kept   string           `shamir:"kept,omitzero"`
+		Null   class            `shamir:"null,nullzero"`
+		Number int64            `shamir:"number"`
+		Short  *int16           `shamir:"short"`
+		Count  uint32           `shamir:"count"`
+		Float  float64          `shamir:"float"`
+		Single float32          `shamir:"single"`
+		Data   []byte           `shamir:"data"`
+		Flag   bool             `shamir:"flag"`
+		List   []class          `shamir:"list"`
+		Map    map[string]int64 `shamir:"map"`
+		Any    any              `shamir:"any"`
+		Rest   map[string]any   `shamir:",rest"`
+	}
+	d := newDatabase()
+	d.answer = echo
+	client, _ := start(f, d)
+	f.Add("Ada", int64(37), 2.5, []byte{0, 255}, true)
+	f.Add("", int64(math.MinInt64), math.Copysign(0, -1), []byte(nil), false)
+	f.Add("\xff", int64(math.MaxInt64), 1e300, []byte{}, true)
+	f.Fuzz(func(t *testing.T, text string, number int64, float float64, data []byte, flag bool) {
+		short := int16(number)
+		given := fuzzed{
+			Text: text, Kept: text, Null: class(text), Number: number, Short: &short, Count: uint32(number), Float: float, Single: float32(float),
+			Data: data, Flag: flag, List: []class{class(text)}, Map: map[string]int64{"$i64": number}, Any: []any{number, text, float, data},
+			Rest: map[string]any{"more": text, "flag too": flag},
+		}
+		if data == nil {
+			// In an any it is empty bytes, as in a map.
+			given.Any = nil
+		}
+		got, err := shamir.Fetch[fuzzed](patient(t), client, "app", query.Insert("fuzzed", given))
+		if single := float64(given.Single); !utf8.ValidString(text) || math.IsNaN(single) || math.IsInf(single, 0) {
+			wantError(t, "a value without a form", err, shamir.ErrInvalid, shamir.NotApplied)
+			return
+		}
+		if err != nil || !reflect.DeepEqual(got, given) {
+			t.Errorf("got  %+v, %v\nwant %+v", got, err, given)
+		}
+	})
 }
