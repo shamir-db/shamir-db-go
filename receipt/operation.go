@@ -334,12 +334,12 @@ type Status struct {
 }
 
 // ReplicationStatus is how far a repository of a replica is. ReceiptAge is a duration in
-// nanoseconds, or nil when the server has no observation receipt.
+// nanoseconds, or nil when the server has no observation receipt. The server's legacy age member
+// is always null and is not exposed.
 type ReplicationStatus struct {
 	Database          string         `shamir:"db"`
 	Repo              string         `shamir:"repo"`
 	GapVersionsMerged uint64         `shamir:"gap_versions_merged"`
-	Age               *uint64        `shamir:"age"`
 	ReceiptAge        *time.Duration `shamir:"receipt_age_ns"`
 }
 
@@ -368,14 +368,22 @@ type WALStatus struct {
 	SyncDuration        time.Duration  `shamir:"sync_duration_ns"`
 }
 
+// IndexWorkState is the state of an index operation. State is one of "in_progress",
+// "succeeded", "succeeded_via_crash_recovery", "failed" or "unknown". CompletedAt is
+// the UTC completion time for either succeeded state, decoded from Unix milliseconds. Fault
+// is set only for a failed operation.
+type IndexWorkState struct {
+	State       string         `shamir:"state"`
+	CompletedAt *time.Time     `shamir:"completed_at"`
+	Fault       map[string]any `shamir:"fault"`
+}
+
 // IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the
 // server does not know, for example because it is long done.
 type IndexWork struct {
 	Status *struct {
-		ID string `shamir:"op_id"`
-		// Kind and State are a word, or an object of one word with what belongs to it:
-		// "in_progress", {"succeeded": {"completed_at": ...}}, {"failed": {"fault": ...}}.
-		Kind  any `shamir:"kind"`
-		State any `shamir:"state"`
+		ID    string         `shamir:"op_id"`
+		Kind  any            `shamir:"kind"`
+		State IndexWorkState `shamir:"state"`
 	} `shamir:"status"`
 }

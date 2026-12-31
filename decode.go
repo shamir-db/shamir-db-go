@@ -76,9 +76,10 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 //	adults, err := shamir.Decode[[]User](results.Get("adults"))
 //	ada, err := shamir.Decode[User](results.Get("ada"))
 //
-// Receipt fields are decoded in their protocol units: Unix nanoseconds for timestamp fields, and
-// Unix microseconds for applied_at_unix_micros. Root replies and administrative receipts get this
-// conversion; record fields keep their ordinary value-decoding rules.
+// Receipt fields are decoded in their protocol units: Unix nanoseconds for nanosecond timestamp
+// fields, Unix milliseconds for completed_at and completed_at_restart, and Unix microseconds for
+// applied_at_unix_micros. Root replies and administrative receipts get this conversion; record
+// fields keep their ordinary value-decoding rules.
 //
 // Each exported field of a struct has a tag with the name of its member, or `shamir:"-"`.
 // `_id` is the record id. `shamir:"name,nullzero"` takes null for the zero value of the
@@ -185,6 +186,13 @@ func decodeRow(target reflect.Value, row *Row) error {
 
 // decode writes a value of a reply into target.
 func decode(target reflect.Value, v any, temporalFields bool) error {
+	if temporalFields && target.Type() == reflect.TypeFor[receipt.IndexWorkState]() && v != nil {
+		members, err := indexWorkStateMembers(v)
+		if err != nil {
+			return err
+		}
+		return decodeStruct(target, members, nil, true)
+	}
 	if temporalFields && target.CanSet() && v != nil {
 		if target.Type() == reflect.TypeFor[time.Time]() {
 			if got, ok := v.(time.Time); ok {
@@ -342,6 +350,48 @@ func decodeSpecial(target reflect.Value, v any) (done bool, err error) {
 	return false, nil
 }
 
+// indexWorkStateMembers turns the externally tagged DDL state enum into fields for its
+// typed receipt. Unit variants arrive as words; data variants arrive as one-word objects.
+func indexWorkStateMembers(value any) (map[string]any, error) {
+	members := make(map[string]any)
+	switch value := value.(type) {
+	case string:
+		members["state"] = value
+		return members, nil
+	case map[string]any:
+		if len(value) != 1 {
+			return nil, refuse("the index state is not an object of one variant")
+		}
+		for state, payload := range value {
+			members["state"] = state
+			var source, target string
+			switch state {
+			case "succeeded":
+				source, target = "completed_at", "completed_at"
+			case "succeeded_via_crash_recovery":
+				source, target = "completed_at_restart", "completed_at"
+			case "failed":
+				source, target = "fault", "fault"
+			default:
+				return members, nil
+			}
+			if payload == nil {
+				return members, nil
+			}
+			fields, ok := payload.(map[string]any)
+			if !ok {
+				return nil, refuse("the index state variant is not an object")
+			}
+			if field, ok := fields[source]; ok {
+				members[target] = field
+			}
+		}
+		return members, nil
+	default:
+		return nil, refuse("%s does not fit an index state", kindOf(value))
+	}
+}
+
 func decodeList(target reflect.Value, v any, temporalFields bool) error {
 	if data, ok := v.([]byte); ok && target.Type().Elem().Kind() == reflect.Uint8 {
 		if target.Kind() == reflect.Slice {
@@ -449,6 +499,8 @@ var temporalFieldNames = map[string]bool{
 	"receipt_age_ns": true, "first_pending_age_ns": true, "sync_duration_ns": true,
 	"max_age_secs": true, "changelog_retention_max_age_secs": true, "ttl_ms": true,
 	"interval_seconds": true, "expires_in_secs": true,
+	"expires_at_ns": true,
+	"completed_at":  true, "completed_at_restart": true,
 }
 
 // temporal converts recognized receipt timestamps and durations to their Go time types.
@@ -463,13 +515,19 @@ func temporal(name string, value any, target reflect.Type) (any, error) {
 		number, ok := unsignedTemporal(value)
 		if !ok {
 			unit := "nanosecond"
-			if name == "applied_at_unix_micros" {
+			switch name {
+			case "applied_at_unix_micros":
 				unit = "microsecond"
+			case "completed_at", "completed_at_restart":
+				unit = "millisecond"
 			}
 			return nil, refuse("the timestamp is not an unsigned %s count", unit)
 		}
 		if name == "applied_at_unix_micros" {
 			return time.Unix(int64(number/1_000_000), int64(number%1_000_000)*int64(time.Microsecond)).UTC(), nil
+		}
+		if name == "completed_at" || name == "completed_at_restart" {
+			return time.Unix(int64(number/1_000), int64(number%1_000)*int64(time.Millisecond)).UTC(), nil
 		}
 		return time.Unix(int64(number/uint64(time.Second)), int64(number%uint64(time.Second))).UTC(), nil
 	}
@@ -484,16 +542,32 @@ func temporal(name string, value any, target reflect.Type) (any, error) {
 		unit = time.Second
 	}
 	number, ok := unsignedTemporal(value)
-	if !ok || number > uint64(math.MaxInt64)/uint64(unit) {
+	if !ok {
+		return nil, refuse("the duration does not fit a time.Duration")
+	}
+	if number > uint64(math.MaxInt64)/uint64(unit) {
+		if saturatesDuration(name) {
+			return time.Duration(math.MaxInt64), nil
+		}
 		return nil, refuse("the duration does not fit a time.Duration")
 	}
 	return time.Duration(number) * unit, nil
 }
 
+// saturatesDuration names the receipt durations whose excessive wire values are clamped.
+func saturatesDuration(name string) bool {
+	switch name {
+	case "max_age_secs", "ttl_ms", "changelog_retention_max_age_secs":
+		return true
+	default:
+		return false
+	}
+}
+
 // isTimestampField distinguishes timestamps from elapsed-time members.
 func isTimestampField(name string) bool {
 	switch name {
-	case "started_at_unix_ns", "next_run_unix_ns", "time_ns", "timestamp_ns", "created_at_ns", "revoked_at_ns", "applied_at_unix_micros":
+	case "started_at_unix_ns", "next_run_unix_ns", "time_ns", "timestamp_ns", "created_at_ns", "revoked_at_ns", "applied_at_unix_micros", "completed_at", "completed_at_restart", "expires_at_ns":
 		return true
 	default:
 		return false

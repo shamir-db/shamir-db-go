@@ -208,18 +208,21 @@ store an integer, `t.UnixMilli()` in an `int64` field; `query.Fn("datetime/now")
 milliseconds too. `time.Duration` is a signed integer number of nanoseconds, not a timestamp;
 convert it explicitly to the intended integer unit before putting it in a map.
 
-**Administrative receipt times.** Only administrative receipts and root replies decode temporal wire
-members; record fields and function values do not, even when a field is named `created_at_ns` or
-`time_ns`. The Unix-nanosecond timestamps `started_at_unix_ns`, `next_run_unix_ns`, `time_ns`,
-`timestamp_ns`, `created_at_ns` and `revoked_at_ns` decode to UTC `time.Time`; `applied_at_unix_micros`
-is in Unix microseconds and also decodes to UTC `time.Time`. The durations `idle_ns`, `elapsed_ns`,
-`open_ns`, `total_nanos`, `receipt_age_ns`, `first_pending_age_ns` and `sync_duration_ns` are
-nanoseconds; `uptime_ms` and `ttl_ms` are milliseconds; `max_age_secs`,
+## Administrative receipt times
+
+Only administrative receipts and root replies decode temporal wire members; record fields and
+function values do not, even when a field is named `created_at_ns` or `time_ns`. The Unix-nanosecond
+timestamps `started_at_unix_ns`, `next_run_unix_ns`, `time_ns`, `timestamp_ns`, `created_at_ns`,
+`revoked_at_ns` and `expires_at_ns` decode to UTC `time.Time`; `completed_at` and
+`completed_at_restart` are Unix milliseconds and also decode to UTC `time.Time`;
+`applied_at_unix_micros` is Unix microseconds and decodes to UTC `time.Time`. The durations `idle_ns`,
+`elapsed_ns`, `open_ns`, `total_nanos`, `receipt_age_ns`, `first_pending_age_ns` and `sync_duration_ns`
+are nanoseconds; `uptime_ms` and `ttl_ms` are milliseconds; `max_age_secs`,
 `changelog_retention_max_age_secs`, `interval_seconds` and `expires_in_secs` are seconds. They decode
 to `time.Duration` in those units. An absent or null optional time or duration remains nil; an absent
-non-pointer field remains zero. Durations that do not fit `time.Duration` are decode errors, and the
-full unsigned timestamp ranges are retained by `time.Time`.
-
+non-pointer field remains zero. When decoded as `time.Duration`, `max_age_secs`, `ttl_ms` and
+`changelog_retention_max_age_secs` saturate at the maximum `time.Duration`; an excessive count for
+any other duration field is a decode error.
 
 ## When a value does not fit
 

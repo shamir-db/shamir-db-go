@@ -156,7 +156,6 @@ receipt	field	AppliedMigration	Checksum,ID,Ordinal
 receipt	field	Audit	BytesRead,Continuation,Damaged,DamagedFiles,Records,TooLong,UnreadableFiles
 receipt	field	AuditRecord	Details,Event,Result,Seq,Session,Subnet,Time,Transport,User
 receipt	field	AuthKey	Algorithm,CreatedAt,CredentialVersion,Fingerprint,ID,Label,PublicKey,RevokedAt
-receipt	field	AuthKeyAdded	Key
 receipt	field	AuthKeys	Keys
 receipt	field	Backup	CancelRequested,Destination,Directory,ExcludedRepos,ID,LastError,Progress,ReposCreatedDuring,ReposInSnapshot,Running,Schedule,Stage,StartedAt
 receipt	field	BackupCancelled	Kind,Payload,Payload.Cancelled
@@ -195,6 +194,7 @@ receipt	field	Group	ID,Rest
 receipt	field	Index	Kind,Name,Unique
 receipt	field	Indexes	Indexes,Repo,Table
 receipt	field	IndexWork	Status,Status.ID,Status.Kind,Status.State
+receipt	field	IndexWorkState	CompletedAt,Fault,State
 receipt	field	JournalHold	Account,ExpiresIn,Floor,FollowerID,ID,NodeID
 receipt	field	JournalHolds	Holds,Repo
 receipt	field	Lineage	HistoryEpoch,ID
@@ -218,7 +218,7 @@ receipt	field	Publications	Publications
 receipt	field	RecordChange	Incarnation,Key,Op,Table,Value
 receipt	field	ReplicaState	ArtifactDigest,CertifiedGapFirst,CertifiedGapThrough,Database,InstallationState,LastTerminalReason,LocalBaselineVersion,LocalConsistent,Name,NextPullVersion,Observed,Recorded,Repo,Rest,RowKind,SchemaDigest,SeedSourceVersion,SourceDatabase,SourceHistoryEpoch,SourceLineageID,SourceRepo,State,StatusMessage,SubscriptionState,UpstreamBookmark
 receipt	field	Replication	Subscriptions
-receipt	field	ReplicationStatus	Age,Database,GapVersionsMerged,ReceiptAge,Repo
+receipt	field	ReplicationStatus	Database,GapVersionsMerged,ReceiptAge,Repo
 receipt	field	Repo	Database,Durability,Engine,HistoryEpoch,LineageID,Name,Override,Path
 receipt	field	RepoChange	Altered,Durability,Repo
 receipt	field	Repos	Repos
@@ -246,7 +246,7 @@ receipt	field	Validator	ID,Rest
 receipt	field	ValidatorEntry	BoundIn,ID,Kind,Name
 receipt	field	Validators	Validators
 receipt	field	WALStatus	FirstPendingAge,FirstPendingVersion,InMemory,PendingVersions,RecoverableThrough,SyncCalls,SyncCoalesced,SyncDuration,SyncErrors,SyncRounds,Watermark
-receipt	type		AccessGroup,AccessNode,AccessTree,Activities,Activity,AppliedMigration,Audit,AuditRecord,AuthKey,AuthKeyAdded,AuthKeys,Backup,BackupCancelled,BackupProgress,BackupRepo,BackupRuns,BackupSchedule,BackupStarted,BackupState,Binding,Bindings,Buffer,BufferSize,Cancelled,Change,ChangeEvent,Changes,Comparison,Cost,Databases,Durability,Export,ExportCancelled,ExportStarted,ForeignKey,Function,FunctionCheck,FunctionCode,FunctionEntry,FunctionFolder,FunctionFolders,FunctionState,FunctionTier,Functions,Group,Index,IndexWork,Indexes,JournalHold,JournalHolds,Lineage,Log,LogLine,Metric,MetricBucket,MetricLabel,MetricQuantile,MetricValue,Metrics,MigrationAtWork,MigrationPlan,MigrationResult,MigrationStatus,PlannedOperation,Principal,Privilege,Publication,Publications,RecordChange,ReplicaState,Replication,ReplicationStatus,Repo,RepoChange,RepoStatus,Repos,Retention,Rights,Rule,ScheduledBackup,Schema,SchemaChange,Scope,SeedReceipt,SessionsEnded,Shape,Shapes,Status,Subscription,Subscriptions,Table,Tables,User,UserCreated,Users,Validator,ValidatorEntry,Validators,WALStatus
+receipt	type		AccessGroup,AccessNode,AccessTree,Activities,Activity,AppliedMigration,Audit,AuditRecord,AuthKey,AuthKeys,Backup,BackupCancelled,BackupProgress,BackupRepo,BackupRuns,BackupSchedule,BackupStarted,BackupState,Binding,Bindings,Buffer,BufferSize,Cancelled,Change,ChangeEvent,Changes,Comparison,Cost,Databases,Durability,Export,ExportCancelled,ExportStarted,ForeignKey,Function,FunctionCheck,FunctionCode,FunctionEntry,FunctionFolder,FunctionFolders,FunctionState,FunctionTier,Functions,Group,Index,IndexWork,IndexWorkState,Indexes,JournalHold,JournalHolds,Lineage,Log,LogLine,Metric,MetricBucket,MetricLabel,MetricQuantile,MetricValue,Metrics,MigrationAtWork,MigrationPlan,MigrationResult,MigrationStatus,PlannedOperation,Principal,Privilege,Publication,Publications,RecordChange,ReplicaState,Replication,ReplicationStatus,Repo,RepoChange,RepoStatus,Repos,Retention,Rights,Rule,ScheduledBackup,Schema,SchemaChange,Scope,SeedReceipt,SessionsEnded,Shape,Shapes,Status,Subscription,Subscriptions,Table,Tables,User,UserCreated,Users,Validator,ValidatorEntry,Validators,WALStatus
 value	field	Member	Name,Value
 value	func		NewRecordID,ParseDecimal,ParseRecordID
 value	method	RecordID	String

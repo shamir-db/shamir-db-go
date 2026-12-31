@@ -804,7 +804,7 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	return confirmed
 }
 
-// Client.Transact runs fn in a transaction, and commits when fn gives no error; else it rolls back
+// Transact runs fn in a transaction, and commits when fn gives no error; else it rolls back
 // and gives the error of fn. fn does not end the transaction itself.
 //
 //	_, err := client.Transact(ctx, "app", func(ctx context.Context, tx *shamir.Tx) error {

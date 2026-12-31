@@ -28,6 +28,10 @@ import (
 
 const maxAuthKeyLabelBytes = 128
 
+type authKeyAdded struct {
+	Key receipt.AuthKey `shamir:"key"`
+}
+
 // GenerateSigner makes a new login key for Client.EnrollKey. seed is the key itself: a program
 // keeps its 32 bytes where nobody else can read them, gives them to NewSigner at its next
 // start, and clears this copy.
@@ -137,7 +141,7 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 		}
 		return nil, aboutKeys(err)
 	}
-	key, err := Decode[receipt.AuthKeyAdded](replyOf(added.reply, add, added.scope))
+	key, err := Decode[authKeyAdded](replyOf(added.reply, add, added.scope))
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +152,10 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 func authKeyTarget(options []admin.KeyOption) (any, error) {
 	request, err := lower(admin.ListAuthKeysRequest(options...))
 	if err != nil {
+		var mistake *query.Error
+		if errors.As(err, &mistake) {
+			return nil, unbuilt(&query.Error{Place: "EnrollKey: ForUser", Reason: mistake.Reason})
+		}
 		return nil, err
 	}
 	return request.Get("for_user"), nil
@@ -220,6 +228,7 @@ func keyBytes(bytes []byte, length int) form.Part {
 	return form.Part{Tree: append([]byte{}, bytes...)}
 }
 
+// ownerOf is the account that a request about login keys is about.
 func ownerOf(request *named.Request, session *login.Session) (string, error) {
 	if user, isOther := tree.TextOf(request.Get("for_user")); isOther {
 		return account.Normalize(user)

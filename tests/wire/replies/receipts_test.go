@@ -26,6 +26,11 @@ func into[T any]() receiver {
 	}}
 }
 
+// authKeyAdded is the internal shape of the enrollment reply.
+type authKeyAdded struct {
+	Key receipt.AuthKey `shamir:"key"`
+}
+
 // changes have an answer that only says whether something was there.
 var changes = strings.Fields(`create_db drop_db rename_db create_repo drop_repo rename_repo create_table drop_table
 	rename_table create_index drop_index rename_index create_user drop_user grant_role revoke_role drop_group
@@ -109,7 +114,7 @@ var rootReceivers = map[string]receiver{
 	"replicator_set":   into[receipt.Privilege](),
 	"sessions_ended":   into[receipt.SessionsEnded](),
 	"auth_keys_listed": into[receipt.AuthKeys](),
-	"auth_key_added":   into[receipt.AuthKeyAdded](),
+	"auth_key_added":   into[authKeyAdded](),
 	"read_log":         into[receipt.Log](),
 	"read_audit":       into[receipt.Audit](),
 	"server_metrics":   into[receipt.Metrics](),
@@ -240,6 +245,9 @@ func lost(typ reflect.Type, v any, at string) (names []string) {
 		fields := map[string]reflect.Type{}
 		rest := collect(typ, fields)
 		for name, inner := range v {
+			if name == "age" && inner == nil && typ == reflect.TypeFor[receipt.ReplicationStatus]() {
+				continue
+			}
 			if field, known := fields[name]; known {
 				names = append(names, lost(field, inner, at+"."+name)...)
 			} else if !rest {

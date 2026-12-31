@@ -84,7 +84,7 @@ for event, err := range orders.Events(ctx) {
 	case err != nil:
 		return err
 	case event.Err != nil:
-		// This delivery failed, but the subscription remains open.
+		// The changed record could not be read.
 		log.Print("subscription event: ", event.Err)
 	case event.Kind == shamir.EventReady:
 		// All that was there is through. This order comes after it.
@@ -117,9 +117,9 @@ condition out where that matters.
 An error yielded as the second value of `Events` ends the current iteration and may mean later changes are
 missing. Not every iteration error ends the subscription: after `ErrCanceled`, the context ending, or
 a failure to read new field names, another loop can continue on the same subscription. `event.Err` is
-different: it is an `error` for one delivered batch or changed-record read, attached to an event; the
-subscription can continue. Handle these separately. If the delivery batch failed, the client does not
-repeat it; decide how the application records or repairs that individual failure.
+an event-local error, not an iteration error. It may mean a delivery batch failed, or that a changed
+record could not be read; the latter is not a delivery failure. A failed delivery batch is not
+repeated. Handle either event-local error separately from an iteration error.
 
 ## What can be lost, and how to go on
 

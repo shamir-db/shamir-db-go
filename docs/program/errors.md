@@ -140,11 +140,4 @@ comes to be so meanwhile, the second one ends with `ErrUniqueViolation`, and eve
 should be. An update that sets a fixed value may be sent again without anything of this. One that
 adds something to a value may not.
 
-`Event.Err` is an `error` for one delivered batch or changed-record read,
-reported on an event while the subscription continues. The batch is not repeated. Handle this
-individual failure separately from an iteration error, which ends the current loop. Some iteration
-errors are resumable on the same subscription: after `ErrCanceled`, the context ending, or a failure
-to read new field names, start another loop; the subscription continues. Other iteration errors end
-the subscription, and later changes may be missing.
-
 Next: [Limits and deadlines](limits.md), which says when an answer is given up.

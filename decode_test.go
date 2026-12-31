@@ -185,9 +185,44 @@ func TestDecodeTemporalReceipts(t *testing.T) {
 	if err != nil || !maxTime.At.Equal(time.Unix(18_446_744_073, 709_551_615).UTC()) {
 		t.Errorf("maximum timestamp is %+v, %v", maxTime, err)
 	}
+	started, err := shamir.Decode[receipt.Backup](&shamir.Result{Receipt: map[string]any{"started_at_unix_ns": uint64(1_700_000_000_000_000_123)}})
+	if err != nil || !started.StartedAt.Equal(time.Unix(0, 1_700_000_000_000_000_123).UTC()) {
+		t.Errorf("Unix-nanosecond start is %+v, %v", started, err)
+	}
+	restSessionExpiry, err := shamir.Decode[struct {
+		ExpiresAt time.Time `shamir:"expires_at_ns"`
+	}](&shamir.Reply{Kind: "rest_session_opened", Members: map[string]any{"expires_at_ns": uint64(1_700_000_000_000_000_456)}})
+	if err != nil || !restSessionExpiry.ExpiresAt.Equal(time.Unix(0, 1_700_000_000_000_000_456).UTC()) || restSessionExpiry.ExpiresAt.Location() != time.UTC {
+		t.Errorf("rest-session expiry is %+v, %v", restSessionExpiry, err)
+	}
+	enrollmentExpiry, err := shamir.Decode[struct {
+		ExpiresAt time.Time `shamir:"expires_at_ns"`
+	}](&shamir.Reply{Kind: "auth_key_enrollment_challenge", Members: map[string]any{"expires_at_ns": uint64(1_700_000_000_000_000_789)}})
+	if err != nil || !enrollmentExpiry.ExpiresAt.Equal(time.Unix(0, 1_700_000_000_000_000_789).UTC()) || enrollmentExpiry.ExpiresAt.Location() != time.UTC {
+		t.Errorf("auth-key enrollment expiry is %+v, %v", enrollmentExpiry, err)
+	}
 	buffer, err := shamir.Decode[receipt.BufferSize](&shamir.Result{Receipt: map[string]any{"ttl_ms": uint64(1250)}})
 	if err != nil || buffer.TTL == nil || *buffer.TTL != 1250*time.Millisecond {
 		t.Errorf("millisecond duration is %+v, %v", buffer, err)
+	}
+	maxDuration := time.Duration(math.MaxInt64)
+	table, err := shamir.Decode[receipt.Table](&shamir.Result{Receipt: map[string]any{
+		"retention": map[string]any{"max_age_secs": uint64(math.MaxUint64)},
+		"buffer":    map[string]any{"ttl_ms": uint64(math.MaxUint64)},
+	}})
+	if err != nil || table.Retention == nil || table.Retention.MaxAge == nil || *table.Retention.MaxAge != maxDuration ||
+		table.Buffer == nil || table.Buffer.TTL == nil || *table.Buffer.TTL != maxDuration {
+		t.Errorf("nested table retention and buffer saturation is %+v, %v", table, err)
+	}
+	status, err := shamir.Decode[receipt.Status](&shamir.Reply{Kind: "status", Members: map[string]any{
+		"status": map[string]any{"repositories": []any{map[string]any{
+			"effective": map[string]any{"changelog_retention_max_age_secs": uint64(math.MaxUint64)},
+		}}},
+	}})
+	if err != nil || len(status.Status.Repositories) != 1 ||
+		status.Status.Repositories[0].Effective.ChangelogRetentionMaxAge == nil ||
+		*status.Status.Repositories[0].Effective.ChangelogRetentionMaxAge != maxDuration {
+		t.Errorf("nested effective durability saturation is %+v, %v", status, err)
 	}
 	type bounded struct {
 		Wait time.Duration `shamir:"idle_ns"`
@@ -262,11 +297,32 @@ func TestDecodeTemporalReceipts(t *testing.T) {
 	if err != nil || retention.MaxAge == nil || *retention.MaxAge != 90*time.Second {
 		t.Errorf("seconds retention is %+v, %v", retention, err)
 	}
+	changelog, err := shamir.Decode[receipt.Durability](&shamir.Result{Receipt: map[string]any{"changelog_retention_max_age_secs": uint64(90)}})
+	if err != nil || changelog.ChangelogRetentionMaxAge == nil || *changelog.ChangelogRetentionMaxAge != 90*time.Second {
+		t.Errorf("seconds changelog retention is %+v, %v", changelog, err)
+	}
+	total, err := shamir.Decode[receipt.Cost](&shamir.Result{Receipt: map[string]any{"total_nanos": uint64(3_000_000_123)}})
+	if err != nil || total.Total != 3*time.Second+123*time.Nanosecond {
+		t.Errorf("nanosecond total is %+v, %v", total, err)
+	}
+	if _, err := shamir.Decode[receipt.Cost](&shamir.Result{Receipt: map[string]any{"total_nanos": uint64(math.MaxInt64) + 1}}); !errors.Is(err, shamir.ErrDecode) {
+		t.Errorf("overflowing total_nanos was not refused: %v", err)
+	}
+	hold, err := shamir.Decode[receipt.JournalHold](&shamir.Result{Receipt: map[string]any{"expires_in_secs": uint64(61)}})
+	if err != nil || hold.ExpiresIn != 61*time.Second {
+		t.Errorf("seconds expiry duration is %+v, %v", hold, err)
+	}
+	if _, err := shamir.Decode[receipt.JournalHold](&shamir.Result{Receipt: map[string]any{"expires_in_secs": uint64(math.MaxInt64/int64(time.Second)) + 1}}); !errors.Is(err, shamir.ErrDecode) {
+		t.Errorf("overflowing expires_in_secs was not refused: %v", err)
+	}
+	if _, err := shamir.Decode[receipt.Durability](&shamir.Result{Receipt: map[string]any{"changelog_retention_max_age_secs": uint64(math.MaxInt64/int64(time.Second)) + 1}}); err != nil {
+		t.Errorf("overflowing changelog retention was not saturated: %v", err)
+	}
 	change, err := shamir.Decode[receipt.ChangeEvent](&shamir.Result{Receipt: map[string]any{"timestamp_ns": uint64(1_700_000_000_000_000_004)}})
 	if err != nil || !change.Timestamp.Equal(time.Unix(0, 1_700_000_000_000_000_004).UTC()) {
 		t.Errorf("change event time is %+v, %v", change, err)
 	}
-	status, err := shamir.Decode[receipt.Status](&shamir.Reply{Kind: "status", Members: map[string]any{
+	status, err = shamir.Decode[receipt.Status](&shamir.Reply{Kind: "status", Members: map[string]any{
 		"status": map[string]any{
 			"uptime_ms":   uint64(2500),
 			"replication": []any{map[string]any{"receipt_age_ns": uint64(125)}},
@@ -288,6 +344,64 @@ func TestDecodeTemporalReceipts(t *testing.T) {
 	userDuration, err := shamir.Decode[durationRecord](rows(map[string]any{"wait": int64(time.Second)}))
 	if err != nil || userDuration.Wait != time.Second {
 		t.Errorf("user duration decode changed: %+v, %v", userDuration, err)
+	}
+}
+
+func TestDecodeIndexWorkStates(t *testing.T) {
+	completed := time.Unix(1_700_000_000, 123_000_000).UTC()
+	recovered := time.Unix(1_700_000_001, 456_000_000).UTC()
+	fault := map[string]any{"code": "internal"}
+	for _, test := range []struct {
+		name      string
+		wire      any
+		state     string
+		completed *time.Time
+		fault     map[string]any
+	}{
+		{name: "in progress", wire: "in_progress", state: "in_progress"},
+		{name: "succeeded", wire: map[string]any{"succeeded": map[string]any{"state": "failed", "fault": fault, "completed_at": uint64(1_700_000_000_123)}}, state: "succeeded", completed: &completed},
+		{name: "succeeded after restart", wire: map[string]any{"succeeded_via_crash_recovery": map[string]any{"completed_at_restart": uint64(1_700_000_001_456)}}, state: "succeeded_via_crash_recovery", completed: &recovered},
+		{name: "failed", wire: map[string]any{"failed": map[string]any{"state": "succeeded", "completed_at": uint64(1_700_000_000_123), "fault": fault}}, state: "failed", fault: fault},
+		{name: "unknown", wire: "unknown", state: "unknown"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := shamir.Decode[receipt.IndexWork](&shamir.Reply{Kind: "ddl_op_status", Members: map[string]any{
+				"status": map[string]any{
+					"op_id": "8DfbjXLth7APvt3qQPgtf", "kind": "other", "state": test.wire,
+				},
+			}})
+			if err != nil || got.Status == nil || got.Status.State.State != test.state || !reflect.DeepEqual(got.Status.State.Fault, test.fault) {
+				t.Fatalf("index work state = %+v, %v; want %q and fault %+v", got, err, test.state, test.fault)
+			}
+			if test.completed == nil {
+				if got.Status.State.CompletedAt != nil {
+					t.Errorf("unexpected completion time %v", got.Status.State.CompletedAt)
+				}
+			} else if got.Status.State.CompletedAt == nil || !got.Status.State.CompletedAt.Equal(*test.completed) || got.Status.State.CompletedAt.Location() != time.UTC {
+				t.Errorf("completion time = %v, want UTC %v", got.Status.State.CompletedAt, test.completed)
+			}
+		})
+	}
+	missing, err := shamir.Decode[receipt.IndexWork](&shamir.Reply{Kind: "ddl_op_status", Members: map[string]any{"status": nil}})
+	if err != nil || missing.Status != nil {
+		t.Errorf("missing index work = %+v, %v", missing, err)
+	}
+
+	type customCompletion struct {
+		At time.Time `shamir:"completed_at_restart"`
+	}
+	custom, err := shamir.Decode[customCompletion](&shamir.Result{Receipt: map[string]any{"completed_at_restart": uint64(1_700_000_001_456)}})
+	if err != nil || !custom.At.Equal(recovered) || custom.At.Location() != time.UTC {
+		t.Errorf("custom completion target = %+v, %v", custom, err)
+	}
+	if _, err := shamir.Decode[customCompletion](&shamir.Result{Receipt: map[string]any{"completed_at_restart": "not milliseconds"}}); err == nil || !strings.Contains(err.Error(), "unsigned millisecond count") {
+		t.Errorf("invalid custom restart completion target diagnostic = %v, want unsigned millisecond count", err)
+	}
+	type directCompletion struct {
+		At time.Time `shamir:"completed_at"`
+	}
+	if _, err := shamir.Decode[directCompletion](&shamir.Result{Receipt: map[string]any{"completed_at": "not milliseconds"}}); err == nil || !strings.Contains(err.Error(), "unsigned millisecond count") {
+		t.Errorf("invalid custom completion target diagnostic = %v, want unsigned millisecond count", err)
 	}
 }
 

@@ -88,11 +88,6 @@ type AuthKeys struct {
 	Keys []AuthKey `shamir:"keys"`
 }
 
-// AuthKeyAdded is the reply to a completed login-key enrollment.
-type AuthKeyAdded struct {
-	Key AuthKey `shamir:"key"`
-}
-
 // AuthKey is a login key as the server lists it: with its public half only. Its timestamps are
 // decoded from Unix nanoseconds to UTC time.Time values.
 type AuthKey struct {

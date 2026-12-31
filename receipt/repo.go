@@ -20,7 +20,8 @@ type Repo struct {
 }
 
 // Durability is what a repository promises for its writes, and how long it keeps its journals.
-// ChangelogRetentionMaxAge is a time.Duration decoded from seconds.
+// ChangelogRetentionMaxAge is a time.Duration decoded from seconds, saturating at
+// time.Duration's maximum if it is too large.
 type Durability struct {
 	WALCommit                  string         `shamir:"wal_commit,nullzero"`
 	WALRetentionMaxBytes       *uint64        `shamir:"wal_retention_max_bytes"`

@@ -13,4 +13,5 @@
 - `FollowLog` polls pages from the server's in-memory log. Retrying pages with the same follower retains its position and duplicate tracking; a new follower can repeat lines around a retry.
 - Activity, cancellation, shape-statistics, log, audit-log, and metrics controls are standalone operations, not ordinary batch members.
 - Schema round-trip guidance preserves nullable and default-presence information and notes that the shown example is not a complete schema clone.
+- Typed index status, capped settings, and checked API declarations.
 - Guide code blocks and outputs are checked by `TestPages`; inline code names are checked by `TestNames`.

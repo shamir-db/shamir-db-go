@@ -9,13 +9,13 @@ A server tells a superuser about itself, so that a program needs neither its dis
 | `admin.ReadAudit` | who has logged in, and who has done what an administrator can do, as a `receipt.Audit` |
 | `admin.ServerMetrics` | what it counts and measures, as a `receipt.Metrics` |
 
-All three only read. Administrative receipt and root-reply timestamp fields decode to UTC `time.Time`.
-Unix-nanosecond fields retain nanoseconds; `applied_at_unix_micros` is Unix microseconds. Duration
-fields decode to `time.Duration` in the units named by their wire members. Ordinary record fields
-and function values are not converted by member name. The database name is only part of the request: the answer is about the
-server that the client is connected to, and a replica tells about itself. Such an operation is
-alone in its batch, so send it by `shamir.Fetch` or `Client.Run`. For everybody who is no
-superuser the error is `ErrPermissionDenied`.
+All three only read. The database name is only part of the request: the answer is about the server
+that the client is connected to, and a replica tells about itself. Such an operation is alone in its
+batch, so send it by `shamir.Fetch` or `Client.Run`. For everybody who is no superuser the error is
+`ErrPermissionDenied`.
+
+Temporal decoding for receipt and root-reply fields is described in
+[Values and types](../data/values.md#administrative-receipt-times).
 
 `admin.ListActivity`, `admin.ListShapeStats`, `admin.ResetShapeStats`, `admin.ReadLog`,
 `admin.ReadAudit` and `admin.ServerMetrics` are standalone observation or shape-statistics
@@ -68,8 +68,8 @@ beginning, and `After` leads to the older ones. Without such a file the error is
 
 `FollowLog` makes a follower for the server's in-memory log. Its database argument is only part
 of the request and does not affect which log is read. `Pages(ctx)` gives the newest lines and then
-follows new ones. A request for the table `order` instead of `orders` by `mistype` leaves a warning; the follower
-  sees it, then sees another from each repeated request:
+follows new ones. A request for the table `order` instead of `orders` by `mistype` leaves a warning;
+the follower sees it, then sees another from each repeated request:
 
 ```go
 base := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
@@ -153,11 +153,6 @@ func auditOf(ctx context.Context, client *shamir.Client, db string, kind admin.R
 	}
 }
 ```
-
-Log and audit receipt timestamps decode to UTC `time.Time`. `receipt.LogLine.Time` is a
-`*time.Time`, nil when a line has no timestamp; `receipt.AuditRecord.Time` is a `time.Time`. Their
-`time_ns` values are Unix nanoseconds. `receipt.MigrationResult.AppliedAt` is a `*time.Time` in UTC,
-converted from Unix microseconds in `applied_at_unix_micros`, and is nil when absent.
 
 With `since`, a time, it tells who has tried to log in, and who has looked at that:
 

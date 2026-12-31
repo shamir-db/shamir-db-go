@@ -106,7 +106,7 @@ type Bindings struct {
 }
 
 // Retention is how many old versions a table keeps; nil is no limit. MaxAge is a time.Duration
-// decoded from seconds.
+// decoded from seconds, saturating at time.Duration's maximum if it is too large.
 type Retention struct {
 	MaxAge   *time.Duration `shamir:"max_age_secs"`
 	MaxCount *uint64        `shamir:"max_count"`
@@ -114,7 +114,7 @@ type Retention struct {
 }
 
 // BufferSize is the size of the buffer of a table. TTL is a time.Duration decoded from
-// milliseconds.
+// milliseconds, saturating at time.Duration's maximum if it is too large.
 type BufferSize struct {
 	MaxBytes   uint64         `shamir:"max_bytes"`
 	MaxEntries uint64         `shamir:"max_entries"`

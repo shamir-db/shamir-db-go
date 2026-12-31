@@ -571,7 +571,10 @@ func TestRefusedEnrollment(t *testing.T) {
 		t.Errorf("the refusal does not explain the limit: %v", failure)
 	}
 	_, err = client.EnrollKey(patient(t), signer, "", admin.ForUser(""))
-	wantFailure(t, "an empty other user", err, shamir.ErrInvalid, shamir.NotApplied)
+	failure := wantFailure(t, "an empty other user", err, shamir.ErrInvalid, shamir.NotApplied)
+	if failure.Place != "EnrollKey: ForUser" {
+		t.Errorf("the mistake is at %q", failure.Place)
+	}
 
 	set := func(change func()) {
 		keys.mu.Lock()

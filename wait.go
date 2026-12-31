@@ -269,7 +269,7 @@ func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id
 		}
 		state, fault := "", map[string]any(nil)
 		if known.Status != nil {
-			state, fault = indexState(known.Status.State)
+			state, fault = known.Status.State.State, known.Status.State.Fault
 		}
 		switch state {
 		case "succeeded", "succeeded_via_crash_recovery":

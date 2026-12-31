@@ -41,7 +41,8 @@ default:
 the backup is complete
 ```
 
-`receipt.Backup.StartedAt` and `receipt.BackupProgress.StartedAt` are required UTC `time.Time` values decoded from Unix nanoseconds; `receipt.BackupSchedule.NextRun` is an optional UTC `*time.Time` decoded from Unix nanoseconds. Schedule intervals are `time.Duration` decoded from seconds. Administrative receipt fields use their named temporal wire units, while ordinary record fields do not convert by name. An absent or null optional timestamp remains nil; a missing required timestamp is the zero `time.Time`.
+For receipt timestamp and duration conversion, see
+[Values and types](../data/values.md#administrative-receipt-times).
 
 `directory` is one of the host of the server. The backup is of all databases, while the server
 goes on working, and `db` only says where the question stands. `admin.CancelBackup` ends it.
