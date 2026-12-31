@@ -76,9 +76,9 @@ fmt.Println(len(notes.Rows), "notes")
 31 requests are at work at the same time, and further ones wait here for their turn. So many
 goroutines do no harm by their number, and their speed has a limit: the server takes 500 requests
 of a session in a second, and a client is one session. It refuses what is more before it has
-looked at it. Then the client sends nothing for a tenth of a second, and longer, up to a second,
-while the server takes none. After that the refused requests go first and the others follow. That
-needs no setting, and a program notices only that it takes longer.
+looked at it. Then the client sends nothing for a tenth of a second, and for longer, up to a second,
+as long as no answer shows that the server takes some. After that the refused requests go first and
+the others follow. That needs no setting, and a program notices only that it takes longer.
 
 A request waits for its turn until its context ends, or for 35 seconds when that has no deadline.
 The error is `ErrCanceled` then, nothing of the request has run, and `errors.Is` finds

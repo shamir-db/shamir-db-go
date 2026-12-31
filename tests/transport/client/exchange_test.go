@@ -425,40 +425,47 @@ func TestNoRoomUntilTheContextEnds(t *testing.T) {
 		t.Fatal(err)
 	}
 	isFull.Store(true)
-	for what, op := range map[string]query.Operation{
-		"a write": inserted(), "a write with a new name": query.Insert("users", map[string]any{"age": 37}),
-	} {
-		limit := patient(t)
-		for {
-			soon, cancel := context.WithTimeout(limit, 150*time.Millisecond)
-			_, err := client.Run(soon, "app", op)
-			cancel()
-			if limit.Err() == nil && !errors.Is(err, shamir.ErrRateLimited) {
-				// Its time was over just when the server was asked again.
-				continue
-			}
-			wantHeld(t, what, err)
+	// The question for the new name is asked, and goes on without its callers.
+	for limit := patient(t); ; {
+		soon, cancel := context.WithTimeout(limit, 150*time.Millisecond)
+		_, err := client.Run(soon, "app", query.Insert("users", map[string]any{"age": 37}))
+		cancel()
+		if errors.Is(err, shamir.ErrRateLimited) || limit.Err() != nil {
+			wantHeld(t, "a write with a new name", err)
 			break
 		}
 	}
 
-	// The question for the new name goes on without its caller, so another pause begins soon, and
-	// a long one by now. What comes in it is not sent, and the transaction stays as it is.
-	before := refused.Load()
-	for limit := patient(t); refused.Load() == before; time.Sleep(time.Millisecond) {
+	// It is all that the server is asked, so each of its refusals begins a pause twice as long as
+	// the one before. What comes in the fourth one, of 800 milliseconds, is not sent, and the
+	// transaction stays as it is.
+	for limit := patient(t); refused.Load() < 4; time.Sleep(time.Millisecond) {
 		if limit.Err() != nil {
 			t.Fatal("nobody asks the server any more")
 		}
 	}
 	wantWaiting(t, "link.(*Link).refuse.func1", 1)
-	soon, cancel := context.WithTimeout(patient(t), 100*time.Millisecond)
-	defer cancel()
-	_, err := tx.Run(soon, inserted())
-	wantHeld(t, "a batch of the transaction", err)
-	later, end := context.WithTimeout(patient(t), 100*time.Millisecond)
-	defer end()
-	_, err = tx.Commit(later)
-	wantHeld(t, "the commit", err)
+	for _, step := range []struct {
+		what string
+		do   func(ctx context.Context) error
+	}{
+		{"a write", func(ctx context.Context) error {
+			_, err := client.Run(ctx, "app", inserted())
+			return err
+		}},
+		{"a batch of the transaction", func(ctx context.Context) error {
+			_, err := tx.Run(ctx, inserted())
+			return err
+		}},
+		{"the commit", func(ctx context.Context) error {
+			_, err := tx.Commit(ctx)
+			return err
+		}},
+	} {
+		soon, cancel := context.WithTimeout(patient(t), 100*time.Millisecond)
+		wantHeld(t, step.what, step.do(soon))
+		cancel()
+	}
 
 	isFull.Store(false)
 	if _, err := tx.Commit(patient(t)); err != nil {
@@ -470,5 +477,157 @@ func TestNoRoomUntilTheContextEnds(t *testing.T) {
 	}
 	if seen["batch in 1"] != 1 || seen["commit 1"] != 1 {
 		t.Errorf("the server saw %q", d.seen())
+	}
+}
+
+// The question for the names was refused, and it is asked again when the context ends: that is why
+// the request has taken so long.
+func TestTheReasonBehindTheNames(t *testing.T) {
+	var asks atomic.Int32
+	d := newDatabase("name")
+	reached, release := make(chan struct{}, 1), make(chan struct{})
+	d.before = func(*asked, string) error {
+		reached <- struct{}{}
+		peer.Held(release)
+		return nil
+	}
+	server, addr := serve(t, d, func(s *peer.Server) { s.Full = func(peer.Request) bool { return asks.Add(1) == 1 } })
+	client := open(t, server, addr)
+	defer close(release)
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := client.Execute(ctx, "app", inBatch["write"])
+		failed <- err
+	}()
+	peer.Soon(t, "the question for the names", reached)
+	cancel()
+	err := peer.Soon(t, "the end of the call", failed)
+	if failure := wantError(t, "a write that waits for its names", err, shamir.ErrCanceled, shamir.NotApplied); !failure.Retryable || !errors.Is(err, shamir.ErrRateLimited) {
+		t.Errorf("the error does not say why it has waited: %v", err)
+	}
+}
+
+// paused is exchanged with pauses that end when the test says so.
+func paused(t *testing.T, inFlight int, handle func(s *peer.Session, r peer.Request) error) (*exchange.Exchange, *link.Link, <-chan chan time.Time) {
+	t.Helper()
+	// Nobody may wait for the test in the end.
+	pauses := make(chan chan time.Time, 64)
+	x, _ := exchanged(t, handle, exchange.Config{Keeper: keeper.Config{Link: link.Config{
+		InFlight: inFlight,
+		After: func(time.Duration) <-chan time.Time {
+			end := make(chan time.Time)
+			pauses <- end
+			return end
+		},
+	}}})
+	l, err := x.Link(patient(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return x, l, pauses
+}
+
+// Those that the server had no room for go first after the pause, although others have a place
+// too and wait for the same moment.
+func TestTheRefusedGoFirst(t *testing.T) {
+	seen := make(chan string, 4)
+	var held []uint32
+	passed := 0
+	x, l, pauses := paused(t, 0, func(s *peer.Session, r peer.Request) error {
+		body := string(r.Body)
+		switch {
+		case body == "ping":
+			return s.Reply(r.ID, r.Body)
+		case body == "refused" && len(held) < 2:
+			if held = append(held, r.ID); len(held) < 2 {
+				return nil
+			}
+			return errors.Join(s.Refuse(held[0], "rate_limited"), s.Refuse(held[1], "rate_limited"))
+		}
+		seen <- body
+		if passed++; passed == 4 {
+			held, passed = nil, 0
+		}
+		return s.Reply(r.ID, r.Body)
+	})
+	for range 20 {
+		ended := make(chan error, 4)
+		ask := func(body string) {
+			go func() {
+				_, err := x.Do(patient(t), l, []byte(body))
+				ended <- err
+			}()
+		}
+		ask("refused")
+		ask("refused")
+		end := peer.Soon(t, "a pause", pauses)
+		// Its answer comes behind both refusals.
+		if _, err := l.Ping(patient(t), []byte("ping")); err != nil {
+			t.Fatal(err)
+		}
+		ask("new")
+		ask("new")
+		wantWaiting(t, "link.(*Link).do", 4)
+		close(end)
+		var got []string
+		for range 4 {
+			if err := peer.Soon(t, "an answer", ended); err != nil {
+				t.Fatal(err)
+			}
+			got = append(got, peer.Soon(t, "a request at the server", seen))
+		}
+		if !slices.Equal(got, []string{"refused", "refused", "new", "new"}) {
+			t.Fatalf("after the pause the server saw %q", got)
+		}
+	}
+	if more := len(pauses); more > 0 {
+		t.Errorf("there were %d pauses more", more)
+	}
+}
+
+// A request that has waited through a pause says so, although that is over when its context ends.
+// One that came after the pause has another reason.
+func TestTheReasonAfterAPause(t *testing.T) {
+	reached := make(chan struct{}, 1)
+	wasRefused := false
+	x, l, pauses := paused(t, 2, func(s *peer.Session, r peer.Request) error {
+		if !wasRefused {
+			wasRefused = true
+			return s.Refuse(r.ID, "rate_limited")
+		}
+		// It keeps the only place.
+		reached <- struct{}{}
+		return nil
+	})
+	ask := func(waiting int) (cancel context.CancelFunc, ended <-chan error) {
+		ctx, cancel := context.WithCancel(patient(t))
+		end := make(chan error, 1)
+		go func() {
+			_, err := x.Do(ctx, l, []byte("work"))
+			end <- err
+		}()
+		wantWaiting(t, "link.(*Link).do", waiting)
+		return cancel, end
+	}
+	cancelFirst, _ := ask(1)
+	defer cancelFirst()
+	end := peer.Soon(t, "a pause", pauses)
+	cancelBefore, before := ask(2)
+	close(end)
+	peer.Soon(t, "the first one once more", reached)
+	cancelAfter, after := ask(3)
+	cancelBefore()
+	cancelAfter()
+	for _, test := range []struct {
+		what   string
+		ended  <-chan error
+		isTold bool
+	}{{"one that was there before", before, true}, {"one that came later", after, false}} {
+		err := peer.Soon(t, test.what, test.ended)
+		var failed *link.RequestError
+		if !errors.Is(err, context.Canceled) || !errors.As(err, &failed) || failed.Outcome != link.NotApplied || (failed.Refusal != nil) != test.isTold {
+			t.Errorf("%s ends with %v", test.what, err)
+		}
 	}
 }

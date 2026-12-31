@@ -213,7 +213,7 @@ func TestLimitsOfAServer(t *testing.T) {
 			// The server lets so many through at once, and as many more in each second. The client
 			// waits for a tenth of a second when there are more, so one with less time tells.
 			const callers, little = 30, 50 * time.Millisecond
-			var passed atomic.Int64
+			var answered, late atomic.Int64
 			var end error
 			var once sync.Once
 			var work sync.WaitGroup
@@ -231,19 +231,24 @@ func TestLimitsOfAServer(t *testing.T) {
 							stop()
 							return
 						}
-						// On a slow machine its time may be over before the answer.
-						passed.Add(1)
+						if err != nil {
+							// On a slow machine its time may be over before the answer.
+							late.Add(1)
+						} else {
+							answered.Add(1)
+						}
 					}
 				})
 			}
 			work.Wait()
 			if !errors.Is(end, shamir.ErrRateLimited) {
-				return fmt.Errorf("after %d requests in %v there is %v", passed.Load(), time.Since(begun), end)
+				return fmt.Errorf("after %d requests in %v there is %v", answered.Load()+late.Load(), time.Since(begun), end)
 			}
-			// Hardly more either: a hundredth is for clocks that go differently.
+			// Hardly more either: a hundredth is for clocks that go differently. Whether the server has
+			// taken the late ones nobody knows, so they count for the least and not for the most.
 			bound := float64(n) * (1 + time.Since(begun).Seconds()) * 1.01
-			if got := passed.Load(); got < int64(n) || float64(got) > bound {
-				return fmt.Errorf("%d requests have passed in %v", got, time.Since(begun))
+			if got := answered.Load(); got+late.Load() < int64(n) || float64(got) > bound {
+				return fmt.Errorf("%d requests have passed in %v, and %d had no answer in their time", got, time.Since(begun), late.Load())
 			}
 			// With time enough nobody hears of it.
 			var left atomic.Int64

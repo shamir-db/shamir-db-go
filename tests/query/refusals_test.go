@@ -251,6 +251,7 @@ func TestRefusedReads(t *testing.T) {
 	var nilField *query.FieldPath
 	const vectors = where + `field "tags": VectorSimilarity`
 	const after, oneRow = `operation "a": After`, "it goes on behind a record, and an aggregate makes one row of all"
+	const ofHistory = "it goes on in the order of OrderBy, and History has an order of its own"
 	check(t, []refused{
 		{"table without a name", in(query.From("")), from, "a table has no name"},
 		{"query without a table", in(query.Query{}), from, "no table is named"},
@@ -325,7 +326,8 @@ func TestRefusedReads(t *testing.T) {
 		{"key and an aggregate", in(users.Select(age, query.Max(age)).OrderBy(age.Asc()).After(1)), after, oneRow},
 		{"key and a count", in(users.OrderBy(age.Asc()).After(1).Select(query.CountAll())), after, oneRow},
 		{"key and an aggregate of the library", in(users.Select(query.AggregateFn("median", age)).OrderBy(age.Asc()).After(1)), after, oneRow},
-		{"key and a history", in(users.OrderBy(age.Asc()).After(1).History()), after, "it goes on in the order of OrderBy, and History has an order of its own"},
+		{"key and a history", in(users.OrderBy(age.Asc()).After(1).History()), after, ofHistory},
+		{"key and a history without an order", in(users.History().After(1)), after, ofHistory},
 		{"key and a condition at an earlier moment", in(users.Where(name.Eq("Ada")).AsOf(query.AtVersion(1)).OrderBy(age.Asc()).After(1)), after,
 			"beside AsOf it takes no Where"},
 		{"moment that nobody made", in(users.AsOf(query.At{})), `operation "a": AsOf`, "the moment is empty: an At is made by AtVersion or AtTime"},

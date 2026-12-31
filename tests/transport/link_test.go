@@ -910,33 +910,60 @@ func TestRefusalsOfOthers(t *testing.T) {
 		wantAnswer(t, "the end of the logout", left)
 		wantEvents(t, w.server, "key", "logout")
 	})
-	noGoroutinesLeft(t, "a request that was given up", func(t *testing.T) {
-		arrived := make(chan struct{}, 1)
-		var slow uint32
-		w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
-			switch string(r.Body) {
-			case "slow":
-				slow = r.ID
-				arrived <- struct{}{}
-				return nil
-			case "refuse it":
-				return errors.Join(s.Refuse(slow, "rate_limited"), peer.Echo(s, r))
+	for code, outcome := range map[string]link.Outcome{"rate_limited": link.NotApplied, "session_expired": link.NotApplied, "internal_error": link.Unknown, "": link.Unknown} {
+		noGoroutinesLeft(t, "given up, then "+code, func(t *testing.T) {
+			arrived, late := make(chan struct{}, 1), make(chan error, 1)
+			var slow uint32
+			w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
+				switch string(r.Body) {
+				case "slow":
+					slow = r.ID
+					arrived <- struct{}{}
+					return nil
+				case "go on":
+					if code == "" {
+						return errors.New("the end of the link")
+					}
+					return errors.Join(s.Refuse(slow, code), peer.Echo(s, r))
+				}
+				return peer.Echo(s, r)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				peer.Held(arrived)
+				cancel()
+			}()
+			_, err := w.DoLate(ctx, []byte("slow"), func(_ []byte, err error) { late <- err })
+			wantOutcome(t, "a request given up", err, link.Unknown, context.Canceled)
+			var failed *link.RequestError
+			if !errors.As(err, &failed) || !failed.UnderWay {
+				t.Errorf("the error does not say that the request is under way: %v", err)
 			}
-			return peer.Echo(s, r)
+			_, err = w.Ping(patient(t), []byte("go on"))
+			if code == "" {
+				wantOutcome(t, "the ping at the end", err, link.Unknown, fault.ErrTransport)
+				w.Close()
+				if len(late) > 0 {
+					t.Errorf("the end of the link is taken for an answer: %v", <-late)
+				}
+				return
+			}
+			if err != nil {
+				t.Error(err)
+			}
+			err = peer.Soon(t, "the refusal", late)
+			wantOutcome(t, "the late refusal", err, outcome, &fault.Error{Kind: fault.Refused, Code: code})
+			if errors.As(err, &failed) && failed.UnderWay {
+				t.Error("a request that was refused is not under way")
+			}
+			if code != "session_expired" {
+				if code == "rate_limited" {
+					close(w.rests(t, 100*time.Millisecond))
+				}
+				mustEcho(t, w.Link, "its place is free")
+			}
 		})
-		ctx, cancel := context.WithCancel(context.Background())
-		go func() {
-			peer.Held(arrived)
-			cancel()
-		}()
-		_, err := w.DoLate(ctx, []byte("slow"), func([]byte) { t.Error("a refusal is taken for a late reply") })
-		wantOutcome(t, "a request given up", err, link.Unknown, context.Canceled)
-		if _, err := w.Ping(patient(t), []byte("refuse it")); err != nil {
-			t.Error(err)
-		}
-		close(w.rests(t, 100*time.Millisecond))
-		mustEcho(t, w.Link, "its place is free")
-	})
+	}
 	noGoroutinesLeft(t, "the ping of a doubt", func(t *testing.T) {
 		w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
 			if string(r.Body) == "ping" {

@@ -227,10 +227,11 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	db, _ := request.DB()
 	created := createdBy(request)
 	wanted := slices.DeleteFunc(slices.Clone(request.Wanted()), func(repo named.WantedRepo) bool { return created[repo.Repo] })
+	rested := l.Rested()
 	scope, err := c.names.Resolve(ctx, db, wanted)
 	if err != nil {
 		failure := failed(err, effects, NotApplied)
-		if ctx.Err() != nil && l.Refusing() != nil {
+		if ctx.Err() != nil && l.Refused(rested) != nil {
 			// The question for the names waits as every other request does.
 			failure.held()
 		}

@@ -47,16 +47,17 @@ func built(op string, fill func(o *form.Object)) (*named.Request, error) {
 }
 
 // undo ends something over the link that it belongs to. late may be nil; it runs when the
-// answer comes and ctx has ended before.
-func (c *Client) undo(ctx context.Context, l *link.Link, request *named.Request, late func()) error {
+// answer comes and ctx has ended before, with an error when the server has not even looked at the
+// request, or has failed over it.
+func (c *Client) undo(ctx context.Context, l *link.Link, request *named.Request, late func(err error)) error {
 	effects := outcome.Of(request)
 	encoded, err := request.Encode(nil)
 	if err != nil {
 		return failed(err, effects, NotApplied)
 	}
-	body, err := c.exchange.DoLate(ctx, l, encoded.Body, func([]byte) {
+	body, err := c.exchange.DoLate(ctx, l, encoded.Body, func(_ []byte, err error) {
 		if late != nil {
-			late()
+			late(err)
 		}
 	})
 	if err != nil {
@@ -82,10 +83,17 @@ func (s sent) late(reply []byte) (*naming.Reply, error) {
 	return opened.Named(s.scope, naming.Values, true)
 }
 
-// isUnanswered reports whether the server may still work on a request.
-func isUnanswered(err error) bool {
+// isUnclear reports whether nobody knows if the server has carried out a request, or still will.
+func isUnclear(err error) bool {
 	var request *link.RequestError
 	return errors.As(err, &request) && request.Outcome == link.Unknown
+}
+
+// isUnderWay reports whether only the caller of a request has gone: then whoever hears its answer
+// late is told how it ends.
+func isUnderWay(err error) bool {
+	var request *link.RequestError
+	return errors.As(err, &request) && request.UnderWay
 }
 
 // storesNothing is the error of a request that changes no data whatever becomes of it.

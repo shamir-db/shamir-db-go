@@ -184,7 +184,9 @@ One refusal never comes so far: `rate_limited`, with which the server answers a 
 because the session has sent too many in a second. The link holds its requests back then and
 sends the refused ones again (`internal/transport/link/pace.go`), so whatever goes over a link has
 that, a logout too, and no carrier needs anything for it. A body that was sent is kept for that
-until its reply comes. The link gives no other request a second time.
+until its reply comes. The link gives no other request a second time, and none whose caller has
+gone: whoever hears an answer late gets the refusal then, this one and every other, and gives back
+what was waiting for the answer.
 
 What the server is certain to refuse, but only in the middle of a batch, the client refuses before
 (`after.go`). Such a rule needs the place in the server, and must hold wherever the operation

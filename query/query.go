@@ -340,6 +340,9 @@ func (q Query) checkAfter() error {
 	}
 	const behind = "it goes on behind a record, and "
 	switch {
+	case moment == any("history"):
+		// First, because the others would ask for more that does not go with it.
+		return form.Refuse("it goes on in the order of OrderBy, and History has an order of its own")
 	case len(q.order) == 0:
 		return form.Refuse("it goes on in an order, so the query needs OrderBy")
 	case len(q.order) != len(q.page.key):
@@ -350,8 +353,6 @@ func (q Query) checkAfter() error {
 		return form.Refuse(behind + "Distinct makes one row of several")
 	case slices.ContainsFunc(q.columns, isAggregate):
 		return form.Refuse(behind + "an aggregate makes one row of all")
-	case moment == any("history"):
-		return form.Refuse("it goes on in the order of OrderBy, and History has an order of its own")
 	case moment != nil && q.where != nil:
 		return form.Refuse("beside AsOf it takes no Where")
 	}

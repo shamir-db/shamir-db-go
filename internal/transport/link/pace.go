@@ -16,18 +16,23 @@ const (
 
 // pace is when the requests of a link may go. The mutex of the link is for it.
 type pace struct {
-	// calm is closed at the end of the pause that is on, and nil without one. refusal is why it
-	// was made.
-	calm    chan struct{}
+	// calm is closed at the end of the pause that is on, and nil without one.
+	calm chan struct{}
+	// pauses counts them, and refusal is why the last one was made. The requests that are sent at
+	// one count are a round.
+	pauses  uint64
 	refusal error
-	// pauses counts them. A request keeps the count of the moment in which it was sent.
-	pauses uint64
-	// length is that of the last pause, or 0 when the server has taken a request since.
+	// length is that of the last pause, or 0 when the server has taken a request of the round
+	// before it or of the one after it.
 	length time.Duration
+	// back counts the refused requests that are not on their way again. Until turn is closed they
+	// go before all others; it is nil without them.
+	back int
+	turn chan struct{}
 }
 
-// refused hears that the server had too many requests when this one came, and gives the length
-// of the pause that begins now, or 0 for none. Those that were on their way together are refused
+// refused hears that the server had too many requests when this one of the round sent came, and
+// gives the length of the pause that begins now, or 0 for none. Those of one round are refused
 // together, and that is one pause, not a longer one for each of them.
 func (p *pace) refused(sent uint64, refusal error) time.Duration {
 	if p.calm != nil || sent != p.pauses {
@@ -39,10 +44,10 @@ func (p *pace) refused(sent uint64, refusal error) time.Duration {
 	return p.length
 }
 
-// taken hears that the server has taken a request. One from before the last pause tells nothing
-// about now.
+// taken hears that the server has taken a request of the round sent. An older one tells nothing
+// about now: it may have been at work for long.
 func (p *pace) taken(sent uint64) {
-	if sent == p.pauses {
+	if sent+1 >= p.pauses {
 		p.length = 0
 	}
 }
@@ -50,5 +55,20 @@ func (p *pace) taken(sent uint64) {
 // goOn ends the pause.
 func (p *pace) goOn() {
 	close(p.calm)
-	p.calm, p.refusal = nil, nil
+	p.calm = nil
+}
+
+// comesBack hears that a refused request is to be sent again, goesOn that it is on its way, or
+// given up.
+func (p *pace) comesBack() {
+	if p.back++; p.back == 1 {
+		p.turn = make(chan struct{})
+	}
+}
+
+func (p *pace) goesOn() {
+	if p.back--; p.back == 0 {
+		close(p.turn)
+		p.turn = nil
+	}
 }

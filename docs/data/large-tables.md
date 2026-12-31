@@ -114,8 +114,10 @@ Outside of a transaction `After` works only like this:
 - the query has a `Limit`;
 - it has no `Where` and no `CountTotal`, and never `Distinct`, `GroupBy`, sums or counts.
 
-The client refuses everything else before it sends it, with `ErrInvalid`. Whether the index is there
-only the server knows: without one it refuses the query with `ErrValidation`.
+What does not fit the client mostly refuses before it sends it, with `ErrInvalid`. Where the server
+may leave the query out, as with `When`, `DependsOn`, a `Result` in it, or in a loop, the client sends
+it, and the server refuses it with `ErrValidation`. It does the same when the index is missing, which
+only the server knows.
 
 In a transaction, which a batch with `Transactional` is too, it needs no index, and may have a
 `Where` and several fields in `OrderBy`, with a value for each of them in `After`:
@@ -143,7 +145,9 @@ for _, last := range first.Rows {
 after the order 4 comes 2
 ```
 
-But then the server reads and sorts the whole table for every page. `Offset` works everywhere, and
+But then the server reads and sorts the whole table for every page. The isolation
+`query.Pessimistic` is no help here: with it the rules are those outside of a transaction. A query
+with `AsOf` needs no index either, and has no `Where` beside `After`. `Offset` works everywhere, and
 costs all that it leaves out.
 
 A list with a condition does without `After` when its order is that of a unique field, such as

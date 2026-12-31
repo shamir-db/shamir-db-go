@@ -82,11 +82,15 @@
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.
 - The client waits for room when the server has got more requests of its session than it takes in a
-  second. It is quiet for a tenth of a second, and up to a second while the server takes none, then
-  it sends the refused requests again, before all others and as often as their contexts allow.
-  `Limits.Retries` does not count that. `ErrRateLimited` is no more the `Code` of an error:
-  `errors.Is` finds it beside `ErrCanceled` when the context has ended before there was room, and
-  the outcome is `NotApplied`.
+  second. It is quiet for a tenth of a second, and for up to a second as long as no answer shows
+  that the server takes some, then it sends the refused requests again, before all others and as
+  often as their contexts allow. `Limits.Retries` does not count that. So a call that failed at
+  once with `ErrRateLimited` waits now: at most until its context ends, or for the 35 seconds of
+  `Limits.Request` when that has no deadline, and for as long as it takes when `Limits.Request` is
+  negative.
+- `ErrRateLimited` is no more the `Code` of an error: `errors.Is` finds it beside `ErrCanceled` when
+  the context has ended before there was room. The outcome is `NotApplied` then and
+  `Error.Retryable` is set, which it never was with `ErrCanceled` before.
 - `query.Query.After` is a mistake of the request without `OrderBy`, with another number of values
   than `OrderBy` has fields, with `GroupBy`, `Distinct`, aggregates or `History`, and with a
   `Where` beside `AsOf`. In a batch without a transaction the client refuses it with a `Where`,
@@ -95,6 +99,9 @@
   the batch has run.
 
 ### Fixed
+- When the server refuses the opening of a transaction, its commit or its rollback after the caller
+  has gone, or fails over it, the next `Client.Begin` goes on. It waited in vain for the end of a
+  transaction that nobody had, after an opening until the connection ended.
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the
   own account the next request opens another session. It could go over the connection that the
   server no longer reads, and fail. After any other request that may have ended the own session,
