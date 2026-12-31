@@ -80,7 +80,8 @@ nobody has the address eve@example.com
 ## Conditions
 
 A condition is a value too, so it can have a name and be used again. Several arguments of
-`Where`, and several calls of it, have to hold together.
+`Where`, and several calls of it, have to hold together. Unlike TypeScript's `where`, which replaces
+the prior filter, Go `Where` adds every condition with AND; use `OrWhere` to widen it with OR.
 
 ```go
 isYoung := query.Field("age").Lt(18)

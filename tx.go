@@ -587,7 +587,7 @@ func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
 	switch isRefusal := failure.Fault != nil; {
 	case isRefusal && failure.Code == codePending && failure.Outcome == Applied:
 		tx.finish(Applied, whyCommitted)
-		return &Transaction{ID: tx.id, Status: "committed", SnapshotVersion: tx.snapshot, Pending: true, PendingReason: "reopen_required"}, true
+		return &Transaction{ID: tx.id, Status: "committed", SnapshotVersion: tx.snapshot, Pending: true, PendingReason: "reopen_required", Materialized: false}, true
 	case isRefusal && failure.Transaction == nil && slices.Contains(neverCommitted, failure.Code):
 		// Each of these may be the answer to a second commit too, but this one was the first.
 		failure.Outcome = NotApplied

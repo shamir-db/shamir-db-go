@@ -214,6 +214,15 @@ query type Request struct {}
 query func (r Request) Format(state fmt.State, _ rune)
 query func (r Request) Named() ([]byte, error)
 query func ExecuteRequest(db string, batch Batch) Request
+query type VisibilityWait struct {}
+query func StrictVisibility() VisibilityWait
+query func BoundedVisibility(limit time.Duration) VisibilityWait
+query func BeginRequest(db, repo string, isolation ...Isolation) Request
+query func ExecuteInRequest(db string, txHandle uint64, batch Batch) Request
+query func CommitRequest(db string, txHandle uint64, visibility ...VisibilityWait) Request
+query func RollbackRequest(db string, txHandle uint64) Request
+query func WaitVisibleRequest(db, repo string, version uint64, visibility ...VisibilityWait) Request
+query func PingRequest() Request
 query func GetRecordRequest(db, repo, table string, id value.RecordID) Request
 query func CreateCursorRequest(db string, query Query, pageSize uint32) Request
 query func FetchNextRequest(cursor uint64, pageSize uint32) Request

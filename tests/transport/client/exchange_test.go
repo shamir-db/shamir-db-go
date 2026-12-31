@@ -312,7 +312,7 @@ func TestEachRequestIsRefusedOnce(t *testing.T) {
 			}
 		}},
 		"a subscription": {func(d *database) {
-			playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+			playFeed(d, func(p *stream) error { return p.event(changed(41, 0, uint64(1), "Ada")) }, nil)
 		}, func(t *testing.T, client *shamir.Client) {
 			s := mustWatch(t, client, watchUsers())
 			wantEvents(t, s, "put users 41 name=Ada")
@@ -630,4 +630,23 @@ func TestTheReasonAfterAPause(t *testing.T) {
 			t.Errorf("%s ends with %v", test.what, err)
 		}
 	}
+}
+
+func TestJournalCommitTimeBeyondMaxInt64Nanoseconds(t *testing.T) {
+	const timestampNS = uint64(9_223_372_036_854_775_809)
+	want := time.Unix(9_223_372_036, 854_775_809).UTC()
+	d := newDatabase("name")
+	commit := m(0, "main", 1, 1, 2, 101, 3, m(2, 9), 4, timestampNS, 5, []any{})
+	playJournal(d, map[uint64]any{0: m(0, 0, 1, []any{commit}, 3, 40)})
+	client, _ := start(t, d)
+	for got, err := range client.ChangesSince("app", 0).Commits(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !got.Time.Equal(want) || got.Time.Location() != time.UTC {
+			t.Errorf("commit time is %v (%v), want %v (UTC)", got.Time, got.Time.Location(), want)
+		}
+		return
+	}
+	t.Fatal("journal did not yield its commit")
 }

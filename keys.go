@@ -28,10 +28,6 @@ import (
 
 const maxAuthKeyLabelBytes = 128
 
-type authKeyAdded struct {
-	Key receipt.AuthKey `shamir:"key"`
-}
-
 // GenerateSigner makes a new login key for Client.EnrollKey. seed is the key itself: a program
 // keeps its 32 bytes where nobody else can read them, gives them to NewSigner at its next
 // start, and clears this copy.
@@ -141,7 +137,7 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 		}
 		return nil, aboutKeys(err)
 	}
-	key, err := Decode[authKeyAdded](replyOf(added.reply, add, added.scope))
+	key, err := Decode[receipt.AuthKeyAdded](replyOf(added.reply, add, added.scope))
 	if err != nil {
 		return nil, err
 	}

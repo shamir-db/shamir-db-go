@@ -210,12 +210,13 @@ convert it explicitly to the intended integer unit before putting it in a map.
 
 ## Administrative receipt times
 
-Only administrative receipts and root replies decode temporal wire members; record fields and
+Administrative receipts, root replies, and the query-result index status described here decode temporal wire members; record fields and
 function values do not, even when a field is named `created_at_ns` or `time_ns`. The Unix-nanosecond
 timestamps `started_at_unix_ns`, `next_run_unix_ns`, `time_ns`, `timestamp_ns`, `created_at_ns`,
 `revoked_at_ns` and `expires_at_ns` decode to UTC `time.Time`; `completed_at` and
-`completed_at_restart` are Unix milliseconds and also decode to UTC `time.Time`;
-`applied_at_unix_micros` is Unix microseconds and decodes to UTC `time.Time`. The durations `idle_ns`,
+`completed_at_restart` are Unix milliseconds and decode to UTC `time.Time`. In `receipt.IndexWork`,
+`receipt.IndexWorkState`'s `CompletedAt` is a `*time.Time` for either successful state, including success via crash recovery. A query result's `CompletedAt` on `shamir.Result` is `*time.Time` as well. `receipt.AuthKeyEnrollmentChallenge` has `ExpiresAt` as a `time.Time` decoded from Unix nanoseconds. For the deadline of a signed rotation, use `Until` on `shamir.KeyChange` (`time.Time`). `applied_at_unix_micros`
+is Unix microseconds and decodes to UTC `time.Time`. The durations `idle_ns`,
 `elapsed_ns`, `open_ns`, `total_nanos`, `receipt_age_ns`, `first_pending_age_ns` and `sync_duration_ns`
 are nanoseconds; `uptime_ms` and `ttl_ms` are milliseconds; `max_age_secs`,
 `changelog_retention_max_age_secs`, `interval_seconds` and `expires_in_secs` are seconds. They decode

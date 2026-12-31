@@ -1,20 +1,26 @@
 package ddl_test
 
 import (
+	"bytes"
 	"maps"
+	"reflect"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
+	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/internal/schema"
+	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/ddl/usage"
 )
 
 const (
-	ofQuery        = "package query builds it"
-	ofTransactions = "it belongs to the transactions of the client"
-	ofSession      = "the client makes it of the secrets or the state of its session"
-	ofAuthKeys     = "the client makes it of its session; production coverage is in keys_request_test.go"
+	ofQuery    = "package query builds it"
+	ofSession  = "the client makes it of the secrets or the state of its session"
+	noDatabase = "db: the database has no name"
+	ofAuthKeys = "the client makes it of its session; production coverage is in keys_request_test.go"
 )
 
 // elsewhere are the operations and the requests that are not built here, and why. Every
@@ -37,17 +43,24 @@ var elsewhere = map[string]string{
 	"DbRequest::fetch_next":    ofQuery,
 	"DbRequest::cancel_cursor": ofQuery,
 
-	"DbRequest::tx_begin":            ofTransactions,
-	"DbRequest::tx_execute":          ofTransactions,
-	"DbRequest::tx_commit":           ofTransactions,
-	"DbRequest::tx_rollback":         ofTransactions,
-	"DbRequest::wait_for_visibility": ofTransactions,
-
 	"DbRequest::change_password_challenge": ofSession,
 	"DbRequest::change_password_verify":    ofSession,
-	"DbRequest::ping":                      ofSession,
 	"DbRequest::open_rest_session":         ofSession,
 	"DbRequest::issue_rest_nonces":         ofSession,
+
+	// These BatchRequest members have exact cases in tests/query/batches_test.go.
+	"BatchRequest.transactional":    ofQuery,
+	"BatchRequest.isolation":        ofQuery,
+	"BatchRequest.durability":       ofQuery,
+	"BatchRequest.index_visibility": ofQuery,
+	"BatchRequest.visibility_wait":  ofQuery,
+	"BatchRequest.return_all":       ofQuery,
+	"BatchRequest.return_only":      ofQuery,
+	"BatchRequest.limits":           ofQuery,
+	"QueryEntry.return_result":      ofQuery,
+	"QueryEntry.after":              ofQuery,
+	"QueryEntry.when":               ofQuery,
+	"QueryEntry.abort_on_skip":      ofQuery,
 
 	"DbRequest::begin_auth_key_enrollment":            ofAuthKeys,
 	"DbRequest::begin_auth_key_enrollment.for_user":   ofAuthKeys,
@@ -153,6 +166,162 @@ func TestEveryPartHasACase(t *testing.T) {
 		if !wanted[label] {
 			t.Errorf("the tables have no %s, which is excused", label)
 		}
+	}
+}
+
+func transactionCases() []testCase {
+	return []testCase{
+		whole("tx_begin", query.BeginRequest("app", "main"), `{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main"}`),
+		whole("tx_begin snapshot", query.BeginRequest("app", "main", query.Snapshot), `{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main", "isolation": "snapshot"}`),
+		whole("tx_begin serializable", query.BeginRequest("app", "main", query.Serializable), `{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main", "isolation": "serializable"}`),
+		whole("tx_begin pessimistic", query.BeginRequest("app", "main", query.Pessimistic), `{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main", "isolation": "pessimistic"}`),
+		whole("tx_execute", query.ExecuteInRequest("app", ^uint64(0), query.NewBatch().Add("a", query.Insert("users", map[string]any{"age": int64(37)}))), `{"op": "tx_execute", "query_version": 5, "db": "app", "tx_handle": {"$u64": "18446744073709551615"}, "batch": {"id": 1, "queries": {"a": {"insert_into": "users", "values": [{"age": 37}]}}}}`),
+		whole("tx_commit", query.CommitRequest("app", 41), `{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": 41}`),
+		whole("tx_commit strict", query.CommitRequest("app", 41, query.StrictVisibility()), `{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": 41, "visibility_wait": {"mode": "strict"}}`),
+		whole("tx_commit bounded", query.CommitRequest("app", 41, query.BoundedVisibility(250*time.Millisecond)), `{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": 41, "visibility_wait": {"mode": "bounded", "timeout_ms": 250}}`),
+		whole("go: tx_commit bounded zero", query.CommitRequest("app", 41, query.BoundedVisibility(0)), `{"op": "tx_commit", "query_version": 5, "db": "app", "tx_handle": 41, "visibility_wait": {"mode": "bounded", "timeout_ms": 0}}`),
+		whole("tx_rollback", query.RollbackRequest("app", 41), `{"op": "tx_rollback", "db": "app", "tx_handle": 41}`),
+		whole("wait_for_visibility", query.WaitVisibleRequest("app", "main", 1<<53+1, query.BoundedVisibility(250*time.Millisecond)), `{"op": "wait_for_visibility", "query_version": 5, "db": "app", "repo": "main", "version": {"$i64": "9007199254740993"}, "visibility_wait": {"mode": "bounded", "timeout_ms": 250}}`),
+		whole("go: wait_for_visibility strict", query.WaitVisibleRequest("app", "main", 9, query.StrictVisibility()), `{"op": "wait_for_visibility", "query_version": 5, "db": "app", "repo": "main", "version": 9, "visibility_wait": {"mode": "strict"}}`),
+		whole("ping", query.PingRequest(), `{"op": "ping"}`),
+	}
+}
+
+// Every batch member covered by query's batch cases is registered individually, not by
+// excluding the request or its transaction operation; other members remain checked.
+func TestBatchAndEntryMembersCoveredByQueryBatchCases(t *testing.T) {
+	tables, err := schema.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := tables.Ref("BatchRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := usage.Of(root, func(label string) bool { return elsewhere[label] == ofQuery })
+	for _, name := range []string{
+		"transactional", "isolation", "durability", "index_visibility", "visibility_wait", "return_all", "return_only", "limits",
+	} {
+		label := "BatchRequest." + name
+		if root.Type.Members.Named(name) == nil {
+			t.Errorf("the wire has no %s", label)
+		}
+		if elsewhere[label] != ofQuery {
+			t.Errorf("%s is not registered as covered by query batch cases", label)
+		}
+		if labels[label] {
+			t.Errorf("%s was not skipped as covered by query batch cases", label)
+		}
+	}
+	for _, name := range []string{"return_result", "after", "when", "abort_on_skip"} {
+		label := "QueryEntry." + name
+		if tables.Type("QueryEntry").Members.Named(name) == nil {
+			t.Errorf("the wire has no %s", label)
+		}
+		if elsewhere[label] != ofQuery {
+			t.Errorf("%s is not registered as covered by query batch cases", label)
+		}
+		if labels[label] {
+			t.Errorf("%s was not skipped as covered by query batch cases", label)
+		}
+	}
+	if !labels["QueryEntry.op"] {
+		t.Error("QueryEntry.op was skipped instead of checked against the batch operation cases")
+	}
+	for _, name := range []string{"id", "queries"} {
+		if !labels["BatchRequest."+name] {
+			t.Errorf("unregistered BatchRequest.%s was skipped", name)
+		}
+	}
+	var txExecute *testCase
+	for _, c := range transactionCases() {
+		if c.name == "tx_execute" {
+			txExecute = &c
+			break
+		}
+	}
+	if txExecute == nil {
+		t.Fatal("no tx_execute request case")
+	}
+	decoded, err := msgpack.Decode(encode(t, lower(t, txExecute.request)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := usage.Labels{}
+	dbRequest, err := tables.Ref("DbRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := used.Add(dbRequest, decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !used["BatchRequest.scopes"] {
+		t.Error("the encoded tx_execute case has no BatchRequest.scopes member")
+	}
+	for _, broad := range []string{"BatchRequest", "DbRequest::tx_execute"} {
+		if _, excluded := elsewhere[broad]; excluded {
+			t.Errorf("%s broadly excludes transaction batch coverage", broad)
+		}
+	}
+}
+
+// Every public request form has an exact named representation.
+func TestPublicTransactionRequests(t *testing.T) {
+	for _, c := range transactionCases() {
+		t.Run(c.name, func(t *testing.T) {
+			text := namedText(t, c.request)
+			if want := compact(t, c.want); text != want {
+				t.Fatalf("got %s, want %s", text, want)
+			}
+			parsed, err := named.Parse([]byte(text))
+			if err != nil {
+				t.Fatal(err)
+			}
+			made := lower(t, c.request)
+			if !reflect.DeepEqual(made.Wanted(), parsed.Wanted()) {
+				t.Errorf("the request asks for %+v, its text for %+v", made.Wanted(), parsed.Wanted())
+			}
+			if fromText := encode(t, parsed); !bytes.Equal(encode(t, made), fromText) {
+				t.Errorf("the request gives %x, its text %x", encode(t, made), fromText)
+			}
+			body := encode(t, made)
+			decoded, err := msgpack.Decode(body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := wire.Check("DbRequest", decoded); err != nil {
+				t.Errorf("no request of the wire: %v", err)
+			}
+		})
+	}
+}
+
+// Bad names, variants and timing options never become requests that could be sent.
+func TestPublicTransactionRequestRefusals(t *testing.T) {
+	for _, row := range []struct {
+		name string
+		call request
+		want string
+	}{
+		{"begin without a database", query.BeginRequest("", "main"), noDatabase},
+		{"begin without a repository", query.BeginRequest("app", ""), "repo: a repository has no name"},
+		{"begin with invalid isolation", query.BeginRequest("app", "main", query.Isolation("read_uncommitted")), `isolation: "read_uncommitted" is not one of snapshot, serializable, pessimistic`},
+		{"begin with two isolation levels", query.BeginRequest("app", "main", query.Snapshot, query.Serializable), "at most one isolation level is given"},
+		{"execute without a database", query.ExecuteInRequest("", 1, query.NewBatch()), noDatabase},
+		{"execute with invalid batch", query.ExecuteInRequest("app", 1, query.NewBatch().Add("", query.From("users"))), `operation "": an operation has no name`},
+		{"commit without a database", query.CommitRequest("", 1), noDatabase},
+		{"commit with two visibility waits", query.CommitRequest("app", 1, query.StrictVisibility(), query.StrictVisibility()), "at most one visibility wait is given"},
+		{"commit with an empty wait", query.CommitRequest("app", 1, query.VisibilityWait{}), "VisibilityWait: the wait is empty: use StrictVisibility or BoundedVisibility"},
+		{"commit with invalid duration", query.CommitRequest("app", 1, query.BoundedVisibility(-time.Millisecond)), "VisibilityWait: BoundedVisibility: -1ms is not a number of whole milliseconds"},
+		{"rollback without a database", query.RollbackRequest("", 1), noDatabase},
+		{"visibility without a database", query.WaitVisibleRequest("", "main", 1, query.StrictVisibility()), noDatabase},
+		{"visibility without repository", query.WaitVisibleRequest("app", "", 1, query.StrictVisibility()), "repo: a repository has no name"},
+		{"visibility without wait", query.WaitVisibleRequest("app", "main", 1), "one visibility wait is required"},
+		{"visibility with multiple waits", query.WaitVisibleRequest("app", "main", 1, query.StrictVisibility(), query.StrictVisibility()), "exactly one visibility wait is required"},
+		{"visibility with empty wait", query.WaitVisibleRequest("app", "main", 1, query.VisibilityWait{}), "VisibilityWait: the wait is empty: use StrictVisibility or BoundedVisibility"},
+		{"visibility with invalid duration", query.WaitVisibleRequest("app", "main", 1, query.BoundedVisibility(time.Microsecond)), "VisibilityWait: BoundedVisibility: 1µs is not a number of whole milliseconds"},
+	} {
+		t.Run(row.name, func(t *testing.T) { checkRefusal(t, row.call, row.want) })
 	}
 }
 

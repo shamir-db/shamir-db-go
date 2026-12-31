@@ -35,6 +35,7 @@ shamir func ChangesPage(commits uint64) ChangesOption
 shamir func ChangesRepo(name string) ChangesOption
 shamir func (cur *Cursor) Close(ctx context.Context) error
 shamir func (cur *Cursor) Rows(ctx context.Context) iter.Seq2[Row, error]
+shamir func (cur *Cursor) SetPageSize(records uint32) error
 shamir func Decode[T any](from Answer) (T, error)
 shamir func (e *Error) Error() string
 shamir func (e *Error) Is(target error) bool
@@ -54,6 +55,7 @@ shamir func NewSigner(seed []byte) (Signer, error)
 shamir func (o Outcome) String() string
 shamir func Open(ctx context.Context, addr string, credentials Credentials, opts ...Option) (*Client, error)
 shamir func PageSize(records uint32) CursorOption
+shamir func ParseNamedReply(text []byte, request Request) (*Reply, error)
 shamir func ParsePin(text string) (Pin, error)
 shamir func Password(account, password string) Credentials
 shamir func (p Pin) String() string
@@ -93,7 +95,7 @@ shamir type Actor struct { Role string ID uint64 }
 shamir type Answer interface { content() (content, error) }
 shamir type ChangeKind uint8
 shamir type ChangesOption func(*changesSettings)
-shamir type Change struct { Kind ChangeKind Table string ID value.RecordID Fields map[string]any Key, Other any Incarnation [16]byte }
+shamir type Change struct { Kind ChangeKind Table string ID value.RecordID Fields map[string]any Key, Other any SourceOrdinal uint64 Incarnation [16]byte }
 shamir type Client struct {}
 shamir type Code string
 shamir type Commit struct { Repo string Version uint64 Transaction uint64 Actor Actor Time time.Time Changes []Change }
@@ -101,7 +103,7 @@ shamir type CorruptRecord struct { Table string ID value.RecordID }
 shamir type Credentials struct {}
 shamir type CursorOption func(*cursorSettings)
 shamir type Cursor struct {}
-shamir type Error struct { Code Code Message string Place string Outcome Outcome Retryable bool Restart bool Gap *Gap Fault *Fault Transaction *Transaction ServerPin *Pin NotBefore time.Time Err error }
+shamir type Error struct { Code Code Message string Place string Outcome Outcome Retryable bool Restart bool Gap *Gap Fault *Fault Transaction *Transaction ServerPin *Pin NotBefore time.Time Requested, VisibleThrough, BlockingVersion uint64 Err error }
 shamir type EventKind uint8
 shamir type Event struct { Kind EventKind Change Change Version uint64 Results *Results Err error }
 shamir type Explain struct { Plan string Index string Rows *uint64 }
@@ -122,14 +124,14 @@ shamir type QUICConn interface { Read(p []byte) (int, error) Write(p []byte) (in
 shamir type QUICDialer func(ctx context.Context, address string, config *tls.Config) (QUICConn, error)
 shamir type Reply struct { Kind string Results *Results Page *Result Cursor uint64 More bool Members map[string]any Unread []string }
 shamir type Request interface { Named() ([]byte, error) }
-shamir type Results struct { Duration time.Duration Transaction *Transaction Unread []string }
-shamir type Result struct { Alias string Rows []Row Receipt map[string]any Value any Results *Results Turns []*Results Skipped bool Page *PageInfo Versions []uint64 Corrupt []CorruptRecord Unnumbered bool Transaction *Transaction Stats *Stats Explain *Explain OperationID string State string StateFault map[string]any Unread []string }
+shamir type Results struct { ID any Plan [][]string EdgeProvenance map[string]map[string]string Duration time.Duration Transaction *Transaction Unread []string }
+shamir type Result struct { Alias string Rows []Row Receipt map[string]any Value any Results *Results Turns []*Results Skipped bool Page *PageInfo Versions []uint64 Corrupt []CorruptRecord Unnumbered bool Transaction *Transaction Stats *Stats Explain *Explain OperationID string State string StateFault map[string]any CompletedAt *time.Time Unread []string }
 shamir type Row struct { ID value.RecordID Fields map[string]any }
 shamir type Session struct { Account string Pin Pin Change *KeyChange QueryVersion int Ends time.Time }
 shamir type Signer interface { PublicKey() [32]byte Sign(ctx context.Context, message []byte) ([]byte, error) }
 shamir type Stats struct { Index string Scanned, Returned uint64 Duration time.Duration }
 shamir type Subscription struct {}
-shamir type Transaction struct { ID uint64 Status string SnapshotVersion, CommitVersion uint64 Pending bool PendingReason string VisibleThrough uint64 Warning Code }
+shamir type Transaction struct { ID uint64 Status string SnapshotVersion, CommitVersion uint64 Materialized bool Pending bool PendingReason string VisibleThrough uint64 BlockingVersion uint64 Warning Code }
 shamir type TxOption func(*txSettings)
 shamir type Tx struct {}
 shamir type WaitOption func(*waiting)

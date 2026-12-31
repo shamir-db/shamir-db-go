@@ -2,6 +2,7 @@ package query
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -48,6 +49,116 @@ func ExecuteRequest(db string, batch Batch) Request {
 		o.Put("batch", batch.body())
 	})}
 }
+
+// VisibilityWait is when a committed version has to be visible to every new reader.
+// Its zero value is invalid; use StrictVisibility or BoundedVisibility.
+type VisibilityWait struct {
+	mode    string
+	timeout time.Duration
+}
+
+// StrictVisibility waits until every new reader sees the committed version.
+func StrictVisibility() VisibilityWait { return VisibilityWait{mode: "strict"} }
+
+// BoundedVisibility waits for at most limit, in whole milliseconds. A commit is still
+// successful when the limit is reached; its transaction reports that visibility is pending.
+func BoundedVisibility(limit time.Duration) VisibilityWait {
+	return VisibilityWait{mode: "bounded", timeout: limit}
+}
+
+func (wait VisibilityWait) part() form.Part {
+	switch wait.mode {
+	case "strict":
+		return form.Part{Tree: value.Object{{Name: "mode", Value: "strict"}}}
+	case "bounded":
+		if wait.timeout < 0 || wait.timeout%time.Millisecond != 0 {
+			return form.Part{Err: form.In(form.Refuse("%s is not a number of whole milliseconds", wait.timeout), "BoundedVisibility")}
+		}
+		return form.Part{Tree: value.Object{
+			{Name: "mode", Value: "bounded"},
+			{Name: "timeout_ms", Value: uint64(wait.timeout / time.Millisecond)},
+		}}
+	default:
+		return form.Part{Err: form.Refuse("the wait is empty: use StrictVisibility or BoundedVisibility")}
+	}
+}
+
+// BeginRequest opens a transaction in repo. Without an isolation argument the server's
+// default is used; otherwise exactly one of Snapshot, Serializable or Pessimistic is written.
+func BeginRequest(db, repo string, isolation ...Isolation) Request {
+	return Request{form.NewRequest("tx_begin", func(o *form.Object) {
+		o.Version()
+		o.Database(db)
+		o.Put("repo", form.Part{Tree: repo, Err: form.Name(repo, "a repository")}, "repo")
+		switch {
+		case len(isolation) > 1:
+			o.Fail(form.Refuse("at most one isolation level is given"))
+		case len(isolation) == 1:
+			switch isolation[0] {
+			case Snapshot, Serializable, Pessimistic:
+				o.Set("isolation", string(isolation[0]))
+			default:
+				o.Fail(form.In(form.Refuse("%q is not one of snapshot, serializable, pessimistic", isolation[0]), "isolation"))
+			}
+		}
+	})}
+}
+
+// ExecuteInRequest runs a batch in an open transaction. Its aliases and operations are
+// checked in the same way as ExecuteRequest.
+func ExecuteInRequest(db string, txHandle uint64, batch Batch) Request {
+	return Request{form.NewRequest("tx_execute", func(o *form.Object) {
+		o.Version()
+		o.Database(db)
+		o.Set("tx_handle", txHandle)
+		o.Put("batch", batch.body())
+	})}
+}
+
+// CommitRequest commits an open transaction. An optional visibility wait asks the server
+// to wait for new readers; without one, the server's default applies.
+func CommitRequest(db string, txHandle uint64, visibility ...VisibilityWait) Request {
+	return Request{form.NewRequest("tx_commit", func(o *form.Object) {
+		o.Version()
+		o.Database(db)
+		o.Set("tx_handle", txHandle)
+		if len(visibility) > 1 {
+			o.Fail(form.Refuse("at most one visibility wait is given"))
+		} else if len(visibility) == 1 {
+			o.Put("visibility_wait", visibility[0].part(), "VisibilityWait")
+		}
+	})}
+}
+
+// RollbackRequest gives an open transaction up.
+func RollbackRequest(db string, txHandle uint64) Request {
+	return Request{form.NewRequest("tx_rollback", func(o *form.Object) {
+		o.Database(db)
+		o.Set("tx_handle", txHandle)
+	})}
+}
+
+// WaitVisibleRequest asks the server to wait until version is visible to every new reader.
+// Exactly one visibility wait is required.
+func WaitVisibleRequest(db, repo string, version uint64, visibility ...VisibilityWait) Request {
+	return Request{form.NewRequest("wait_for_visibility", func(o *form.Object) {
+		o.Version()
+		o.Database(db)
+		o.Put("repo", form.Part{Tree: repo, Err: form.Name(repo, "a repository")}, "repo")
+		o.Set("version", version)
+		switch len(visibility) {
+		case 0:
+			o.Fail(form.Refuse("one visibility wait is required"))
+		case 1:
+			o.Put("visibility_wait", visibility[0].part(), "VisibilityWait")
+		default:
+			o.Fail(form.Refuse("exactly one visibility wait is required"))
+		}
+	})}
+}
+
+// PingRequest checks whether the server is reachable.
+func PingRequest() Request { return Request{form.NewRequest("ping", func(*form.Object) {})} }
 
 // GetRecordRequest is the request for one record of a table by its id, without a batch.
 func GetRecordRequest(db, repo, table string, id value.RecordID) Request {

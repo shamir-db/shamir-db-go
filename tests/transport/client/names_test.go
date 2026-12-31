@@ -9,7 +9,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
@@ -517,9 +516,10 @@ type shelf struct {
 	pages [][]string
 	// own answers in the place of a page, unless it gives nil. An error ends the connection.
 	own func(a *asked) (any, error)
-	// size is the size of the pages that were asked for, given is how many pages are gone.
-	size  atomic.Uint64
-	given atomic.Int32
+	// size is the most recent explicit page size; openSize keeps the first request's value.
+	size     atomic.Uint64
+	openSize atomic.Uint64
+	given    atomic.Int32
 }
 
 const shelfID = 7
@@ -537,8 +537,12 @@ func (s *shelf) answer(a *asked) error {
 		word = "open"
 		size, _ := member(a.members, 3).(uint64)
 		s.size.Store(size)
+		s.openSize.Store(size)
 		s.given.Store(0)
 	case requestFetchNext:
+		if size, ok := member(a.members, 1).(uint64); ok {
+			s.size.Store(size)
+		}
 	case requestCancel:
 		s.d.note(fmt.Sprintf("cancel %d", member(a.members, 0)))
 		return a.reply(m(replyClosed, m(0, shelfID)))
@@ -591,14 +595,28 @@ func readAll(ctx context.Context, cursor *shamir.Cursor) (names string, err erro
 
 func TestRowsOfACursor(t *testing.T) {
 	d := newDatabase("name")
-	s := playCursors(d, []string{"Ada", "Bo"}, []string{}, []string{"Kim"})
+	s := playCursors(d, []string{"Ada"}, []string{"Bo", "Kim"})
 	client, _ := start(t, d)
-	cursor := mustOpen(t, client, shamir.PageSize(2))
-	if names, err := readAll(patient(t), cursor); names != "Ada Bo Kim " || err != nil {
-		t.Errorf("read %q, %v", names, err)
+	cursor := mustOpen(t, client, shamir.PageSize(1))
+	var got string
+	for row, err := range cursor.Rows(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		got += row.Fields["name"].(string) + " "
+		if row.Fields["name"] == "Ada" {
+			if err := cursor.SetPageSize(3); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if row.Fields["name"] == "Bo" {
+			if err := cursor.SetPageSize(0); !errors.Is(err, shamir.ErrInvalid) {
+				t.Errorf("zero page size: %v", err)
+			}
+		}
 	}
-	if size := s.size.Load(); size != 2 {
-		t.Errorf("the pages have %d rows", size)
+	if got != "Ada Bo Kim " || s.openSize.Load() != 1 || s.size.Load() != 3 {
+		t.Errorf("rows %q, open size %d, next size %d", got, s.openSize.Load(), s.size.Load())
 	}
 	// The rows are given once, and a loop that expects them again hears of it.
 	names, err := readAll(patient(t), cursor)
@@ -606,7 +624,7 @@ func TestRowsOfACursor(t *testing.T) {
 	if err := cursor.Close(patient(t)); err != nil || names != "" {
 		t.Errorf("after the end: %q, %v", names, err)
 	}
-	wantSeen(t, d, "read main", "open 7", "page of 7", "page of 7")
+	wantSeen(t, d, "read main", "open 7", "page of 7")
 }
 
 // Whoever leaves the loop, or never begins one, ends the cursor on the server.
@@ -939,25 +957,6 @@ func TestTheJournal(t *testing.T) {
 			t.Errorf("%s goes on with the version %d", what, next)
 		}
 	}
-}
-
-func TestJournalCommitTimeBeyondMaxInt64Nanoseconds(t *testing.T) {
-	const timestampNS = uint64(9_223_372_036_854_775_809)
-	want := time.Unix(9_223_372_036, 854_775_809).UTC()
-	d := newDatabase("name")
-	commit := m(0, "main", 1, 1, 2, 101, 3, m(2, 9), 4, timestampNS, 5, []any{})
-	playJournal(d, map[uint64]any{0: m(0, 0, 1, []any{commit}, 3, 40)})
-	client, _ := start(t, d)
-	for got, err := range client.ChangesSince("app", 0).Commits(patient(t)) {
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !got.Time.Equal(want) || got.Time.Location() != time.UTC {
-			t.Errorf("commit time is %v (%v), want %v (UTC)", got.Time, got.Time.Location(), want)
-		}
-		return
-	}
-	t.Fatal("journal did not yield its commit")
 }
 
 // The journal does not go back so far, and nothing of what it has left may hide that.

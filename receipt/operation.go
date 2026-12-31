@@ -1,6 +1,10 @@
 package receipt
 
-import "time"
+import (
+	"time"
+
+	"github.com/shamir-db/shamir-db-go/value"
+)
 
 // BackupStarted is the answer of StartBackup.
 type BackupStarted struct {
@@ -368,6 +372,28 @@ type WALStatus struct {
 	SyncDuration        time.Duration  `shamir:"sync_duration_ns"`
 }
 
+// IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the
+// server does not know, for example because it is long done.
+type IndexWork struct {
+	Status *IndexOperation `shamir:"status"`
+}
+
+// IndexOperation is the typed DDL status, with kind-specific and state-specific data.
+type IndexOperation struct {
+	ID    value.RecordID `shamir:"op_id"`
+	Kind  IndexWorkKind  `shamir:"kind"`
+	State IndexWorkState `shamir:"state"`
+}
+
+// IndexWorkKind is the typed operation-family union used by DDLOpStatus.
+type IndexWorkKind struct {
+	Kind      string `shamir:"kind,nullzero"`
+	IndexName string `shamir:"index_name,nullzero"`
+	TableName string `shamir:"table_name,nullzero"`
+	OldName   string `shamir:"old_name,nullzero"`
+	NewName   string `shamir:"new_name,nullzero"`
+}
+
 // IndexWorkState is the state of an index operation. State is one of "in_progress",
 // "succeeded", "succeeded_via_crash_recovery", "failed" or "unknown". CompletedAt is
 // the UTC completion time for either succeeded state, decoded from Unix milliseconds. Fault
@@ -376,14 +402,4 @@ type IndexWorkState struct {
 	State       string         `shamir:"state"`
 	CompletedAt *time.Time     `shamir:"completed_at"`
 	Fault       map[string]any `shamir:"fault"`
-}
-
-// IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the
-// server does not know, for example because it is long done.
-type IndexWork struct {
-	Status *struct {
-		ID    string         `shamir:"op_id"`
-		Kind  any            `shamir:"kind"`
-		State IndexWorkState `shamir:"state"`
-	} `shamir:"status"`
 }

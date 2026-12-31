@@ -18,6 +18,9 @@ type Refusal struct {
 	Retryable bool
 	// Transaction, if there is one, was not committed: a map[string]any in the form for Go.
 	Transaction any
+	// Requested, VisibleThrough and BlockingVersion are the exact positions reported by an
+	// as_of_visibility_timeout reply; they are zero for other refusals.
+	Requested, VisibleThrough, BlockingVersion uint64
 }
 
 // Fault is a fault with its names. What cannot be named keeps its number.

@@ -252,6 +252,9 @@ type Error struct {
 	// the client sends it once more, but not before this moment, because the server counts
 	// wrong passwords. SetCredentials ends the wait.
 	NotBefore time.Time
+	// Requested, VisibleThrough and BlockingVersion are the exact values in an
+	// as_of_visibility_timeout reply; they are zero for other errors.
+	Requested, VisibleThrough, BlockingVersion uint64
 	// Err is the cause, if there is one.
 	Err error
 }
@@ -402,6 +405,7 @@ func refusalOf(r *naming.Refusal) *Error {
 	f := faultOf(r.Fault)
 	e := &Error{
 		Code: f.Code, Message: r.Message, Place: f.place(), Outcome: outcomeOf(r.Outcome), Retryable: r.Retryable, Fault: f,
+		Requested: r.Requested, VisibleThrough: r.VisibleThrough, BlockingVersion: r.BlockingVersion,
 	}
 	switch members := r.Transaction.(type) {
 	case map[string]any:

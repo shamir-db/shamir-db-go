@@ -1,9 +1,9 @@
 .	const		Applied,ChangeDelete,ChangePut,ErrAccessDenied,ErrAlreadyExists,ErrCanceled,ErrCertificate,ErrChallengeExpired,ErrClosed,ErrConfirmationRequired,ErrConnection,ErrCursorExpired,ErrCursorNotFound,ErrDecode,ErrDictionaryMismatch,ErrEnvironment,ErrForeignKeyViolation,ErrFrameTooLarge,ErrIdentitySignature,ErrInvalid,ErrInvalidPassword,ErrInvalidRequest,ErrInvalidUsername,ErrJobFailed,ErrJournalGap,ErrLockTimeout,ErrLoginFull,ErrLoginRefused,ErrLoginSilent,ErrNotFound,ErrPermissionDenied,ErrPinChanged,ErrPinMismatch,ErrPinRotated,ErrPrimaryLoginRequired,ErrProtocol,ErrQueryVersionIncompatible,ErrRateLimited,ErrReadOnly,ErrReconnectRefused,ErrRepositoryReplaced,ErrResultTooLarge,ErrResyncRequired,ErrServerAuthentication,ErrServerBusy,ErrSessionExpired,ErrSigner,ErrSlowReader,ErrStillReferenced,ErrSubscriptionEnded,ErrTimeout,ErrTransactionConflict,ErrTransactionNotFound,ErrTransactionRollbackOnly,ErrUniqueViolation,ErrUnknownDatabase,ErrUnknownRepo,ErrUnknownServer,ErrUnknownTable,ErrValidation,ErrVersionConflict,EventChange,EventDelivery,EventReady,KeepActiveKeys,NotApplied,OutcomeUnknown,RevokeActiveKeys
 .	field	Actor	ID,Role
-.	field	Change	Fields,ID,Incarnation,Key,Kind,Other,Table
+.	field	Change	Fields,ID,Incarnation,Key,Kind,Other,SourceOrdinal,Table
 .	field	Commit	Actor,Changes,Repo,Time,Transaction,Version
 .	field	CorruptRecord	ID,Table
-.	field	Error	Code,Err,Fault,Gap,Message,NotBefore,Outcome,Place,Restart,Retryable,ServerPin,Transaction
+.	field	Error	BlockingVersion,Code,Err,Fault,Gap,Message,NotBefore,Outcome,Place,Requested,Restart,Retryable,ServerPin,Transaction,VisibleThrough
 .	field	Event	Change,Err,Kind,Results,Version
 .	field	Explain	Index,Plan,Rows
 .	field	Fault	Code,Column,Faults,Limit,Member,Operations,Path,PathIDs,Repo,Row,Turn,Unnamed
@@ -13,13 +13,13 @@
 .	field	LoginKey	Account,AuthKey
 .	field	PageInfo	HasNext,HasPrevious,Page,Pages,Size,Total
 .	field	Reply	Cursor,Kind,Members,More,Page,Results,Unread
-.	field	Result	Alias,Corrupt,Explain,OperationID,Page,Receipt,Results,Rows,Skipped,State,StateFault,Stats,Transaction,Turns,Unnumbered,Unread,Value,Versions
-.	field	Results	Duration,Transaction,Unread
+.	field	Result	Alias,CompletedAt,Corrupt,Explain,OperationID,Page,Receipt,Results,Rows,Skipped,State,StateFault,Stats,Transaction,Turns,Unnumbered,Unread,Value,Versions
+.	field	Results	Duration,EdgeProvenance,ID,Plan,Transaction,Unread
 .	field	Row	Fields,ID
 .	field	Session	Account,Change,Ends,Pin,QueryVersion
 .	field	Stats	Duration,Index,Returned,Scanned
-.	field	Transaction	CommitVersion,ID,Pending,PendingReason,SnapshotVersion,Status,VisibleThrough,Warning
-.	func		ChangesIncarnations,ChangesPage,ChangesRepo,Decode,Fetch,FetchTx,GenerateSigner,Key,NewSigner,Open,PageSize,ParsePin,Password,Rows,TrustNewServer,TrustRotation,TxIsolation,TxRepeats,TxRepo,TxWaitVisible,TxWaitVisibleFor,Wait,WaitEvery,WithLimits,WithPin,WithPinFile,WithPinFunc,WithPins,WithQUIC,WithRoots,WithServerName
+.	field	Transaction	BlockingVersion,CommitVersion,ID,Materialized,Pending,PendingReason,SnapshotVersion,Status,VisibleThrough,Warning
+.	func		ChangesIncarnations,ChangesPage,ChangesRepo,Decode,Fetch,FetchTx,GenerateSigner,Key,NewSigner,Open,PageSize,ParseNamedReply,ParsePin,Password,Rows,TrustNewServer,TrustRotation,TxIsolation,TxRepeats,TxRepo,TxWaitVisible,TxWaitVisibleFor,Wait,WaitEvery,WithLimits,WithPin,WithPinFile,WithPinFunc,WithPins,WithQUIC,WithRoots,WithServerName
 .	member	PinStore	Pin,Save
 .	member	QUICConn	Abort,Close,ConnectionState,Read,Write
 .	member	Request	Named
@@ -28,7 +28,7 @@
 .	method	Client	Begin,ChangePassword,ChangesSince,Close,Cursor,Do,DoNamed,EnrollKey,Execute,FollowLog,Format,Ping,Run,Session,SetCredentials,Subscribe,Transact,WaitBackup,WaitExport,WaitIndex,WaitIndexChange,WaitReplica,WaitVisible
 .	method	Code	Error
 .	method	Credentials	Format
-.	method	Cursor	Close,Rows
+.	method	Cursor	Close,Rows,SetPageSize
 .	method	Error	Error,Is,Unwrap
 .	method	Journal	Commits,Position
 .	method	LogFollower	Pages,Position
@@ -119,7 +119,7 @@ query	const		AllChanges,Buffered,Deletes,EventCommitVersion,EventKey,EventOp,Eve
 query	field	Branch	Alias,If,Op
 query	field	Choice	If,Then
 query	field	Error	Place,Reason
-query	func		AbortOnSkip,AggregateFn,And,Apply,AtTime,AtVersion,Avg,Call,CancelCursorRequest,Choose,Cond,Count,CountAll,CreateCursorRequest,Delete,DeleteAll,DependsOn,EfSearch,Event,ExecuteRequest,FetchNextRequest,Field,Fn,ForEach,From,GetRecordRequest,Identity,Insert,List,Literal,MatchAny,Max,MaxDependencyDepth,MaxExecutionTime,MaxIterations,MaxNestingDepth,MaxOffset,MaxPageSize,MaxQueries,MaxResultSize,MaxTotalQueries,MaxTotalWork,MaxVersions,Min,NewBatch,NewestFirst,NoResult,Not,Or,Oversample,Param,Path,Result,Since,Star,SubBatch,Subscribe,Sum,TextLimit,Unsubscribe,Until,Update,UpdateAll,Upsert,Watch,When
+query	func		AbortOnSkip,AggregateFn,And,Apply,AtTime,AtVersion,Avg,BeginRequest,BoundedVisibility,Call,CancelCursorRequest,Choose,CommitRequest,Cond,Count,CountAll,CreateCursorRequest,Delete,DeleteAll,DependsOn,EfSearch,Event,ExecuteInRequest,ExecuteRequest,FetchNextRequest,Field,Fn,ForEach,From,GetRecordRequest,Identity,Insert,List,Literal,MatchAny,Max,MaxDependencyDepth,MaxExecutionTime,MaxIterations,MaxNestingDepth,MaxOffset,MaxPageSize,MaxQueries,MaxResultSize,MaxTotalQueries,MaxTotalWork,MaxVersions,Min,NewBatch,NewestFirst,NoResult,Not,Or,Oversample,Param,Path,PingRequest,Result,RollbackRequest,Since,Star,StrictVisibility,SubBatch,Subscribe,Sum,TextLimit,Unsubscribe,Until,Update,UpdateAll,Upsert,WaitVisibleRequest,Watch,When
 query	member	Operation	Operation
 query	method	Aggregate	As,Distinct,Format
 query	method	Batch	Add,Durability,Format,ID,IndexVisibility,Isolation,Limits,Name,ReturnAll,ReturnOnly,Switch,TextID,Transactional,WaitVisible,WaitVisibleFor
@@ -145,7 +145,7 @@ query	method	SubscribeOp	DeliverBatch,DeliverCall,DeliverKeys,DeliverRecords,For
 query	method	UnsubscribeOp	Format,Operation
 query	method	UpdateOp	ExpectedVersion,Format,Operation,Repo,Returning
 query	method	UpsertOp	Format,Operation,Repo
-query	type		AddOption,Aggregate,At,Batch,Branch,CallOp,Choice,Column,ComputedField,DeleteOp,Durability,Error,EventField,EventMask,Expr,ExprOp,FieldPath,Filter,ForEachOp,HistoryOption,IndexVisibility,Input,InsertOp,Isolation,LimitOption,Operation,Order,Query,Record,Request,ResultRef,ReturnMode,RowRef,Selection,Source,SubBatchOp,SubscribeOp,TextOption,UnsubscribeOp,UpdateOp,UpsertOp,VectorOption
+query	type		AddOption,Aggregate,At,Batch,Branch,CallOp,Choice,Column,ComputedField,DeleteOp,Durability,Error,EventField,EventMask,Expr,ExprOp,FieldPath,Filter,ForEachOp,HistoryOption,IndexVisibility,Input,InsertOp,Isolation,LimitOption,Operation,Order,Query,Record,Request,ResultRef,ReturnMode,RowRef,Selection,Source,SubBatchOp,SubscribeOp,TextOption,UnsubscribeOp,UpdateOp,UpsertOp,VectorOption,VisibilityWait
 quic	func		Transport
 receipt	field	AccessGroup	ID,Members,Name
 receipt	field	AccessNode	Builtin,Children,Group,GroupName,Kind,Mode,Name,Owner,OwnerName,SetUID
@@ -156,6 +156,9 @@ receipt	field	AppliedMigration	Checksum,ID,Ordinal
 receipt	field	Audit	BytesRead,Continuation,Damaged,DamagedFiles,Records,TooLong,UnreadableFiles
 receipt	field	AuditRecord	Details,Event,Result,Seq,Session,Subnet,Time,Transport,User
 receipt	field	AuthKey	Algorithm,CreatedAt,CredentialVersion,Fingerprint,ID,Label,PublicKey,RevokedAt
+receipt	field	AuthKeyAdded	Key
+receipt	field	AuthKeyEnrollmentChallenge	ChallengeID,ExpiresAt,Nonce
+receipt	field	AuthKeyRevoked	KeyID
 receipt	field	AuthKeys	Keys
 receipt	field	Backup	CancelRequested,Destination,Directory,ExcludedRepos,ID,LastError,Progress,ReposCreatedDuring,ReposInSnapshot,Running,Schedule,Stage,StartedAt
 receipt	field	BackupCancelled	Kind,Payload,Payload.Cancelled
@@ -193,7 +196,9 @@ receipt	field	FunctionTier	CallsObserved,Mode,Tier,UpgradeState
 receipt	field	Group	ID,Rest
 receipt	field	Index	Kind,Name,Unique
 receipt	field	Indexes	Indexes,Repo,Table
-receipt	field	IndexWork	Status,Status.ID,Status.Kind,Status.State
+receipt	field	IndexOperation	ID,Kind,State
+receipt	field	IndexWork	Status
+receipt	field	IndexWorkKind	IndexName,Kind,NewName,OldName,TableName
 receipt	field	IndexWorkState	CompletedAt,Fault,State
 receipt	field	JournalHold	Account,ExpiresIn,Floor,FollowerID,ID,NodeID
 receipt	field	JournalHolds	Holds,Repo
@@ -216,6 +221,12 @@ receipt	field	Privilege	On,User
 receipt	field	Publication	Name,Scopes
 receipt	field	Publications	Publications
 receipt	field	RecordChange	Incarnation,Key,Op,Table,Value
+receipt	field	ReplHello	LeaderEpoch,Repos,Variant
+receipt	field	ReplPublication	Name,Scopes
+receipt	field	ReplPull	CurrentVersion,Events,GapAt,GapFirst,GapThrough,HistoryEpoch,LeaderEpoch,RepoLineageID,SchemaDigest,Variant
+receipt	field	ReplRepoInfo	CurrentVersion,Database,GapFirst,GapThrough,HistoryEpoch,JournalFloor,Publications,Repo,RepoLineageID,SchemaDigest,SettledVersion,Tables
+receipt	field	ReplResponse	CurrentVersion,Events,FaultCode,GapAt,GapFirst,GapThrough,HistoryEpoch,LeaderEpoch,RepoLineageID,Repos,SchemaDigest,Variant
+receipt	field	ReplTableInfo	Incarnation,Table
 receipt	field	ReplicaState	ArtifactDigest,CertifiedGapFirst,CertifiedGapThrough,Database,InstallationState,LastTerminalReason,LocalBaselineVersion,LocalConsistent,Name,NextPullVersion,Observed,Recorded,Repo,Rest,RowKind,SchemaDigest,SeedSourceVersion,SourceDatabase,SourceHistoryEpoch,SourceLineageID,SourceRepo,State,StatusMessage,SubscriptionState,UpstreamBookmark
 receipt	field	Replication	Subscriptions
 receipt	field	ReplicationStatus	Database,GapVersionsMerged,ReceiptAge,Repo
@@ -246,7 +257,7 @@ receipt	field	Validator	ID,Rest
 receipt	field	ValidatorEntry	BoundIn,ID,Kind,Name
 receipt	field	Validators	Validators
 receipt	field	WALStatus	FirstPendingAge,FirstPendingVersion,InMemory,PendingVersions,RecoverableThrough,SyncCalls,SyncCoalesced,SyncDuration,SyncErrors,SyncRounds,Watermark
-receipt	type		AccessGroup,AccessNode,AccessTree,Activities,Activity,AppliedMigration,Audit,AuditRecord,AuthKey,AuthKeys,Backup,BackupCancelled,BackupProgress,BackupRepo,BackupRuns,BackupSchedule,BackupStarted,BackupState,Binding,Bindings,Buffer,BufferSize,Cancelled,Change,ChangeEvent,Changes,Comparison,Cost,Databases,Durability,Export,ExportCancelled,ExportStarted,ForeignKey,Function,FunctionCheck,FunctionCode,FunctionEntry,FunctionFolder,FunctionFolders,FunctionState,FunctionTier,Functions,Group,Index,IndexWork,IndexWorkState,Indexes,JournalHold,JournalHolds,Lineage,Log,LogLine,Metric,MetricBucket,MetricLabel,MetricQuantile,MetricValue,Metrics,MigrationAtWork,MigrationPlan,MigrationResult,MigrationStatus,PlannedOperation,Principal,Privilege,Publication,Publications,RecordChange,ReplicaState,Replication,ReplicationStatus,Repo,RepoChange,RepoStatus,Repos,Retention,Rights,Rule,ScheduledBackup,Schema,SchemaChange,Scope,SeedReceipt,SessionsEnded,Shape,Shapes,Status,Subscription,Subscriptions,Table,Tables,User,UserCreated,Users,Validator,ValidatorEntry,Validators,WALStatus
+receipt	type		AccessGroup,AccessNode,AccessTree,Activities,Activity,AppliedMigration,Audit,AuditRecord,AuthKey,AuthKeyAdded,AuthKeyEnrollmentChallenge,AuthKeyRevoked,AuthKeys,Backup,BackupCancelled,BackupProgress,BackupRepo,BackupRuns,BackupSchedule,BackupStarted,BackupState,Binding,Bindings,Buffer,BufferSize,Cancelled,Change,ChangeEvent,Changes,Comparison,Cost,Databases,Durability,Export,ExportCancelled,ExportStarted,ForeignKey,Function,FunctionCheck,FunctionCode,FunctionEntry,FunctionFolder,FunctionFolders,FunctionState,FunctionTier,Functions,Group,Index,IndexOperation,IndexWork,IndexWorkKind,IndexWorkState,Indexes,JournalHold,JournalHolds,Lineage,Log,LogLine,Metric,MetricBucket,MetricLabel,MetricQuantile,MetricValue,Metrics,MigrationAtWork,MigrationPlan,MigrationResult,MigrationStatus,PlannedOperation,Principal,Privilege,Publication,Publications,RecordChange,ReplHello,ReplPublication,ReplPull,ReplRepoInfo,ReplResponse,ReplTableInfo,ReplicaState,Replication,ReplicationStatus,Repo,RepoChange,RepoStatus,Repos,Retention,Rights,Rule,ScheduledBackup,Schema,SchemaChange,Scope,SeedReceipt,SessionsEnded,Shape,Shapes,Status,Subscription,Subscriptions,Table,Tables,User,UserCreated,Users,Validator,ValidatorEntry,Validators,WALStatus
 value	field	Member	Name,Value
 value	func		NewRecordID,ParseDecimal,ParseRecordID
 value	method	RecordID	String

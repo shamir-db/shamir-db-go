@@ -227,12 +227,21 @@ func decodeRow(target reflect.Value, row *Row) error {
 
 // decode writes a value of a reply into target.
 func decode(target reflect.Value, v any, temporalFields bool) error {
-	if temporalFields && target.Type() == reflect.TypeFor[receipt.IndexWorkState]() && v != nil {
-		members, err := indexWorkStateMembers(v)
-		if err != nil {
-			return err
+	if temporalFields && v != nil {
+		variant := ""
+		switch target.Type() {
+		case reflect.TypeFor[receipt.IndexWorkKind]():
+			variant = "kind"
+		case reflect.TypeFor[receipt.IndexWorkState]():
+			variant = "state"
 		}
-		return decodeStruct(target, members, nil, true)
+		if variant != "" {
+			members, err := indexVariantMembers(variant, v)
+			if err != nil {
+				return err
+			}
+			return decodeStruct(target, members, nil, true)
+		}
 	}
 	if temporalFields && target.CanSet() && v != nil {
 		if target.Type() == reflect.TypeFor[time.Time]() {
@@ -325,6 +334,75 @@ func decode(target reflect.Value, v any, temporalFields bool) error {
 	return nil
 }
 
+// indexVariantMembers reads one externally tagged variant. The variant name is authoritative;
+// payload members cannot replace it. State payloads expose only the member belonging to that state.
+func indexVariantMembers(name string, raw any) (map[string]any, error) {
+	if word, ok := raw.(string); ok {
+		return map[string]any{name: word}, nil
+	}
+	variants, ok := raw.(map[string]any)
+	if !ok || len(variants) != 1 {
+		return nil, refuse("the %s union is not an object of one variant", name)
+	}
+	for variant, rawDetails := range variants {
+		flat := map[string]any{name: variant}
+		details, isObject := rawDetails.(map[string]any)
+		if name == "kind" {
+			if isObject {
+				for _, field := range []string{"index_name", "table_name", "old_name", "new_name"} {
+					if value, exists := details[field]; exists {
+						flat[field] = value
+					}
+				}
+			}
+			return flat, nil
+		}
+		switch variant {
+		case "succeeded", "succeeded_via_crash_recovery", "failed":
+		default:
+			return flat, nil
+		}
+		if rawDetails == nil {
+			return flat, nil
+		}
+		if !isObject {
+			return nil, refuse("the %s variant is not an object", name)
+		}
+		switch variant {
+		case "succeeded":
+			if value, exists := details["completed_at"]; exists {
+				flat["completed_at"] = value
+			}
+		case "succeeded_via_crash_recovery":
+			if value, exists := details["completed_at_restart"]; exists {
+				flat["completed_at"] = value
+			}
+		case "failed":
+			if value, exists := details["fault"]; exists {
+				flat["fault"] = value
+			}
+		}
+		return flat, nil
+	}
+	return nil, refuse("the %s union has no variant", name)
+}
+
+func indexState(raw any) (state string, fault map[string]any, completedAt *time.Time) {
+	members, err := indexVariantMembers("state", raw)
+	if err != nil {
+		return "", nil, nil
+	}
+	state, _ = members["state"].(string)
+	fault, _ = members["fault"].(map[string]any)
+	if timestamp, exists := members["completed_at"]; exists {
+		if number, ok := unsignedTemporal(timestamp); ok {
+			completed := time.Unix(int64(number/1_000), int64(number%1_000)*int64(time.Millisecond)).UTC()
+			completedAt = &completed
+		}
+	}
+	return state, fault, completedAt
+}
+
 // floatOf gives a number as a float when that is exact.
 func floatOf(v any) (number float64, ok bool) {
 	switch v := v.(type) {
@@ -389,48 +467,6 @@ func decodeSpecial(target reflect.Value, v any) (done bool, err error) {
 		return true, nil
 	}
 	return false, nil
-}
-
-// indexWorkStateMembers turns the externally tagged DDL state enum into fields for its
-// typed receipt. Unit variants arrive as words; data variants arrive as one-word objects.
-func indexWorkStateMembers(value any) (map[string]any, error) {
-	members := make(map[string]any)
-	switch value := value.(type) {
-	case string:
-		members["state"] = value
-		return members, nil
-	case map[string]any:
-		if len(value) != 1 {
-			return nil, refuse("the index state is not an object of one variant")
-		}
-		for state, payload := range value {
-			members["state"] = state
-			var source, target string
-			switch state {
-			case "succeeded":
-				source, target = "completed_at", "completed_at"
-			case "succeeded_via_crash_recovery":
-				source, target = "completed_at_restart", "completed_at"
-			case "failed":
-				source, target = "fault", "fault"
-			default:
-				return members, nil
-			}
-			if payload == nil {
-				return members, nil
-			}
-			fields, ok := payload.(map[string]any)
-			if !ok {
-				return nil, refuse("the index state variant is not an object")
-			}
-			if field, ok := fields[source]; ok {
-				members[target] = field
-			}
-		}
-		return members, nil
-	default:
-		return nil, refuse("%s does not fit an index state", kindOf(value))
-	}
 }
 
 func decodeList(target reflect.Value, v any, temporalFields bool) error {

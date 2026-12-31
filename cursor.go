@@ -28,7 +28,8 @@ func PageSize(records uint32) CursorOption {
 }
 
 // Cursor gives the rows of a query page by page. All of them are those of the moment in which
-// it was opened, whatever is written meanwhile.
+// it was opened, whatever is written meanwhile. SetPageSize changes the size requested for later
+// pages; it does not change the first page, which Cursor has already fetched.
 //
 // The server ends a cursor that asks for no page for a minute, and each one after 10 minutes,
 // and allows 16 at once.
@@ -47,6 +48,8 @@ type Cursor struct {
 	// more: the server has the cursor still. It changes only in the loop, or in Close before
 	// one has begun.
 	more bool
+	// pageSize changes the size of future pages; the first page is already read.
+	pageSize atomic.Uint32
 	// used: somebody has begun to read or has closed it.
 	used atomic.Bool
 }
@@ -105,7 +108,9 @@ func (c *Client) Cursor(ctx context.Context, db string, read query.Query, option
 	if page.Page == nil {
 		return nil, &Error{Code: ErrProtocol, Message: "the server has answered with a " + page.Kind + " and no page", Outcome: NotApplied}
 	}
-	return &Cursor{client: c, link: got.link, session: got.session, id: page.Cursor, first: page.Page, more: page.More}, nil
+	cur := &Cursor{client: c, link: got.link, session: got.session, id: page.Cursor, first: page.Page, more: page.More}
+	cur.pageSize.Store(settings.pageSize)
+	return cur, nil
 }
 
 // Rows gives the rows, once: a second loop gets an error. The next page is asked for when the
@@ -178,7 +183,8 @@ func corruptIn(page *Result) error {
 
 // next gets the next page.
 func (cur *Cursor) next(ctx context.Context) (*Result, error) {
-	lowered, err := lower(query.FetchNextRequest(cur.id, 0))
+	pageSize := cur.pageSize.Load()
+	lowered, err := lower(query.FetchNextRequest(cur.id, pageSize))
 	if err != nil {
 		return nil, err
 	}
@@ -227,6 +233,17 @@ func (cur *Cursor) end(ctx context.Context) error {
 	ctx, cancel := forEnding(ctx)
 	defer cancel()
 	return storesNothing(cur.client.undo(ctx, cur.link, lowered, nil))
+}
+
+// SetPageSize changes how many records the next page request asks for. The first page, and
+// any page already received, is unchanged. A zero size is refused; the server takes at most
+// 10,000 records per page and a page still has to fit in one answer.
+func (cur *Cursor) SetPageSize(records uint32) error {
+	if records == 0 {
+		return invalid("a page has at least one record", nil)
+	}
+	cur.pageSize.Store(records)
+	return nil
 }
 
 // Close ends a cursor that nobody has begun to read; the end of a loop over its rows does the

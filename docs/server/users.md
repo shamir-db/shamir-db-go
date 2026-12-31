@@ -233,5 +233,5 @@ was shown, in `Error.ServerPin`: ask the administrator whether it is the right o
 
 | Later the error is | Because |
 |---|---|
-| `ErrPinRotated` | the server has another key, and its former one has signed the change: mostly the administrator has changed it. `Error.ServerPin` is the new pin: ask him, and put it in the place of the former one. With `shamir.TrustRotation` the client follows such a change by itself |
+| `ErrPinRotated` | the server has another key, and its former one has signed the change: mostly the administrator has changed it. `Error.ServerPin` is the new pin: ask him, and put it in the place of the former one. The error does not carry the signed transition deadline; to see it, retry with `shamir.TrustRotation` and inspect `Client.Session().Change.Until`. With `shamir.TrustRotation` the client follows such a change by itself |
 | `ErrPinMismatch` | it is another server, or somebody in its place; or the key was changed without the former one, or longer ago than the change is told. The administrator has the right pin |

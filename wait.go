@@ -342,22 +342,6 @@ func (w *watch) goesOn(ctx context.Context) (bool, error) {
 	}
 }
 
-// indexState reads the state of a change of an index: a word, or an object of one word with
-// what belongs to it.
-func indexState(v any) (state string, fault map[string]any) {
-	switch v := v.(type) {
-	case string:
-		state = v
-	case map[string]any:
-		for name, inner := range v {
-			state = name
-			about, _ := inner.(map[string]any)
-			fault, _ = about["fault"].(map[string]any)
-		}
-	}
-	return state, fault
-}
-
 // WaitReplica waits until this server, a replica, has a version of a repository of its leader,
 // which Transaction.CommitVersion of a write there has: from then on it can be read here. It is
 // also the way to wait until a replica has caught up after ResumeSubscription, or after its

@@ -88,6 +88,23 @@ type AuthKeys struct {
 	Keys []AuthKey `shamir:"keys"`
 }
 
+// AuthKeyEnrollmentChallenge is the challenge reply used by Client.EnrollKey.
+type AuthKeyEnrollmentChallenge struct {
+	ChallengeID string    `shamir:"challenge_id"`
+	Nonce       []byte    `shamir:"nonce"`
+	ExpiresAt   time.Time `shamir:"expires_at_ns"`
+}
+
+// AuthKeyRevoked is the reply to admin.RevokeAuthKeyRequest.
+type AuthKeyRevoked struct {
+	KeyID string `shamir:"kid"`
+}
+
+// AuthKeyAdded is the reply used by Client.EnrollKey.
+type AuthKeyAdded struct {
+	Key AuthKey `shamir:"key"`
+}
+
 // AuthKey is a login key as the server lists it: with its public half only. Its timestamps are
 // decoded from Unix nanoseconds to UTC time.Time values.
 type AuthKey struct {

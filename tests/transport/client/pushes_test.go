@@ -312,7 +312,7 @@ func (p *stream) event(data any) error {
 }
 
 // changed is the change of a user: put with the fields, or removed without any.
-func changed(version uint64, fields ...any) any {
+func changed(version uint64, source uint64, fields ...any) any {
 	change := []any{0, "users", 1, 0, 2, recordKey(someID)}
 	if len(fields) == 0 {
 		change[3] = 1
@@ -323,7 +323,7 @@ func changed(version uint64, fields ...any) any {
 		}
 		change = append(change, 3, record)
 	}
-	return m(0, m(append(change, 4, version, 5, 0)...))
+	return m(0, m(append(change, 4, version, 5, source)...))
 }
 
 // failed is the end of a delivery, or of the whole subscription, for a fault.
@@ -410,8 +410,8 @@ func TestEventsOfASubscription(t *testing.T) {
 		// The first ones come with the grant. Another writer has a field that is new.
 		city := d.id("city")
 		healthy := d.id("name")
-		return errors.Join(p.event(changed(0, healthy, "Ada")), p.send(frame.PushReady),
-			p.event(changed(41, healthy, "Ada", city, "Paris")), p.event(changed(42)), p.event(changed(42, healthy, "Bo")))
+		return errors.Join(p.event(changed(0, 0, healthy, "Ada")), p.send(frame.PushReady),
+			p.event(changed(41, 0, healthy, "Ada", city, "Paris")), p.event(changed(42, 0)), p.event(changed(42, 0, healthy, "Bo")))
 	}, func(p *stream) error {
 		// The server could not read this record.
 		return p.event(m(0, m(0, "users", 1, 0, 2, recordKey(someID), 4, 43, 5, 0)))
@@ -452,7 +452,7 @@ func TestEventsOfKeys(t *testing.T) {
 		incarnation[i] = uint64(i)
 	}
 	playFeed(d, func(p *stream) error {
-		return p.event(m(1, m(0, "users", 1, 0, 2, recordKey(someID), 3, 41, 4, 1, 5, incarnation)))
+		return p.event(m(1, m(0, "users", 1, 1, 2, recordKey(someID), 3, 41, 4, 1, 5, incarnation)))
 	}, nil)
 	client, _ := start(t, d)
 	s := mustWatch(t, client, query.Subscribe(query.Watch("orders"), query.Watch("users")).DeliverKeys().Incarnations().FromVersion(40))
@@ -465,7 +465,7 @@ func TestEventsOfKeys(t *testing.T) {
 		}
 		change := event.Change
 		var eventErr error = event.Err
-		if eventErr != nil || change.ID.String() != someID || change.Table != "users" || change.Fields != nil || change.Incarnation[15] != 15 {
+		if eventErr != nil || change.ID.String() != someID || change.Table != "users" || change.SourceOrdinal != 1 || change.Fields != nil || change.Incarnation[15] != 15 {
 			t.Errorf("the event is %+v", event)
 		}
 		_, err = shamir.Decode[named](change)
@@ -540,13 +540,13 @@ func TestTheEndOfASubscription(t *testing.T) {
 		"no reason":          {end: func(p *stream) error { return p.send(frame.PushClosed) }, code: shamir.ErrSubscriptionEnded, says: "FromVersion(41)"},
 		"a hole": {end: func(p *stream) error {
 			p.next++
-			return p.event(changed(43))
+			return p.event(changed(43, 0))
 		}, code: shamir.ErrProtocol, says: "number 2", left: true},
 		"a lost connection": {end: func(*stream) error { return errCut }, code: shamir.ErrConnection, says: "FromVersion(41)"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := newDatabase("name")
-			playFeed(d, func(p *stream) error { return errors.Join(p.event(changed(41, uint64(1), "Ada")), test.end(p)) }, nil)
+			playFeed(d, func(p *stream) error { return errors.Join(p.event(changed(41, 0, uint64(1), "Ada")), test.end(p)) }, nil)
 			client, _ := start(t, d)
 			s := mustWatch(t, client, watchUsers())
 			events, err := readEvents(patient(t), s, 100)
@@ -623,8 +623,8 @@ func TestTheEndOfADeliveredBatch(t *testing.T) {
 // The end of a context ends only the loop.
 func TestALoopThatIsLeft(t *testing.T) {
 	d := newDatabase("name")
-	playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) },
-		func(p *stream) error { return p.event(changed(42, uint64(1), "Bo")) })
+	playFeed(d, func(p *stream) error { return p.event(changed(41, 0, uint64(1), "Ada")) },
+		func(p *stream) error { return p.event(changed(42, 0, uint64(1), "Bo")) })
 	client, _ := start(t, d)
 	s := mustWatch(t, client, watchUsers())
 	ctx, cancel := context.WithCancel(patient(t))
@@ -654,7 +654,7 @@ func TestCloseWhileALoopWaits(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := newDatabase("name")
-			playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+			playFeed(d, func(p *stream) error { return p.event(changed(41, 0, uint64(1), "Ada")) }, nil)
 			client, _ := start(t, d)
 			s := mustWatch(t, client, watchUsers())
 			read, ended := make(chan struct{}, 1), make(chan error, 1)
@@ -746,7 +746,7 @@ func TestASlowReader(t *testing.T) {
 	playFeed(d, func(p *stream) error {
 		large := make([]byte, size)
 		for version := range uint64(count) {
-			if err := p.event(changed(version+1, uint64(1), large)); err != nil {
+			if err := p.event(changed(version+1, 0, uint64(1), large)); err != nil {
 				return err
 			}
 		}
@@ -789,7 +789,7 @@ func TestAnEventWithoutItsNames(t *testing.T) {
 		}
 		return nil
 	}
-	playFeed(d, func(p *stream) error { return p.event(changed(41, d.id("city"), "Paris")) }, nil)
+	playFeed(d, func(p *stream) error { return p.event(changed(41, 0, d.id("city"), "Paris")) }, nil)
 	client, _ := start(t, d)
 	s := mustWatch(t, client, watchUsers())
 	ctx, cancel := context.WithCancel(patient(t))
@@ -813,7 +813,7 @@ func TestAnEventWithoutItsNames(t *testing.T) {
 func TestAnEventThatCanNotBeRead(t *testing.T) {
 	d := newDatabase("name")
 	playFeed(d, func(p *stream) error {
-		return errors.Join(p.event(changed(41, uint64(1), "Ada")), p.send(frame.PushEvent, 3, []byte{0xc1}), p.event(changed(42)))
+		return errors.Join(p.event(changed(41, 0, uint64(1), "Ada")), p.send(frame.PushEvent, 3, []byte{0xc1}), p.event(changed(42, 0)))
 	}, nil)
 	client, _ := start(t, d)
 	s := mustWatch(t, client, watchUsers())
@@ -834,7 +834,7 @@ func TestAnEventThatCanNotBeRead(t *testing.T) {
 func TestInitialThatIsTooLarge(t *testing.T) {
 	d := newDatabase("name")
 	playFeed(d, func(p *stream) error {
-		return errors.Join(p.event(changed(0, uint64(1), "Ada")), p.send(frame.PushSlowConsumer))
+		return errors.Join(p.event(changed(0, 0, uint64(1), "Ada")), p.send(frame.PushSlowConsumer))
 	}, nil)
 	client, _ := start(t, d)
 	_, err := readEvents(patient(t), mustWatch(t, client, watchUsers().Initial()), 100)
@@ -868,7 +868,7 @@ func TestASubscriptionThatHasFailedTakesNoRoom(t *testing.T) {
 		large := make([]byte, size)
 		for _, p := range []*stream{streams[1], streams[0]} {
 			for version := range uint64(count) {
-				if err := p.event(changed(version+1, uint64(1), large)); err != nil {
+				if err := p.event(changed(version+1, 0, uint64(1), large)); err != nil {
 					return err
 				}
 			}
@@ -902,12 +902,12 @@ func TestASubscriptionThatHasFailedTakesNoRoom(t *testing.T) {
 // dictionary is another one then. Only the connection is lost, and the position stays.
 func TestAnEventBeforeARestart(t *testing.T) {
 	d := newDatabase("name")
-	f := playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+	f := playFeed(d, func(p *stream) error { return p.event(changed(41, 0, uint64(1), "Ada")) }, nil)
 	d.swap(func(a *asked) error {
 		if number, _ := a.operation(); number != opFrom {
 			return f.answer(a)
 		}
-		err := f.stream.event(changed(42, d.id("city"), "Paris"))
+		err := f.stream.event(changed(42, 0, d.id("city"), "Paris"))
 		d.replace("main", "name", "city")
 		return errors.Join(err, errCut)
 	})
