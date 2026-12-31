@@ -52,7 +52,11 @@ there makes the module work, which holds in this repository and nowhere else: a 
 use the module yet without a `replace` of its own. The `replace` stays afterwards, so that both
 are always tested together. Before a tag `quic/vX.Y.Z` run the workflow `quic without replace` by
 hand: it builds and tests the module with the version that `quic/go.mod` names, as a program gets
-it.
+it. GitHub offers the workflow once it is on `master`.
+
+Both modules have to agree on the libraries of the main one, which are indirect in `quic/go.mod`.
+Dependabot has one group for both directories. When a pull request of it changes only one of them,
+or somebody changes a library by hand, run `go mod tidy` in `quic` too and commit the result.
 
 `quic/internal/native/tail.go` leans on the order in which the library writes its log and ends
 its streams, because the library throws away at a close what nobody has read. That is tested with
@@ -66,6 +70,12 @@ watches over the order: look at it first when a new version of `quic-go` fails. 
 `tests/live/server` starts for both. `SHAMIR_SERVER_BIN` names the program; it gets a
 configuration and a data directory of its own. Without the variable the tests are
 skipped, which `go test -v` says.
+
+One test does nothing on Windows and passes, which CI does not notice:
+`TestReplyOfAServerThatStops` in `quic/tests/live` has to stop the server in
+order, and it hears only Ctrl+C there, which goes to every program of a console.
+Branch `g7-guide` has found a way, a console for the server alone
+(`internal/transport/livetest`). Once both are merged the test has to use it.
 
 The CI job `live` builds the server on Linux and Windows from the commit that
 `testdata/contract/manifest.json` records, keeps the program by that commit, and

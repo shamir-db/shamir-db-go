@@ -25,8 +25,10 @@ const (
 	// stagger is the time between the tries of two addresses of one name (RFC 8305, 5).
 	stagger = 250 * time.Millisecond
 	// closeWait is how long the close of a server may come after the end of its stream. It
-	// takes one round trip.
-	closeWait = time.Second
+	// takes one round trip, and longer when a packet gets lost.
+	closeWait = 3 * time.Second
+	// grace is how long the tries that began before that of a wrong server may go on.
+	grace = time.Second
 	// maxLinger bounds what Abort waits for the last packets.
 	maxLinger = 100 * time.Millisecond
 )
@@ -41,13 +43,15 @@ const (
 type Limits struct {
 	// Idle is how long the server may be silent, and KeepAlive when it is asked for a sign.
 	Idle, KeepAlive time.Duration
-	// Shutdown is how long Close waits for the server.
-	Shutdown time.Duration
+	// Shutdown is how long Close waits for the server, CloseWait how long Read waits for the
+	// close behind the end of the stream, and Grace how long a try goes on after a wrong server
+	// has answered to a later one.
+	Shutdown, CloseWait, Grace time.Duration
 	// Held hears that the server has closed the connection, before anything of it is given up.
 	Held func()
-	// Deaf: the library says nothing of a close before it gives up what is not read, as another
-	// version of it may do.
-	Deaf bool
+	// Deaf and Hasty are what another version of the library may do: it says nothing of a close,
+	// or it does not wait for what is not read.
+	Deaf, Hasty bool
 }
 
 func (l Limits) config(trace qlogwriter.Trace) *quicgo.Config {

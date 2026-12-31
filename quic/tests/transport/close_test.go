@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	quicgo "github.com/quic-go/quic-go"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/quic/internal/native"
 	"github.com/shamir-db/shamir-db-go/quic/tests/listen"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
@@ -83,6 +85,7 @@ func TestNothingIsLostAtAClose(t *testing.T) {
 		"a close without an end":     {closing(0), true},
 		"a stop without an end":      {closing(1), false},
 		"a failure behind the bytes": {closing(7), false},
+		"a failure behind the end":   {func(c *listen.Conn) { c.Leave(listen.CodeCut) }, false},
 	} {
 		noGoroutinesLeft(t, name, func(t *testing.T) {
 			got, err := io.ReadAll(ending(t, native.Limits{}, data, test.end))
@@ -97,12 +100,43 @@ func TestNothingIsLostAtAClose(t *testing.T) {
 	}
 }
 
-// Another version of the library may close without a word to its log. What it has thrown away
-// then nobody knows, so its close is not taken for the end that the server has meant.
+// Another version of the library may close without a word to its log, or say it and not wait.
+// What it has thrown away then is lost, and its close is not taken for the end that the server
+// has meant.
 func TestACloseThatWasNotHeld(t *testing.T) {
-	noGoroutinesLeft(t, "deaf", func(t *testing.T) {
-		if _, err := io.ReadAll(ending(t, native.Limits{Deaf: true}, []byte("a"), closing(0))); err == nil {
-			t.Error("a close that came without a word looks like an end")
+	for name, other := range map[string]native.Limits{"deaf": {Deaf: true}, "hasty": {Hasty: true}} {
+		noGoroutinesLeft(t, name, func(t *testing.T) {
+			c := ending(t, other, []byte("a"), closing(0))
+			// A write fails when the library has given up the stream, and with it what is not read.
+			for limit := time.Now().Add(peer.Patience); ; time.Sleep(time.Millisecond) {
+				if _, err := c.Write([]byte("b")); err != nil {
+					break
+				}
+				if time.Now().After(limit) {
+					t.Fatal("the connection does not end")
+				}
+			}
+			if got, err := io.ReadAll(c); err == nil {
+				t.Errorf("a close behind lost bytes looks like an end, after %q", got)
+			}
+		})
+	}
+}
+
+// The server has ended the stream, and then the packet with the code gets lost or somebody
+// stops all of them. That may have been a server that stops, so it is no word for this client.
+func TestAnEndWithoutACode(t *testing.T) {
+	noGoroutinesLeft(t, "end", func(t *testing.T) {
+		client, server := connect(t, native.Limits{CloseWait: 50 * time.Millisecond}, listen.Options{
+			Write: func(c *listen.Conn, _ int) bool {
+				c.End()
+				return false
+			},
+		})
+		_ = server.Write([]byte("not sent"))
+		_, err := client.Read(patient(t), limit)
+		if wantFault(t, "an end of the stream", err, fault.ErrTransport); errors.Is(err, fault.ErrEnded) {
+			t.Errorf("it is taken for the word of the server: %v", err)
 		}
 	})
 }

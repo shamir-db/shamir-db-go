@@ -56,12 +56,12 @@ type QUICDialer func(ctx context.Context, address string, config *tls.Config) (Q
 // of ConnectionState, in their order and none lost, none is sent before the handshake is
 // complete, and an end that is not a word of the server is never io.EOF.
 type QUICConn interface {
-	// Read gives the bytes of the server. It returns io.EOF when the server has ended the stream
-	// or has closed the connection with the code 0, and not before all bytes in front of that
-	// were read. Every other end is another error, such as silence, a reset or another code. A
-	// server that stops ends the stream too, and only then closes with the code 1: that is no
-	// io.EOF, so Read waits a moment for the code. The reason for all this is the login, where
-	// the client takes io.EOF for a refusal and does not send the password again.
+	// Read gives the bytes of the server. It returns io.EOF only when the server has closed the
+	// connection with the code 0, and not before all bytes in front of that were read. Every
+	// other end is another error: silence, a reset, another code, and also an end of the stream
+	// without a close behind it. A server that stops ends the stream too, and closes with the
+	// code 1 then, so Read waits a moment for the code. The reason for all this is the login,
+	// where the client takes io.EOF for a refusal and does not send the password again.
 	Read(p []byte) (int, error)
 	// Write keeps nothing of p when it returns. It returns io.EOF when the server reads no
 	// further, or the connection has ended and this side has not done it. Then Read knows the

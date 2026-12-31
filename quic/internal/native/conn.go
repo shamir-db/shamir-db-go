@@ -22,6 +22,7 @@ type conn struct {
 	socket    *net.UDPConn
 	tail      *tail
 	shutdown  time.Duration
+	closeWait time.Duration
 
 	// writing is held while something is written: the library wants the end of the stream
 	// behind that.
@@ -31,7 +32,8 @@ type conn struct {
 
 func newConn(socket *net.UDPConn, l Limits) *conn {
 	return &conn{
-		socket: socket, transport: &quicgo.Transport{Conn: socket}, tail: newTail(l.Held), shutdown: cmp.Or(l.Shutdown, shutdownWait),
+		socket: socket, transport: &quicgo.Transport{Conn: socket}, tail: newTail(l),
+		shutdown: cmp.Or(l.Shutdown, shutdownWait), closeWait: cmp.Or(l.CloseWait, closeWait),
 	}
 }
 
@@ -46,35 +48,41 @@ func (c *conn) Read(p []byte) (int, error) {
 }
 
 // meaning says what an end of the reading was: io.EOF for one that the server has meant for
-// this client, and another error for everything else, also for a server that stops.
+// this client, which only the code 0 says, and another error for everything else.
 func (c *conn) meaning(err error) error {
 	isEnd := errors.Is(err, io.EOF)
 	if isEnd {
-		// The server ends its stream in both cases, and closes the connection when that was
-		// acknowledged. Only the code of the close says which it was.
-		limit := time.NewTimer(closeWait)
-		defer limit.Stop()
-		select {
-		case <-c.quic.Context().Done():
-			err = context.Cause(c.quic.Context())
-		case <-c.tail.over:
-		case <-limit.C:
-		}
+		// The server ends its stream also when it stops, and closes the connection when that was
+		// acknowledged. Without the code nobody knows why, as after a cut.
+		err = c.closed()
 	}
 	var closed *quicgo.ApplicationError
 	isClosed := errors.As(err, &closed) && closed.Remote
 	switch {
 	case isClosed && closed.ErrorCode == codeShutdown:
 		return fmt.Errorf("the server is stopping: %w", err)
-	case isEnd:
-		return io.EOF
+	case isClosed && closed.ErrorCode == codeNormal && !isEnd && !c.tail.hasAll():
+		return fmt.Errorf("this version of quic-go may have lost what the server has sent last: %w", err)
 	case isClosed && closed.ErrorCode == codeNormal:
-		if !c.tail.sawClose() {
-			return fmt.Errorf("this version of quic-go may have lost what the server has sent last: %w", err)
-		}
 		return io.EOF
+	case isEnd:
+		return fmt.Errorf("the server has ended the stream, and nobody knows why: %w", err)
 	}
 	return err
+}
+
+// closed waits behind the end of the stream for that of the connection, and says how it came.
+func (c *conn) closed() error {
+	limit := time.NewTimer(c.closeWait)
+	defer limit.Stop()
+	select {
+	case <-c.quic.Context().Done():
+		return context.Cause(c.quic.Context())
+	case <-c.tail.over:
+		return errors.New("the connection was closed on this side")
+	case <-limit.C:
+		return errors.New("the code of its close did not come")
+	}
 }
 
 // Write leaves it to Read to say what an end was. A server that ends a connection reads no
@@ -129,8 +137,9 @@ func (c *conn) Abort() {
 }
 
 // linger keeps the socket for as long as packets take that are on their way here. The library
-// answers them with the close again, in case the first one was lost: else the server would hold
-// the connection for its whole idle time.
+// answers them with the close again, in case the first one was lost. That is all it does: when
+// the server sends nothing at this moment and the close gets lost, the server holds the
+// connection for its idle time.
 func (c *conn) linger() {
 	time.Sleep(min(2*c.quic.ConnectionStats().SmoothedRTT+5*time.Millisecond, maxLinger))
 }

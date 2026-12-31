@@ -30,16 +30,16 @@ jobs:
         run: |
           set -euo pipefail
           main=github.com/shamir-db/shamir-db-go
-          named="$(go mod edit -json | python -B -c 'import json, sys; print(next(r["Version"] for r in json.load(sys.stdin)["Require"] if r["Path"] == sys.argv[1]))' "$main")"
           go mod edit -dropreplace="$main"
-          # Only the checksum of the main module may be new. Another version would be a wrong go.mod.
+          cp go.mod "$RUNNER_TEMP/committed.mod"
+          # It has to find the main module now, and only go.sum may change: with other versions
+          # in go.mod this would test something else than what is committed.
           go mod tidy
-          got="$(go list -m -f '{{.Version}}' "$main")"
-          echo "$main $got"
-          if [ "$got" != "$named" ]; then
-            echo "go.mod names $named, which is not enough" >&2
+          if ! diff -u "$RUNNER_TEMP/committed.mod" go.mod; then
+            echo 'without the replace quic/go.mod has to be another one' >&2
             exit 1
           fi
+          go list -m "$main"
       - name: Vet
         run: go vet ./...
       - name: Tests with race detector

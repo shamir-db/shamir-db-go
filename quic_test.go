@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"slices"
 	"strings"
@@ -14,7 +15,11 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
+	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	endpoint "github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/channel"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -300,5 +305,62 @@ func TestAWriteOnADeadConnection(t *testing.T) {
 	}
 	if err := client.Close(inTime(t)); err != nil {
 		t.Error(err)
+	}
+}
+
+// unheard is a connection whose server reads no further and never says that it has ended. Its
+// writes fail once so many have gone through.
+type unheard struct {
+	channel.QUICConn
+	left *atomic.Int32
+}
+
+func (u unheard) Write(p []byte) (int, error) {
+	if u.left.Add(-1) < 0 {
+		return 0, io.EOF
+	}
+	return u.QUICConn.Write(p)
+}
+
+// A write that fails leaves the word to the reader. When that hears nothing, the wait for it has
+// an end all the same: that of the login, and after it the time for the last replies.
+func TestAWriteWhoseReaderHearsNothing(t *testing.T) {
+	server := peer.NewServer(t)
+	l := peer.Listen(t, endpoint.QUIC)
+	server.Serve(t, l)
+	var aborted, left atomic.Int32
+	plain := dialer(&aborted, nil)
+	c := link.Config{
+		Endpoint: l.Endpoint, Trust: link.Trust{Pins: identity.NewMemoryStore(), First: new(server.Pin())},
+		Channel: channel.Options{QUIC: func(ctx context.Context, address string, config *tls.Config) (channel.QUICConn, error) {
+			conn, err := plain(ctx, address, config)
+			if err != nil {
+				return nil, err
+			}
+			return unheard{conn, &left}, nil
+		}},
+		Linger: 50 * time.Millisecond,
+	}
+	key := link.Key{Account: peer.Account, ID: peer.KeyID, Signer: server.Signer()}
+
+	// The login writes two frames.
+	left.Store(2)
+	opened, err := link.Open(inTime(t), c, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = opened.Do(inTime(t), []byte("a"))
+	var refused *link.RequestError
+	if !errors.As(err, &refused) || refused.Outcome != link.Unknown || !errors.Is(err, fault.ErrTransport) {
+		t.Errorf("a request that was not written: %v", err)
+	}
+	peer.Soon(t, "the end of the link", opened.Gone())
+
+	left.Store(1)
+	c.LoginTimeout = 500 * time.Millisecond
+	_, err = link.Open(inTime(t), c, key)
+	var opening *link.OpenError
+	if !errors.As(err, &opening) || opening.Stage != link.StageProof || !errors.Is(err, fault.ErrTransport) || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("a login whose proof was not written: %v", err)
 	}
 }

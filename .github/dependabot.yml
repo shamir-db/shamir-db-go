@@ -12,6 +12,9 @@ updates:
       - "/quic"
     schedule:
       interval: "weekly"
+    # In quic/go.mod the libraries of the main module are indirect.
+    allow:
+      - dependency-type: "all"
     groups:
       go:
         patterns: ["*"]

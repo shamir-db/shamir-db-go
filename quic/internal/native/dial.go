@@ -1,6 +1,7 @@
 package native
 
 import (
+	"cmp"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -68,8 +69,10 @@ func Mixed(servers []netip.AddrPort) []netip.AddrPort {
 
 // DialFirst takes the first connection there is to one of the servers. The next one gets its
 // try when the last has failed or a moment has passed. A server that answers and is not the
-// right one ends it, as over TCP, where only the first that answers is asked. When DialFirst
-// returns, nothing is left of the others.
+// right one ends it, as over TCP, where only the first that answers is asked: no other try
+// begins. Those that began before the one of that server get a moment, because a handshake
+// takes several round trips and a wrong server may only be nearer. When DialFirst returns,
+// nothing is left of the others.
 func (l Limits) DialFirst(ctx context.Context, servers []netip.AddrPort, config *tls.Config) (shamir.QUICConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -82,18 +85,22 @@ func (l Limits) DialFirst(ctx context.Context, servers []netip.AddrPort, config 
 	turn := time.NewTimer(0)
 	defer turn.Stop()
 	begun, running, isDecided := 0, 0, false
+	stops := make([]context.CancelFunc, len(servers))
 	begin := func() {
 		at := begun
 		begun++
 		running++
 		turn.Reset(stagger)
+		var try context.Context
+		try, stops[at] = context.WithCancel(ctx)
 		go func() {
-			c, err := l.connect(ctx, servers[at], config)
+			c, err := l.connect(try, servers[at], config)
 			results <- result{at, c, err}
 		}()
 	}
 
 	var won *conn
+	var isLate <-chan time.Time
 	failures := make([]error, len(servers))
 	for running > 0 || begun == 0 {
 		var next <-chan time.Time
@@ -103,6 +110,8 @@ func (l Limits) DialFirst(ctx context.Context, servers []netip.AddrPort, config 
 		select {
 		case <-next:
 			begin()
+		case <-isLate:
+			cancel()
 		case r := <-results:
 			running--
 			switch {
@@ -113,10 +122,19 @@ func (l Limits) DialFirst(ctx context.Context, servers []netip.AddrPort, config 
 			default:
 				failures[r.at] = r.err
 			}
-			isDecided = isDecided || won != nil || isRefusal(r.err) || ctx.Err() != nil
-			if isDecided {
+			switch {
+			case won != nil || ctx.Err() != nil:
+				isDecided = true
 				cancel()
-			} else if begun < len(servers) {
+			case isRefusal(r.err):
+				isDecided = true
+				for _, stop := range stops[r.at:begun] {
+					stop()
+				}
+				if isLate == nil {
+					isLate = time.After(cmp.Or(l.Grace, grace))
+				}
+			case !isDecided && begun < len(servers):
 				begin()
 			}
 		}
@@ -147,15 +165,17 @@ func telling(failures []error) (most error) {
 }
 
 func weightOf(err error) int {
-	var local *net.OpError
+	var socket *net.OpError
+	var failure *quicgo.TransportError
 	switch {
 	case err == nil:
 		// There was no try.
 		return -1
 	case isRefusal(err):
 		return 3
-	case errors.As(err, &local):
-		// Nothing has left this computer, for example because it has no IPv6.
+	case errors.As(err, &socket), errors.As(err, &failure) && !failure.Remote:
+		// Nothing has left this computer, for example because it has no IPv6. The library makes
+		// a failure of its own of what the system says to its first packet.
 		return 0
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return 1

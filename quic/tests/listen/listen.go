@@ -32,6 +32,8 @@ const (
 type Options struct {
 	// TLS may change the configuration of TLS.
 	TLS func(config *tls.Config)
+	// IsFull refuses every connection, as a server that has no place for more.
+	IsFull bool
 	// Write, if it is set, is asked before the write number n of a connection, from 0. When it
 	// says no, it has ended the connection.
 	Write func(c *Conn, n int) bool
@@ -59,7 +61,7 @@ func QUIC(t testing.TB, o Options) *peer.Listener {
 	if o.TLS != nil {
 		o.TLS(config)
 	}
-	l.inner, err = l.transport.Listen(config, &quicgo.Config{
+	settings := &quicgo.Config{
 		Versions: []quicgo.Version{quicgo.Version1}, MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second,
 		InitialStreamReceiveWindow: 2 << 20, MaxStreamReceiveWindow: 2 << 20,
 		InitialConnectionReceiveWindow: 64 << 10, MaxConnectionReceiveWindow: 2 << 20,
@@ -68,8 +70,11 @@ func QUIC(t testing.TB, o Options) *peer.Listener {
 			acks, _ := ctx.Value(acksKey{}).(*acks)
 			return acks
 		},
-	})
-	if err != nil {
+	}
+	if o.IsFull {
+		settings.GetConfigForClient = func(*quicgo.ClientInfo) (*quicgo.Config, error) { return nil, errors.New("there is no place") }
+	}
+	if l.inner, err = l.transport.Listen(config, settings); err != nil {
 		_ = socket.Close()
 		t.Fatal(err)
 	}
@@ -183,15 +188,27 @@ func (c *Conn) ConnectionState() tls.ConnectionState { return c.QUIC.ConnectionS
 
 // Close ends the connection as the real server does it after a session or a refused login.
 func (c *Conn) Close() error {
-	c.leaving.Do(func() { c.leave(CodeNormal) })
+	c.Leave(CodeNormal)
 	return nil
 }
 
-// Stop ends it as a server that is told to stop. A Close after that changes nothing.
-func (c *Conn) Stop() { c.leaving.Do(func() { c.leave(CodeShutdown) }) }
+// Stop ends it as a server that is told to stop.
+func (c *Conn) Stop() { c.Leave(CodeShutdown) }
 
-// leave ends the stream and reads no further. The connection is closed when the client has
-// everything, also the end of the stream.
+// Leave ends the stream, and closes the connection with this code when the client has
+// everything. Only the first Leave counts, and so of Close and Stop.
+func (c *Conn) Leave(code quicgo.ApplicationErrorCode) { c.leaving.Do(func() { c.leave(code) }) }
+
+// End ends the stream alone, so that nobody knows why. It counts as the first Leave.
+func (c *Conn) End() {
+	c.leaving.Do(func() {
+		if stream, err := c.Stream(); err == nil {
+			_ = stream.Close()
+		}
+	})
+}
+
+// leave also reads no further, and everything is with the end of the stream.
 func (c *Conn) leave(code quicgo.ApplicationErrorCode) {
 	var stream *quicgo.Stream
 	// Somebody may be waiting for the stream.

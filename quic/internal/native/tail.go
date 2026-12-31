@@ -18,13 +18,15 @@ import (
 // for a packet after its frames were handled, and before the connection ends because of them.
 // That holds for quic-go v0.67.0, the only version this was tested with. When another one, which
 // a program can get by another dependency, does it in another order, conn.Read sees a close that
-// tail has not seen, and says so. TestNothingIsLostAtAClose fails then.
+// tail has not seen, or less than has arrived here, and says so. TestNothingIsLostAtAClose fails
+// then.
 type tail struct {
 	// ended is closed when the server has ended its stream, over when this side ends the
 	// connection, and taken when the close has to wait no longer.
 	ended, over, taken chan struct{}
-	// held, if it is not nil, hears of a close before it waits.
-	held func()
+	// held, if it is not nil, hears of a close before it waits. isHasty does not let it wait.
+	held    func()
+	isHasty bool
 
 	mu sync.Mutex
 	// arrived is what the library has of the stream, and read counts what the reader has got.
@@ -34,8 +36,10 @@ type tail struct {
 	isEnded, isHeld, isTaken, failed bool
 }
 
-func newTail(held func()) *tail {
-	return &tail{ended: make(chan struct{}), over: make(chan struct{}), taken: make(chan struct{}), held: held}
+func newTail(l Limits) *tail {
+	return &tail{
+		ended: make(chan struct{}), over: make(chan struct{}), taken: make(chan struct{}), held: l.Held, isHasty: l.Hasty,
+	}
 }
 
 // took hears what a Read has given.
@@ -55,11 +59,12 @@ func (t *tail) settle() {
 	}
 }
 
-// sawClose reports whether the close of the server came by here.
-func (t *tail) sawClose() bool {
+// hasAll reports whether the close of the server came by here, and the reader has got all that
+// had arrived before it.
+func (t *tail) hasAll() bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.isHeld
+	return t.isHeld && t.read >= t.arrived.Front()
 }
 
 // AddProducer implements qlogwriter.Trace.
@@ -103,6 +108,9 @@ func (t *tail) hold() {
 	t.mu.Unlock()
 	if t.held != nil {
 		t.held()
+	}
+	if t.isHasty {
+		return
 	}
 	select {
 	case <-t.taken:

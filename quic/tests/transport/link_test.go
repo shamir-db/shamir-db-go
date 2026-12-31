@@ -100,10 +100,16 @@ func TestLoginThatEndsAtEachFrame(t *testing.T) {
 		"stopped":         {(*listen.Conn).Stop, fault.ErrTransport},
 		"stopped at once": {closing(1), fault.ErrTransport},
 		"cut":             {closing(7), fault.ErrTransport},
+		// The end of the stream alone says nothing: the server may be stopping.
+		"cut behind the stream": {func(c *listen.Conn) { c.Leave(listen.CodeCut) }, fault.ErrTransport},
 	} {
 		noGoroutinesLeft(t, name, func(t *testing.T) {
 			for at, stage := range stages {
 				for _, isEarly := range []bool{false, true} {
+					if at == 0 && isEarly {
+						// There is no frame of the server before.
+						continue
+					}
 					_, c := served(t, listen.Options{
 						Write: func(c *listen.Conn, n int) bool {
 							if n == at && !isEarly {
