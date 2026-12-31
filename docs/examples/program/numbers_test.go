@@ -112,9 +112,9 @@ func turns(limits ...query.LimitOption) check {
 
 // nested puts so many batches into each other, each with these limits, and an operation into the
 // innermost.
-func nested(limits ...query.LimitOption) check {
+func nested(code shamir.Code, limits ...query.LimitOption) check {
 	return func(ctx context.Context, client *shamir.Client, db string, n int) error {
-		return bounded(n, "nesting_too_deep", func(n int) error {
+		return bounded(n, code, func(n int) error {
 			batch := reads(1)
 			for range n {
 				batch = query.NewBatch().Limits(limits...).Add("inside", query.SubBatch(batch))
@@ -144,7 +144,7 @@ func TestLimitsOfABatch(t *testing.T) {
 				return err
 			})
 		},
-		"batches inside of batches, `query.MaxNestingDepth`": nested(),
+		"batches inside of batches, `query.MaxNestingDepth`": nested("nesting_too_deep"),
 	}, map[string]string{
 		"time, `query.MaxExecutionTime`": "a query of so many seconds is too long for a test",
 	})
@@ -154,7 +154,7 @@ func TestLimitsOfABatch(t *testing.T) {
 func TestMostThatABatchGets(t *testing.T) {
 	numbersOf(t, "The limits of a batch", most, map[string]check{
 		"turns of a loop, `query.MaxIterations`":             turns(query.MaxIterations(1_000_000)),
-		"batches inside of batches, `query.MaxNestingDepth`": nested(query.MaxNestingDepth(64)),
+		"batches inside of batches, `query.MaxNestingDepth`": nested(shamir.ErrInvalid, query.MaxNestingDepth(64)), // the client itself refuses the tenth
 	}, map[string]string{
 		"operations in a batch, `query.MaxQueries`":   "a server as it is delivered takes fewer, see the next test",
 		"time, `query.MaxExecutionTime`":              "a query of so many seconds is too long for a test",
