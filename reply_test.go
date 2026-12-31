@@ -10,6 +10,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
 	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
 	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -134,7 +135,7 @@ func TestResultsOfABatch(t *testing.T) {
 			t.Errorf("%s: the results of other operations became the rows %v, %v", alias, rows, err)
 		}
 	}
-		if got := results.Get("nested").Results.Get("inner"); got == nil || got.Rows[0].Fields["name"] != "Bo" {
+	if got := results.Get("nested").Results.Get("inner"); got == nil || got.Rows[0].Fields["name"] != "Bo" {
 		t.Errorf("the inner result is %+v", got)
 	}
 	turns := results.Get("loop").Turns
@@ -176,10 +177,11 @@ func TestMissingDecodeInTransactionIsNotApplied(t *testing.T) {
 	}
 }
 
-func TestTransactionsAttachResultAndRowProvenance(t *testing.T) {
-	result := &Result{Rows: []Row{{Fields: object{"count": "wrong"}}}, Unread: []string{"QueryResult 77"}}
-	results := &Results{order: []*Result{result}}
-	results.attachToTransaction()
+func TestTransactionsReadResultAndRowProvenance(t *testing.T) {
+	request := requestOf(t, `{"read": {"from": "users"}}`)
+	result := (reading{unread: []string{"QueryResult 77"}, inTx: true}).results(object{
+		"read": object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}},
+	}, request.Operations()).Get("read")
 
 	if _, err := Decode[struct {
 		Count int `shamir:"count"`
@@ -258,9 +260,9 @@ func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
 	}), txRequest, nil).Results
 
 	for _, test := range []struct {
-		name string
+		name   string
 		result *Result
-		want Outcome
+		want   Outcome
 	}{
 		{"ordinary outside transaction", decoded.Get("ordinary"), Applied},
 		{"admin outside transaction", decoded.Get("admin"), Applied},
@@ -268,7 +270,9 @@ func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
 		{"admin transaction", txDecoded.Get("admin"), Applied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := Decode[struct{ Index int `shamir:"index"` }](test.result); err == nil {
+			if _, err := Decode[struct {
+				Index int `shamir:"index"`
+			}](test.result); err == nil {
 				t.Fatal("a text decoded as an integer")
 			} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != test.want {
 				t.Errorf("decode error has %+v, want outcome %v", err, test.want)

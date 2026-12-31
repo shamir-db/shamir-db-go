@@ -366,7 +366,6 @@ func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) 
 		return nil, tx.protocolError("the reply is a "+reply.Kind+" and no batch", effects.Administers())
 	}
 	reply.Results.administers = effects.Administers()
-	reply.Results.attachToTransaction()
 	return reply.Results, nil
 }
 
@@ -692,18 +691,18 @@ func (tx *Tx) reason() string {
 
 // judge says of a proven conflict that all may be done again, and never that the same request
 // of a transaction may be that is not open any more.
-func (tx *Tx) judge(failure *Error, administers bool) {
+func (tx *Tx) judge(failure *Error) {
 	if tx.state != txOpen {
 		failure.Retryable = false
 	}
 	if failure.Fault == nil || failure.Outcome != NotApplied || !slices.Contains(conflicts, failure.Code) {
 		return
 	}
-	if administers {
+	if tx.administers {
 		failure.Message += "; the administrative operations of the transaction are in effect all the same"
 		return
 	}
-	failure.Restart, tx.conflict = true, failure
+	tx.conflict, failure.Restart = failure, true
 }
 
 // expires is how long the transaction can live on the server when nobody uses it any more. When

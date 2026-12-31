@@ -177,6 +177,10 @@ func administers(ops []named.Operation) bool {
 	return anyOf(ops, func(op named.Operation) bool { return deedOf(op) == deedAdministers })
 }
 
+// AdministersOperation reports whether an operation takes effect on its own, also inside a
+// transaction.
+func AdministersOperation(op named.Operation) bool { return administers([]named.Operation{op}) }
+
 func reachOf(ops []named.Operation, transactional, inTx bool) (r reach, alone string) {
 	if !anyOf(ops, func(op named.Operation) bool { return deedOf(op) != deedReads }) {
 		return reachNothing, ""
