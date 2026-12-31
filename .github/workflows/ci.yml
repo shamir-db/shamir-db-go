@@ -76,6 +76,7 @@ jobs:
           go test ./tests/named -run='^$' -fuzz='^FuzzRequest$' -fuzztime=5s
           go test ./internal/session/frame -run='^$' -fuzz='^FuzzFrames$' -fuzztime=5s
           go test ./internal/session/login -run='^$' -fuzz='^FuzzHandshake$' -fuzztime=5s
+          go test ./tests/transport/client -run='^$' -fuzz='^FuzzStruct$' -fuzztime=5s
       - name: Tidy check
         shell: bash
         run: |

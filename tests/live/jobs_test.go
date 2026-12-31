@@ -108,10 +108,13 @@ func TestMigrationThatIsCorrected(t *testing.T) {
 }
 
 // A program that no longer waits leaves the backup at work, and may wait for it again.
+// A backup copies every repository and refuses changes of indexes meanwhile, so it has a server
+// without the databases of the other tests.
 func TestBackupThatIsWaitedFor(t *testing.T) {
-	client := openAdmin(t)
+	own := startOwn(t)
+	client := openClientOf(t, own, new(pinMemory), "tls", superuser, adminPassword)
 	begin := func(directory string) string {
-		started := fetch[receipt.BackupStarted](t, client, "default", admin.StartBackup(filepath.Join(theServer(t).Dir, directory)))
+		started := fetch[receipt.BackupStarted](t, client, "default", admin.StartBackup(filepath.Join(own.Dir, directory)))
 		return started.Payload.ID
 	}
 	wait := func(id string) {

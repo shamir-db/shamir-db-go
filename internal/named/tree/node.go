@@ -24,7 +24,7 @@ type checker struct {
 
 func (c *checker) count() error {
 	c.values++
-	if c.values > maxValues {
+	if c.values > MaxValues {
 		return c.path.fail(KindLimit, tooMany)
 	}
 	return nil

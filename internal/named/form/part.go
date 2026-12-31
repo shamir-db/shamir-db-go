@@ -50,7 +50,12 @@ type Mistake struct {
 	Steps []string
 	// Reason may show a name of the caller and never a value.
 	Reason string
+	// isEndless: the steps repeat themselves, so only the first ones are kept.
+	isEndless bool
 }
+
+// shownSteps are those that are kept of endless steps.
+const shownSteps = 8
 
 func (m *Mistake) Error() string {
 	if len(m.Steps) == 0 {
@@ -74,7 +79,11 @@ func In(err error, steps ...string) error {
 	if !errors.As(err, &inner) {
 		inner = &Mistake{Reason: err.Error()}
 	}
-	return &Mistake{Steps: append(slices.Clip(steps), inner.Steps...), Reason: inner.Reason}
+	all := append(slices.Clip(steps), inner.Steps...)
+	if inner.isEndless && len(all) > shownSteps {
+		all = append(all[:shownSteps:shownSteps], "...")
+	}
+	return &Mistake{Steps: all, Reason: inner.Reason, isEndless: inner.isEndless}
 }
 
 // Quote gives a name of the caller for a step of a mistake: `operation "adults"`. Only

@@ -2,6 +2,7 @@ package form
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"math/big"
 	"reflect"
@@ -51,53 +52,104 @@ const maxDepth = 256
 
 // Value copies a Go value into a tree, as the package comment of query lists them.
 func Value(given any, place Place) Part {
-	node, err := place.value(given, 0)
+	node, err := (&Walk{place: place}).Value(given, 0)
 	if err != nil {
 		return Part{Err: err}
 	}
 	return Part{Tree: node}
 }
 
-// IdentityName is the name under which replies carry the record id.
-const IdentityName = "_id"
+// Others writes a value of a type that Value has no case for. isKnown is false when it has none
+// either.
+type Others func(w *Walk, given any, depth int) (node any, isKnown bool, err error)
 
-// Record is Value for the fields of a record, or for an expression that gives one. The
-// record id is no field of it: the server would store one of this name beside the id, and
-// find no record by it.
-func Record(given any) Part {
-	part := Value(given, Stored)
-	fields, _ := part.Tree.(value.Object)
-	if data, isMarked := Single(fields, "$map"); isMarked {
-		fields, _ = data.(value.Object)
+// Walk copies Go values into trees and counts what it has made: a few pointers to the same value
+// may stand for more values, and more bytes, than any request has.
+type Walk struct {
+	place       Place
+	others      Others
+	made, bytes int
+}
+
+// WalkRecords begins a walk through the values of records that are written.
+func WalkRecords(others Others) *Walk { return &Walk{place: Stored, others: others} }
+
+// Enter refuses a value that is nested too deep.
+func (w *Walk) Enter(depth int) error {
+	if depth > maxDepth {
+		return errTooDeep
 	}
-	for _, field := range fields {
-		if field.Name == IdentityName {
-			err := Refuse("the record id is given by the server and cannot be written or used as a key")
-			return Part{Err: In(err, tree.Quote(field.Name))}
+	return nil
+}
+
+// Count counts the items of a list, or the values of an object.
+func (w *Walk) Count(items int) error {
+	if w.made += items; w.made > tree.MaxValues {
+		return errTooMany
+	}
+	return nil
+}
+
+// Weigh adds up the bytes that are about to be copied.
+func (w *Walk) Weigh(bytes int) error {
+	if w.bytes += bytes; w.bytes > tree.MaxBytes {
+		return errTooLarge
+	}
+	return nil
+}
+
+// countMade counts what stands in a tree already. Nobody looks deeper than maxDepth.
+func (w *Walk) countMade(node any, depth int) error {
+	if depth > maxDepth {
+		return nil
+	}
+	switch node := node.(type) {
+	case []any:
+		if err := w.Count(len(node)); err != nil {
+			return err
+		}
+		for _, item := range node {
+			if err := w.countMade(item, depth+1); err != nil {
+				return err
+			}
+		}
+	case value.Object:
+		if err := w.Count(len(node)); err != nil {
+			return err
+		}
+		for _, member := range node {
+			if err := w.countMade(member.Value, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Bounded refuses a part with more values than a request has. One that has the same part inside
+// twice, and so on, takes little memory, and whoever walks through it would not come to an end.
+func Bounded(part Part) Part {
+	if part.Err == nil {
+		if err := new(Walk).countMade(part.Tree, 0); err != nil {
+			return Part{Err: err}
 		}
 	}
 	return part
 }
 
+// IdentityName is the name under which replies carry the record id.
+const IdentityName = "_id"
+
 // serverWords begin the expressions of the server. It refuses a new record that has a field
 // of such a name, however deep, and its error does not say why.
 var serverWords = []string{"$ref", "$query", "$fn", "$expr", "$cond", "$param", "$event"}
 
-// NewRecord is Record for a record that is inserted.
-func NewRecord(given any) Part {
-	part := Record(given)
-	if part.Err == nil {
-		part.Err = checkWords(part.Tree)
-	}
-	return part
-}
-
-// checkWords looks for such a field in the data of a record, not in its expressions.
-func checkWords(node any) error {
+// CheckWords looks for such a field in the data of a new record, not in its expressions.
+func CheckWords(node any) error {
 	switch node := node.(type) {
 	case []any:
 		for i, item := range node {
-			if err := checkWords(item); err != nil {
+			if err := CheckWords(item); err != nil {
 				return In(err, Item("item", i))
 			}
 		}
@@ -114,7 +166,7 @@ func checkWords(node any) error {
 			return In(Refuse("the server takes no new record with a field of this name, which is a word of its expressions"), tree.Quote(node[at].Name))
 		}
 		for _, field := range node {
-			if err := checkWords(field.Value); err != nil {
+			if err := CheckWords(field.Value); err != nil {
 				return In(err, tree.Quote(field.Name))
 			}
 		}
@@ -125,8 +177,9 @@ func checkWords(node any) error {
 // Values does the same for the arguments of a call; what names one of them in a mistake.
 func Values(given []any, what string) ([]any, error) {
 	nodes := make([]any, len(given))
+	w := &Walk{place: Operand}
 	for i, item := range given {
-		node, err := Operand.value(item, 0)
+		node, err := w.Value(item, 0)
 		if err != nil {
 			return nil, In(err, Item(what, i))
 		}
@@ -138,9 +191,10 @@ func Values(given []any, what string) ([]any, error) {
 // Item names one of several in a step of a mistake: `argument 0`.
 func Item(what string, index int) string { return what + " " + strconv.Itoa(index) }
 
-func (place Place) value(given any, depth int) (any, error) {
-	if depth > maxDepth {
-		return nil, Refuse("values are nested deeper than %d levels", maxDepth)
+// Value copies a value that stands at this depth.
+func (w *Walk) Value(given any, depth int) (any, error) {
+	if err := w.Enter(depth); err != nil {
+		return nil, err
 	}
 	switch given := given.(type) {
 	case nil:
@@ -176,6 +230,9 @@ func (place Place) value(given any, depth int) (any, error) {
 	case string:
 		return given, Text(given)
 	case []byte:
+		if err := w.Weigh(len(given)); err != nil {
+			return nil, err
+		}
 		return append([]byte{}, given...), nil
 	case big.Int:
 		return integer(&given), nil
@@ -189,64 +246,93 @@ func (place Place) value(given any, depth int) (any, error) {
 	case value.RecordID:
 		return given, nil
 	case []any:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case value.List:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []string:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []int:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []int64:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []float32:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []float64:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []bool:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case []map[string]any:
-		return listOf(place, given, depth)
+		return listOf(w, given, depth)
 	case value.Set:
-		return nil, Refuse("a request carries no sets: give a list")
+		return nil, ErrNoSet
 	case map[string]any:
-		if place == Operand {
+		if w.place == Operand {
 			return nil, errNoMap
 		}
-		members := make(value.Object, 0, len(given))
-		for name, inner := range given {
-			members = append(members, value.Member{Name: name, Value: inner})
-		}
-		slices.SortFunc(members, func(a, b value.Member) int { return strings.Compare(a.Name, b.Name) })
-		return place.members(members, depth)
+		return w.members(SortedMembers(given), depth)
 	case value.Object:
-		if place == Operand {
+		if w.place == Operand {
 			return nil, errNoMap
 		}
-		return place.members(slices.Clone(given), depth)
-	case Expression:
-		return place.expression(given)
+		return w.members(slices.Clone(given), depth)
+	}
+	if w.others != nil {
+		// Before the expressions: a struct may have the method of one that is embedded.
+		if node, isKnown, err := w.others(w, given, depth); isKnown {
+			return node, err
+		}
+	}
+	if expression, isExpression := given.(Expression); isExpression {
+		return w.expression(expression)
 	}
 	return nil, unknown(given)
 }
 
-var errNoMap = Refuse("a map is no value here: only a record that is written holds maps")
+// ErrNoSet refuses a value.Set.
+var ErrNoSet = Refuse("a request carries no sets: give a list")
+
+var (
+	errNoMap   = Refuse("a map is no value here: only a record that is written holds maps")
+	errTooMany = Refuse("a request holds at most %d values", tree.MaxValues)
+	// The text of the request, or its frame, takes more than the bytes themselves.
+	errTooLarge = Refuse("a request takes at most %d bytes", tree.MaxBytes)
+	errTooDeep  = &Mistake{Reason: fmt.Sprintf("values are nested deeper than %d levels", maxDepth), isEndless: true}
+)
+
+// SortedMembers gives the entries of a map in the order of their names.
+func SortedMembers(given map[string]any) value.Object {
+	members := make(value.Object, 0, len(given))
+	for name, inner := range given {
+		members = append(members, value.Member{Name: name, Value: inner})
+	}
+	slices.SortFunc(members, ByName)
+	return members
+}
+
+// ByName is the order of the members of a map.
+func ByName(a, b value.Member) int { return strings.Compare(a.Name, b.Name) }
 
 // unknown refuses a Go type and says what to do with one that is close.
 func unknown(given any) error {
 	hint := ""
-	switch reflect.TypeOf(given).Kind() {
-	case reflect.Slice, reflect.Array:
+	switch typ := reflect.TypeOf(given); {
+	case typ.ConvertibleTo(reflect.TypeFor[value.Object]()):
+		hint = ": convert it to value.Object"
+	case typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array:
 		hint = ": make a list of it with query.List"
-	case reflect.Map:
+	case typ.Kind() == reflect.Map:
 		hint = ": convert it to map[string]any"
 	}
 	return Refuse("a value of the Go type %T has no form in a request%s", given, hint)
 }
 
-func listOf[T any](place Place, given []T, depth int) (any, error) {
+func listOf[T any](w *Walk, given []T, depth int) (any, error) {
+	if err := w.Count(len(given)); err != nil {
+		return nil, err
+	}
 	items := make([]any, len(given))
 	for i, item := range given {
-		node, err := place.value(item, depth+1)
+		node, err := w.Value(item, depth+1)
 		if err != nil {
 			return nil, In(err, Item("item", i))
 		}
@@ -256,18 +342,29 @@ func listOf[T any](place Place, given []T, depth int) (any, error) {
 }
 
 // members converts a map in place; the slice belongs to this package already.
-func (place Place) members(members value.Object, depth int) (any, error) {
-	for i, member := range members {
-		node, err := place.value(member.Value, depth+1)
-		if err != nil {
-			return nil, In(err, tree.Quote(member.Name))
-		}
-		members[i].Value = node
+func (w *Walk) members(members value.Object, depth int) (any, error) {
+	if err := w.Fill(members, depth); err != nil {
+		return nil, err
 	}
 	return tree.UserMap(members), nil
 }
 
-func (place Place) expression(given Expression) (any, error) {
+// Fill puts trees in the place of the values of an object at this depth.
+func (w *Walk) Fill(members value.Object, depth int) error {
+	if err := w.Count(len(members)); err != nil {
+		return err
+	}
+	for i, member := range members {
+		node, err := w.Value(member.Value, depth+1)
+		if err != nil {
+			return In(err, tree.Quote(member.Name))
+		}
+		members[i].Value = node
+	}
+	return nil
+}
+
+func (w *Walk) expression(given Expression) (any, error) {
 	if IsNil(given) {
 		return nil, Refuse("a nil %T is no value", given)
 	}
@@ -277,10 +374,13 @@ func (place Place) expression(given Expression) (any, error) {
 		return nil, part.Err
 	case kind == 0:
 		return nil, Refuse("the expression is empty: a variable of the Go type %T was never set", given)
-	case kind == Constant:
-	case place == Data:
+	case kind != Constant && w.place == Data:
 		return nil, Refuse("only data may stand here, not an expression")
-	case place == Stored && copiesField(part.Tree, false, 0):
+	}
+	if err := w.countMade(part.Tree, 0); err != nil {
+		return nil, err
+	}
+	if kind != Constant && w.place == Stored && copiesField(part.Tree, false, 0) {
 		return nil, Refuse("a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result")
 	}
 	return part.Tree, nil

@@ -27,6 +27,7 @@ const (
 	replyError = 14
 
 	opFrom      = 0
+	opInsert    = 1
 	opDump      = 60
 	opTouch     = 61
 	recordNames = 21

@@ -12,7 +12,7 @@ After that each page stands alone.
 |---|---|
 | start a server and write the first program | [First steps](first-steps.md) |
 | write, read, change and remove records | [Reading and writing](data/read-and-write.md) |
-| read records into structs, and keep numbers exact | [Values and types](data/values.md) |
+| use structs as records, and keep numbers exact | [Values and types](data/values.md) |
 | do several things in one request, or join two tables | [Batches and references](data/batches.md) |
 | change several records together | [Transactions and conflicts](data/transactions.md) |
 | read a table that is too large for one answer | [Large tables](data/large-tables.md) |

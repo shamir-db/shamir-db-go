@@ -156,12 +156,12 @@ func TestLimitsOfAText(t *testing.T) {
 		}
 	}
 	// The array counts too.
-	full := "[" + strings.Repeat("1,", maxValues-2) + "1]"
+	full := "[" + strings.Repeat("1,", MaxValues-2) + "1]"
 	if _, err := Parse([]byte(full)); err != nil {
 		t.Error(err)
 	}
 	_, err = Parse([]byte("[1," + full[1:]))
-	refused(t, err, KindLimit, fmt.Sprintf("$[%d]", maxValues-1), "at most 2097152 values")
+	refused(t, err, KindLimit, fmt.Sprintf("$[%d]", MaxValues-1), "at most 2097152 values")
 }
 
 func TestPlaces(t *testing.T) {
