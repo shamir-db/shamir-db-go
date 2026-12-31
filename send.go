@@ -240,6 +240,11 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	if l, err = c.exchange.Link(ctx); err != nil {
 		return fail(err)
 	}
+	// A confirmed request can ask the session for its identity. Do not do so once nobody
+	// waits for this request any more.
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
 	// The tags belong to the session of the link that the request goes over.
 	signed, err := request.Confirm(tagger(func() crypto.Secret { return l.Session().Identity() }))
 	if err != nil {

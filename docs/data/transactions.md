@@ -185,6 +185,32 @@ fmt.Println(len(after.Rows), "orders after the rollback")
 4 orders after the rollback
 ```
 
+## Errors from a transaction
+
+A `Decode` error from a transaction's `Result` or a copied `Row` reads the transaction's outcome
+when `Decode` runs; it is not frozen when the result or row is made. While the transaction is open
+or broken, and after a rollback or known abort, it is `NotApplied`. While commit is in progress, or
+after an indeterminate commit, it is `OutcomeUnknown`. After a known successful commit it is
+`Applied`. An administrative result takes effect immediately, so its decode errors are `Applied`
+regardless of the transaction. A missing result or alias has no transaction provenance and decodes
+as `OutcomeUnknown`.
+
+When a failed request mixes immediate administrative effects with transactional writes, its outcome
+can be `OutcomeUnknown`: the administrative effect may have happened even when the transaction's
+writes did not. A successful commit establishes `Applied` for the transaction's ordinary results.
+
+`Transact` rolls back when its callback returns an error, but returns that callback error unchanged;
+it does not copy an `Applied` error and mark it `NotApplied`. Errors that are not client errors are
+also left untouched. `Error.Restart` is actionable only for the exact proven conflict still owned
+by that transaction. If the callback returns a stale restart-marked error, `Transact` returns it
+with its wrapping kept and `Restart` cleared; it repeats only for a current conflict.
+
+A transaction that is driven by `Client.Do` has no `Tx` to follow it: what its batches write
+decodes as `OutcomeUnknown`, also after its commit.
+
+For `Client.Begin`, the result or row can be decoded after an explicit rollback. A conflict is
+checked before rollback and remains the only reason `TxRepeats` starts the callback again.
+
 ## What to know
 
 - A read in a transaction uses no index: `query.Snapshot` and `query.Serializable` look at every

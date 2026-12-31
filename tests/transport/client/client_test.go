@@ -66,7 +66,9 @@ func TestOpen(t *testing.T) {
 		t.Errorf("the pin of the error is %v", failure.ServerPin)
 	}
 	_, err = shamir.Open(patient(t), addr, password, shamir.WithPin(other))
-	wantError(t, "another server", err, shamir.ErrPinMismatch, shamir.NotApplied)
+	if failure := wantError(t, "another server", err, shamir.ErrPinMismatch, shamir.NotApplied); failure.ServerPin == nil || *failure.ServerPin != pin {
+		t.Errorf("the proved server pin is %v", failure.ServerPin)
+	}
 	_, err = shamir.Open(patient(t), addr, shamir.Password(peer.Account, "another one"), shamir.WithPin(pin))
 	wantError(t, "a wrong password", err, shamir.ErrLoginRefused, shamir.NotApplied)
 
@@ -414,6 +416,40 @@ func wantLast(t *testing.T, d *database, want ...string) {
 func cutNow(a *asked) (any, error) {
 	a.Cut()
 	return nil, errCut
+}
+
+func TestUnreadNameCancellation(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	l.batch = func(*asked) (any, error) {
+		return m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{row(someID, d.id("late"), "Ada")})), 2, []any{[]any{uint64(0)}}, 4, 5))), nil
+	}
+	reached, release := make(chan string, 1), make(chan struct{})
+	reads := 0
+	d.before = func(_ *asked, event string) error {
+		if event == "read main" {
+			reads++
+			if reads == 2 {
+				reached <- event
+				peer.Held(release)
+			}
+		}
+		return nil
+	}
+	client, _ := start(t, d)
+	ctx, cancel := context.WithCancel(patient(t))
+	failed := make(chan error, 1)
+	go func() {
+		_, err := shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+			_, err := tx.Run(ctx, users("name"))
+			return err
+		})
+		failed <- err
+	}()
+	peer.Soon(t, "reading a name from the transaction reply", reached)
+	cancel()
+	close(release)
+	wantError(t, "a canceled name read from a transaction reply", peer.Soon(t, "the canceled transaction", failed), shamir.ErrCanceled, shamir.NotApplied)
 }
 
 // The server has opened a transaction, and nobody has heard of it. It ends that by itself, and

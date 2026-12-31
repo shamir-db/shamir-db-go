@@ -31,16 +31,44 @@ so it may go into a log.
 
 | Code | Mostly means |
 |---|---|
-| `ErrInvalid` | the program has built a wrong request; nothing was sent |
+| `ErrInvalid` | the program built a wrong request, or a session exchange step was used out of order; nothing was sent |
+| `ErrClosed` | this program has closed the client |
+| `ErrCanceled` | the context has ended; `errors.Is` finds the error of the context too, and `ErrRateLimited` when the request was waiting because the program sends [more than 500 in a second](goroutines.md#many-at-once) |
+| `ErrConnection` | the server can not be reached, or the connection has broken; low-level closes, I/O failures and incomplete frames use this code too |
+| `ErrProtocol` | the server sent a protocol message the client does not understand, including an invalid wire layout, KDF parameters, session binding or request sequence |
+| `ErrDecode` | a result does not fit the Go type it is decoded into |
+| `ErrLoginRefused` | the password proof was judged wrong, or a key proof was refused (for example, an unknown or revoked key, or no session place). Further password calls stay refused until [the client gets another one](goroutines.md#when-the-login-is-refused) |
+| `ErrLoginSilent` | the connection ended before credentials were judged; retryable, but may also mean a permanent authority, version or binding mismatch, or a locked account |
+| `ErrLoginFull` | credentials were accepted but admission failed; mostly session capacity, though shutdown or account changes can also cause it; retryable without changing credentials |
+| `ErrServerBusy` | the server has too much to do at once; the same succeeds later |
+| `ErrInvalidPassword` | a new password does not meet the client's password rules |
+| `ErrInvalidUsername` | the account name is invalid before login |
+| `ErrEnvironment` | the local clock or pin store failed; on Unix the pin file must not be group/other-writable and must be owned by this user or root; its parent directory must be so owned and not group/other-writable unless sticky. On Windows, access lists are not checked: put the file where only its user can write |
+| `ErrSigner` | the local login-key signer failed |
+| `ErrFrameTooLarge` | a request of this program is larger than a frame; a server that sends such a frame is `ErrProtocol` |
+| `ErrChallengeExpired` | a signed short-lived challenge expired; retryable when the proof was late. Else the clock of this computer is wrong: set it right |
+| `ErrQueryVersionIncompatible` | client and server have no compatible query version |
+| `ErrPrimaryLoginRequired`, `ErrReconnectRefused` | a session ended or continuation was refused; reconnect refusal is retryable later |
+| `ErrIdentitySignature` | the server identity signature is invalid; treat this or `ErrPinMismatch` as a possible attack and investigate before trusting the server. `Error.ServerPin` is nil if no key was proved, but a later invalid receipt can retain an earlier proved pin |
+| `ErrServerAuthentication` | the server did not prove knowledge of the account authentication key; its identity pin is shown only when its separate identity signature was valid |
+| `ErrPinChanged` | another writer changed the saved pin before this client's update |
+| `ErrUnknownServer` | there is no pin of the server yet |
+| `ErrPinRotated` | the server has another key than that of the pin, which has signed the change; `TrustRotation` follows it |
+| `ErrPinMismatch` | a proved server key is not the configured pin or its signed rotation is not acceptable, or the store has another pin than `WithPin`; treat it or `ErrIdentitySignature` as a possible attack and investigate before trusting the server |
+| `ErrCertificate` | the TLS certificate of the server is not one of `WithRoots` |
 | `ErrValidation`, and codes such as `out_of_range` | a rule of the table refuses the record |
 | `ErrUniqueViolation` | another record has this value |
 | `ErrAccessDenied`, `ErrPermissionDenied` | the user has no right to it |
 | `ErrUnknownTable` | there is no such table, or the user may not know of it |
 | `ErrTransactionConflict`, `ErrVersionConflict` | somebody else was faster |
-| `ErrConnection` | the server can not be reached, or the connection has broken |
-| `ErrCanceled` | the context has ended; `errors.Is` finds the error of the context too, and `ErrRateLimited` when the request was waiting because the program sends [more than 500 in a second](goroutines.md#many-at-once) |
-| `ErrLoginRefused` | the password or the key is wrong, or the account is locked; with a password every further call says so too, until [the client gets another one](goroutines.md#when-the-login-is-refused) |
-| `ErrServerBusy` | the server has too much to do at once; the same succeeds later |
+
+A silent close before judgment is `ErrLoginSilent`; it is retryable, but it can also stand for a permanent
+authority, version or binding mismatch, or a locked account. A close after accepted credentials is
+`ErrLoginFull`, mostly because session capacity is full but possibly because of shutdown or an account
+change; it is retryable. A proof rejection is judged and remains `ErrLoginRefused`; a key proof
+rejection may be because all session places are full. Passwords refused after a proof stay blocked
+until credentials are replaced; key failures are not rate counted. A late proof can return retryable
+`ErrChallengeExpired`.
 
 ## What is in effect
 

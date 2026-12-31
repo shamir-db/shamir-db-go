@@ -52,11 +52,11 @@ type Change struct {
 func (c Change) content() (content, error) {
 	switch {
 	case c.Kind == ChangeDelete:
-		return content{}, errors.New("the record was removed: only its ID is left")
+		return content{outcome: Applied}, errors.New("the record was removed: only its ID is left")
 	case c.Fields == nil && c.Other != nil:
-		return content{value: c.Other}, nil
+		return content{value: c.Other, outcome: Applied}, nil
 	case c.Fields == nil:
-		return content{}, errors.New("the change has only the key of the record")
+		return content{outcome: Applied}, errors.New("the change has only the key of the record")
 	}
 	return Row{ID: c.ID, Fields: c.Fields}.content()
 }

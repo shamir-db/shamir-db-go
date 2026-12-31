@@ -89,7 +89,7 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 				return key, nil
 			}
 		}
-		return nil, aboutKeys(storesNothing(err))
+		return nil, aboutKeys(changesNothing(err))
 	}
 	// The pin of the server and the account are those of the session, never of the reply.
 	session := begun.link.Session()

@@ -21,7 +21,7 @@ type Kind uint8
 const (
 	// TLS is TCP with TLS 1.3.
 	TLS Kind = iota + 1
-	// Plain is TCP without TLS, on loopback only.
+	// Plain is TCP without TLS, only on literal loopback addresses.
 	Plain
 	// WebSocket is the native WebSocket endpoint, always over TLS 1.3: the
 	// server has no WebSocket without it.
@@ -52,6 +52,7 @@ type Endpoint struct {
 
 // New returns the endpoint of a host. An IPv6 address may have its brackets.
 func New(kind Kind, host string, port uint16) (Endpoint, error) {
+	plainDottedHost := kind == Plain && strings.HasSuffix(strings.TrimSuffix(host, "]"), ".")
 	switch kind {
 	case TLS, Plain, WebSocket, QUIC:
 	default:
@@ -64,9 +65,14 @@ func New(kind Kind, host string, port uint16) (Endpoint, error) {
 	if err != nil {
 		return Endpoint{}, err
 	}
-	// What a name stands for is seen only when it is dialled.
-	if ip, err := netip.ParseAddr(host); kind == Plain && err == nil && !ip.Unmap().IsLoopback() {
-		return Endpoint{}, bad("TCP without TLS is for loopback addresses only")
+	if kind == Plain {
+		if plainDottedHost {
+			return Endpoint{}, bad("TCP without TLS is for literal loopback addresses only")
+		}
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Unmap().IsLoopback() {
+			return Endpoint{}, bad("TCP without TLS is for literal loopback addresses only")
+		}
 	}
 	return Endpoint{kind: kind, host: host, port: port}, nil
 }
@@ -147,11 +153,12 @@ func canonicalHost(host string) (string, error) {
 		}
 		return ip.String(), nil
 	}
+	host = strings.TrimSuffix(host, ".")
 	if host == "" || len(host) > maxHostBytes {
 		return "", bad("the host is empty or too long")
 	}
 	last := ""
-	for label := range strings.SplitSeq(strings.TrimSuffix(host, "."), ".") {
+	for label := range strings.SplitSeq(host, ".") {
 		last = label
 		if label == "" || len(label) > maxLabelBytes || label[0] == '-' || label[len(label)-1] == '-' {
 			return "", bad("the host is not a name or an IP address")

@@ -108,10 +108,14 @@ type Tx struct {
 	left Outcome
 	// administers: an administrative operation of it may be in effect.
 	administers bool
+	// outcome is the state shared with results and rows that came from this transaction.
+	outcome *transactionOutcome
 	// conflict is the error after which all of it can be done again.
 	conflict *Error
 	// unwanted: Rollback was called while the commit was at work.
 	unwanted bool
+	// commits counts the calls of Commit that have not returned.
+	commits int
 	// begun is zero until the server has opened it, used is when the last request was over, and
 	// working counts those that are not.
 	begun, used time.Time
@@ -142,6 +146,8 @@ const (
 	whyRolledBack = "the transaction was rolled back before"
 	whyAborted    = "the transaction was not committed, and it is over"
 	whyUnanswered = "a batch of the transaction has no answer, so nobody knows what the transaction has written: " +
+		"only a rollback is left"
+	whyUnreadable = "a batch of the transaction has failed in a way that leaves unknown what it has written: " +
 		"only a rollback is left"
 	whyUnknown   = "the commit of the transaction has no answer: nobody knows whether it is in effect"
 	whyCommitted = "the transaction was committed before"
@@ -185,7 +191,7 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 	}
 	ctx, cancel := c.bounded(ctx, lowered)
 	defer cancel()
-	tx := &Tx{client: c, db: db, wait: settings.wait, turn: make(chan struct{}, 1)}
+	tx := &Tx{client: c, db: db, wait: settings.wait, turn: make(chan struct{}, 1), outcome: &transactionOutcome{}}
 	o := &opening{tx: tx}
 	for try := 0; ; {
 		o.missed, o.underWay = false, false
@@ -215,7 +221,7 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 		if !o.underWay {
 			tx.at.give(tx)
 		}
-		return nil, storesNothing(err)
+		return nil, changesNothing(err)
 	}
 }
 
@@ -338,6 +344,10 @@ func (tx *Tx) SnapshotVersion() uint64 { return tx.snapshot }
 // that it has begun, so one beside a Rollback may succeed; only Commit says that nothing of it is
 // in effect.
 func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) {
+	return tx.execute(ctx, batch, false)
+}
+
+func (tx *Tx) execute(ctx context.Context, batch query.Batch, requireResult bool) (*Results, error) {
 	lowered, err := tx.batch(batch)
 	if err != nil {
 		return nil, err
@@ -363,22 +373,49 @@ func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) 
 	tx.succeeded(effects)
 	reply := replyOf(got.reply, lowered, got.scope)
 	if reply.Results == nil {
-		return nil, &Error{Code: ErrProtocol, Message: "the reply is a " + reply.Kind + " and no batch", Outcome: Applied}
+		return nil, tx.protocolFailure("the reply is a "+reply.Kind+" and no batch", effects)
+	}
+	reply.Results.setTransactionOutcome(tx.outcome, effects)
+	if requireResult && reply.Results.Get(alone) == nil {
+		return nil, tx.protocolFailure("the server has left out the result of the operation", effects)
 	}
 	return reply.Results, nil
 }
 
 // Run runs one operation in the transaction. Decode makes Go values of the result.
 func (tx *Tx) Run(ctx context.Context, op query.Operation) (*Result, error) {
-	results, err := tx.Execute(ctx, query.NewBatch().Add(alone, op))
+	results, err := tx.execute(ctx, query.NewBatch().Add(alone, op), true)
 	if err != nil {
 		return nil, err
 	}
-	result := results.Get(alone)
-	if result == nil {
-		return nil, &Error{Code: ErrProtocol, Message: "the server has left out the result of the operation", Outcome: Applied}
+	return results.Get(alone), nil
+}
+
+func (tx *Tx) protocolFailure(message string, effects outcome.Effects) *Error {
+	failure := &Error{Code: ErrProtocol, Message: message, Outcome: OutcomeUnknown}
+	tx.protocolAfterExecution(failure, effects)
+	return failure
+}
+
+func (tx *Tx) protocolAfterExecution(failure *Error, effects outcome.Effects) {
+	tx.mu.Lock()
+	defer tx.mu.Unlock()
+	switch {
+	case effects.Writes() && effects.Administers():
+		failure.Outcome = OutcomeUnknown
+	case effects.Administers():
+		failure.Outcome = Applied
+	default:
+		failure.Outcome = NotApplied
 	}
-	return result, nil
+	if effects.Administers() {
+		tx.administers = true
+		tx.conflict = nil
+	}
+	if tx.state != txOver && !effects.ReadsOnly() {
+		tx.state, tx.why = txBroken, whyUnreadable
+		tx.publish(NotApplied)
+	}
 }
 
 // ofTheWhole are members of a batch that the server refuses or ignores in an open transaction,
@@ -432,7 +469,32 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 	if err != nil {
 		return nil, err
 	}
+	tx.mu.Lock()
+	tx.commits++
+	tx.mu.Unlock()
+	defer func() {
+		tx.mu.Lock()
+		tx.commits--
+		tx.mu.Unlock()
+	}()
 	if err := tx.enter(ctx); err != nil {
+		var failure *Error
+		if errors.As(err, &failure) {
+			tx.mu.Lock()
+			tx.look()
+			switch tx.state {
+			case txOpen:
+				// Another Commit is waiting, and may still put it into effect.
+				if tx.commits > 1 {
+					failure.Outcome = OutcomeUnknown
+				}
+			case txCommitting:
+				failure.Outcome = OutcomeUnknown
+			case txOver:
+				failure.Outcome = tx.left
+			}
+			tx.mu.Unlock()
+		}
 		return nil, err
 	}
 	defer tx.leave()
@@ -526,7 +588,10 @@ func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
 		}
 		confirmed = true
 	case isRefusal && isStillOpen(failure):
-		tx.state, tx.why = txBroken, "the server has refused to commit the transaction ("+string(failure.Code)+"): only a rollback is left"
+		if tx.state != txOver {
+			tx.state, tx.why = txBroken, "the server has refused to commit the transaction ("+string(failure.Code)+"): only a rollback is left"
+			tx.publish(NotApplied)
+		}
 	case isRefusal, failure.Outcome == Applied:
 		tx.finish(failure.Outcome, map[Outcome]string{NotApplied: whyAborted, Applied: whyCommitted, OutcomeUnknown: whyUnknown}[failure.Outcome])
 		confirmed = true
@@ -537,6 +602,7 @@ func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
 	default:
 		// It was not sent.
 		tx.state = txOpen
+		tx.publish(NotApplied)
 		tx.lookAfter(failure)
 	}
 	tx.judge(failure)
@@ -585,7 +651,7 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		tx.passOn()
 	}
 	failure.Retryable = false
-	return storesNothing(err)
+	return changesNothing(err)
 }
 
 // rollback is the request that ends the transaction. Its members were checked by the one that
@@ -632,6 +698,11 @@ func (tx *Tx) start(state txState) *Error {
 		return failure
 	}
 	tx.state = state
+	if state == txCommitting {
+		tx.publish(OutcomeUnknown)
+	} else {
+		tx.publish(NotApplied)
+	}
 	tx.working++
 	return nil
 }
@@ -655,7 +726,19 @@ func (tx *Tx) lookAfter(failure *Error) {
 	}
 }
 
-func (tx *Tx) finish(left Outcome, why string) { tx.state, tx.left, tx.why = txOver, left, why }
+func (tx *Tx) finish(left Outcome, why string) {
+	tx.state, tx.left, tx.why = txOver, left, why
+	if left == Applied || left == OutcomeUnknown {
+		tx.conflict = nil
+	}
+	tx.publish(left)
+}
+
+func (tx *Tx) publish(left Outcome) {
+	if tx.outcome != nil {
+		tx.outcome.store(left)
+	}
+}
 
 // reason is why the transaction is over, and what is left of it.
 func (tx *Tx) reason() string {
@@ -681,7 +764,7 @@ func (tx *Tx) judge(failure *Error) {
 		failure.Message += "; the administrative operations of the transaction are in effect all the same"
 		return
 	}
-	failure.Restart, tx.conflict = true, failure
+	tx.conflict, failure.Restart, failure.restartTx = failure, true, tx
 }
 
 // expires is how long the transaction can live on the server when nobody uses it any more. When
@@ -743,7 +826,10 @@ func (tx *Tx) succeeded(effects outcome.Effects) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	tx.done()
-	tx.administers = tx.administers || effects.Administers()
+	if effects.Administers() {
+		tx.administers = true
+		tx.conflict = nil
+	}
 }
 
 // failed reads the error of a batch.
@@ -764,11 +850,23 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	tx.done()
-	if effects.Administers() && failure.Outcome != NotApplied {
+	requestAdministers := effects.Administers() && failure.Outcome != NotApplied
+	wasNotApplied := failure.Outcome == NotApplied
+	isApplied := failure.Outcome == Applied
+	if requestAdministers {
 		tx.administers = true
+		tx.conflict = nil
 	}
 	isRefusal := failure.Fault != nil
 	isUnknown := !isRefusal && failure.Outcome == OutcomeUnknown
+	if effects.Administers() && effects.Writes() && failure.Outcome != NotApplied {
+		failure.Outcome = OutcomeUnknown
+		isUnknown = true
+	}
+	isProtocol := failure.Code == ErrProtocol
+	if !effects.Administers() && failure.Outcome == Applied {
+		failure.Outcome = NotApplied
+	}
 	if isUnknown && !effects.Administers() {
 		// The transaction is never committed then.
 		failure.Outcome = NotApplied
@@ -787,8 +885,12 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 		failure.Message, confirmed = tx.reason(), true
 	case isOver(tx.link):
 		tx.lookAfter(failure)
-	case isUnknown:
-		tx.state, tx.why = txBroken, whyUnanswered
+	case isUnknown || isApplied && !effects.ReadsOnly() || isProtocol && !wasNotApplied && !effects.ReadsOnly():
+		tx.state, tx.why = txBroken, whyUnreadable
+		if !isRefusal && !isProtocol {
+			tx.why = whyUnanswered
+		}
+		tx.publish(NotApplied)
 	}
 	tx.judge(failure)
 	return confirmed
@@ -821,21 +923,56 @@ func Transact(ctx context.Context, c *Client, db string, fn func(ctx context.Con
 	}
 }
 
+func (tx *Tx) restartResult(err error) (again bool, result error) {
+	var failure *Error
+	if !errors.As(err, &failure) {
+		return false, err
+	}
+	tx.mu.Lock()
+	// Any conflict that still counts allows it: the batches of a transaction can meet several.
+	again = failure.restartTx == tx && tx.conflict != nil && failure.Restart
+	tx.mu.Unlock()
+	if failure.Restart && failure.restartTx == tx && !again {
+		stale := *failure
+		stale.Restart, stale.restartTx = false, nil
+		if err == error(failure) {
+			return false, &stale
+		}
+		return false, &withoutRestart{err, &stale}
+	}
+	return again, err
+}
+
+// withoutRestart is an error around a conflict that no longer allows a repetition. errors.Is
+// sees all that was wrapped around it, and errors.As the conflict without Restart.
+type withoutRestart struct {
+	error
+	failure *Error
+}
+
+func (e *withoutRestart) Unwrap() error { return e.error }
+
+// As gives the copy of the conflict.
+func (e *withoutRestart) As(target any) bool {
+	failure, ok := target.(**Error)
+	if ok {
+		*failure = e.failure
+	}
+	return ok
+}
+
 func (c *Client) transact(ctx context.Context, db string, fn func(ctx context.Context, tx *Tx) error, settings txSettings) (done *Transaction, again bool, err error) {
 	tx, err := c.begin(ctx, db, settings)
 	if err != nil {
 		return nil, false, err
 	}
 	// Also when fn panics. After a commit it does nothing.
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		_ = tx.Rollback(ctx)
+	}()
 	if err = fn(ctx, tx); err == nil {
 		done, err = tx.Commit(ctx)
 	}
-	var failure *Error
-	if errors.As(err, &failure) {
-		tx.mu.Lock()
-		again = failure == tx.conflict
-		tx.mu.Unlock()
-	}
+	again, err = tx.restartResult(err)
 	return done, again, err
 }

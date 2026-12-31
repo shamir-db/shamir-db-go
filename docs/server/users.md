@@ -210,9 +210,14 @@ password only the user himself changes.
 
 ## The pin of the server
 
-The pin is SHA-256 of the public key of the server. At every login the server proves that it has
-that key, so somebody in its place is found out; and the password itself is never sent. A
-certificate is not looked at, unless `shamir.WithRoots` asks for it.
+The pin is SHA-256 of the public key of the server. At every login the server proves possession of
+that key, and the password itself is never sent. A certificate is not looked at, unless
+`shamir.WithRoots` asks for it. A pin proves identity but does not encrypt `plain=1`: a live relay
+can read or change traffic. On a shared host use TLS, or a local socket in a directory only the
+server's user can write.
+
+A DNS name may end in a dot, for example `db.example.com.`; the client removes that final dot.
+A running client remembers a key it has proved even if its pin-store entry is lost.
 
 | Give the pin by | When |
 |---|---|

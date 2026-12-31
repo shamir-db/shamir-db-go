@@ -27,7 +27,8 @@
   `Run`, `Fetch`, `Do` and `DoNamed` for requests, `Close`. It learns the ids of field names
   by itself, puts the tags into confirmed operations, opens another connection when one
   breaks, and asks a silent server for a sign of life. `TrustNewServer` needs a store that
-  keeps the pin, and `WithPin` beside a store fills an empty one.
+  keeps the pin, and `WithPin` beside a store fills an empty one. A proved pin stays remembered
+  by the running client if its store entry is lost.
 - Results with rows as Go maps, `Decode` into structs with the tag `shamir`, and package
   `receipt` with types for the answers of administrative operations. Members of a newer
   server are named in `Reply.Unread`.
@@ -41,6 +42,11 @@
 - Transactions of several requests: `Client.Begin` with `Tx.Execute`, `Run`, `Commit` and
   `Rollback`, and `shamir.Transact`, which can do all of it again after a proven conflict
   (`TxRepeats`). `Error.Restart` marks such a conflict.
+- Results and copied rows keep the live transaction outcome through decoding, even after the
+  transaction ends. A cut during password proof leaves the login outcome ambiguous, and a late
+  proof can expire. Login errors distinguish refused, silent and full logins; plain connections
+  require literal loopback IP addresses, and confirmed operations use the session of the link that
+  sends them.
 - `Client.Cursor` with an iterator over the rows, and `shamir.Rows` for rows of a type.
 - `Client.ChangesSince`, an iterator over the commits in the journal of a repository, with the
   position to go on from. A journal that does not go back so far is `ErrJournalGap`, and
@@ -133,6 +139,7 @@
   the batch has run.
 
 ### Fixed
+- `WithPin` stays bound to the expected key across links; a changed pin store is an identity mismatch, not an environment error or retry. Pins do not stop a live relay on plain connections.
 - When the server refuses the opening of a transaction, its commit or its rollback after the caller
   has gone, or fails over it, the next `Client.Begin` goes on. It waited in vain for the end of a
   transaction that nobody had, after an opening until the connection ended.
