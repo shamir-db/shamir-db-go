@@ -15,6 +15,11 @@ import (
 type Relay struct {
 	Endpoint address.Endpoint
 
+	// losing says that what the server sends gets lost, and lost counts those datagrams that
+	// are full, so that there are data in them.
+	losing atomic.Bool
+	lost   atomic.Int64
+
 	front *net.UDPConn
 	work  sync.WaitGroup
 
@@ -67,6 +72,15 @@ func (r *Relay) Cut() {
 	}
 }
 
+// Lose lets everything that the server sends get lost, until it is told to stop with that.
+func (r *Relay) Lose(isLosing bool) { r.losing.Store(isLosing) }
+
+// Lost is how many datagrams with data of the server have got lost.
+func (r *Relay) Lost() int64 { return r.lost.Load() }
+
+// full is the size of a datagram that has more in it than acknowledgements.
+const full = 1000
+
 // forth passes what the clients send. A datagram that can not be passed is lost.
 func (r *Relay) forth(server *net.UDPAddr) {
 	datagram := make([]byte, 64<<10)
@@ -103,7 +117,13 @@ func (r *Relay) way(client netip.AddrPort, server *net.UDPAddr) *flow {
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			if err == nil && !f.isCut.Load() {
+			switch {
+			case err != nil || f.isCut.Load():
+			case r.losing.Load():
+				if size >= full {
+					r.lost.Add(1)
+				}
+			default:
 				_, _ = r.front.WriteToUDPAddrPort(datagram[:size], client)
 			}
 		}

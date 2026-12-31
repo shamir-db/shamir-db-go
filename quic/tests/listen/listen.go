@@ -1,6 +1,7 @@
 // Package listen has the server's side of QUIC for the server within a test, which package peer
 // of the main module has. It keeps to the crate shamir-transport-quic of the server: one stream
-// of the client, no other streams, no tickets, and a Retry for every address.
+// of the client, no other streams, no tickets, a Retry for every address, and the order in
+// which a connection ends.
 package listen
 
 import (
@@ -14,14 +15,18 @@ import (
 	"time"
 
 	quicgo "github.com/quic-go/quic-go"
+	"github.com/quic-go/quic-go/qlogwriter"
 
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
-// CodeCut is what Cut closes with. It is no code of the protocol, so for the client the
-// connection broke.
-const CodeCut quicgo.ApplicationErrorCode = 7
+// Codes of a close. CodeCut is no code of the protocol, so for the client the connection broke.
+const (
+	CodeNormal   quicgo.ApplicationErrorCode = 0
+	CodeShutdown quicgo.ApplicationErrorCode = 1
+	CodeCut      quicgo.ApplicationErrorCode = 7
+)
 
 // Options change the listener.
 type Options struct {
@@ -30,6 +35,8 @@ type Options struct {
 	// Write, if it is set, is asked before the write number n of a connection, from 0. When it
 	// says no, it has ended the connection.
 	Write func(c *Conn, n int) bool
+	// Wrote, if it is set, is told after it.
+	Wrote func(c *Conn, n int)
 }
 
 // QUIC opens a listener on the IPv4 loopback address that is closed with the test.
@@ -39,7 +46,12 @@ func QUIC(t testing.TB, o Options) *peer.Listener {
 	if err != nil {
 		t.Fatal(err)
 	}
-	transport := &quicgo.Transport{Conn: socket, VerifySourceAddress: func(net.Addr) bool { return true }}
+	l := &listener{options: o, transport: &quicgo.Transport{
+		Conn: socket, VerifySourceAddress: func(net.Addr) bool { return true },
+		ConnContext: func(ctx context.Context, _ *quicgo.ClientInfo) (context.Context, error) {
+			return context.WithValue(ctx, acksKey{}, newAcks()), nil
+		},
+	}}
 	config := &tls.Config{
 		Certificates: []tls.Certificate{peer.Certificate(t)}, MinVersion: tls.VersionTLS13,
 		NextProtos: []string{"shamir/1"}, SessionTicketsDisabled: true,
@@ -47,22 +59,25 @@ func QUIC(t testing.TB, o Options) *peer.Listener {
 	if o.TLS != nil {
 		o.TLS(config)
 	}
-	inner, err := transport.Listen(config, &quicgo.Config{
+	l.inner, err = l.transport.Listen(config, &quicgo.Config{
 		Versions: []quicgo.Version{quicgo.Version1}, MaxIdleTimeout: 30 * time.Second, KeepAlivePeriod: 10 * time.Second,
 		InitialStreamReceiveWindow: 2 << 20, MaxStreamReceiveWindow: 2 << 20,
 		InitialConnectionReceiveWindow: 64 << 10, MaxConnectionReceiveWindow: 2 << 20,
 		MaxIncomingStreams: 1, MaxIncomingUniStreams: -1,
+		Tracer: func(ctx context.Context, _ bool, _ quicgo.ConnectionID) qlogwriter.Trace {
+			acks, _ := ctx.Value(acksKey{}).(*acks)
+			return acks
+		},
 	})
 	if err != nil {
 		_ = socket.Close()
 		t.Fatal(err)
 	}
-	l := &listener{inner: inner, options: o}
 	l.ctx, l.cancel = context.WithCancel(context.Background())
 	// After everything else of the test: this ends the connections that are left.
 	t.Cleanup(func() {
 		_ = l.Close()
-		_ = transport.Close()
+		_ = l.transport.Close()
 		_ = socket.Close()
 		l.leaving.Wait()
 	})
@@ -73,12 +88,16 @@ func QUIC(t testing.TB, o Options) *peer.Listener {
 	return peer.On(t, endpoint, l)
 }
 
+// acksKey is where the context of a connection has its acks.
+type acksKey struct{}
+
 type listener struct {
-	inner   *quicgo.Listener
-	options Options
-	ctx     context.Context
-	cancel  context.CancelFunc
-	// leaving are the connections that wait for their client to go.
+	inner     *quicgo.Listener
+	transport *quicgo.Transport
+	options   Options
+	ctx       context.Context
+	cancel    context.CancelFunc
+	// leaving are the connections that wait for their client to have everything.
 	leaving sync.WaitGroup
 }
 
@@ -87,7 +106,8 @@ func (l *listener) Accept() (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Conn{QUIC: conn, listener: l}, nil
+	acks, _ := conn.Context().Value(acksKey{}).(*acks)
+	return &Conn{QUIC: conn, listener: l, acks: acks}, nil
 }
 
 func (l *listener) Close() error {
@@ -101,7 +121,10 @@ func (l *listener) Addr() net.Addr { return l.inner.Addr() }
 type Conn struct {
 	QUIC     *quicgo.Conn
 	listener *listener
+	acks     *acks
 	writes   atomic.Int32
+	written  atomic.Int64
+	leaving  sync.Once
 
 	mu     sync.Mutex
 	stream *quicgo.Stream
@@ -129,24 +152,47 @@ func (c *Conn) Read(p []byte) (int, error) {
 }
 
 func (c *Conn) Write(p []byte) (int, error) {
-	stream, err := c.Stream()
-	if err != nil {
-		return 0, err
-	}
 	number := int(c.writes.Add(1)) - 1
 	if ask := c.listener.options.Write; ask != nil && !ask(c, number) {
 		return 0, errors.New("the test has ended the connection")
 	}
-	return stream.Write(p)
+	size, err := c.Send(p)
+	if told := c.listener.options.Wrote; told != nil && err == nil {
+		told(c, number)
+	}
+	return size, err
 }
+
+// Send writes without asking the options.
+func (c *Conn) Send(p []byte) (int, error) {
+	stream, err := c.Stream()
+	if err != nil {
+		return 0, err
+	}
+	size, err := stream.Write(p)
+	c.written.Add(int64(size))
+	return size, err
+}
+
+// Settle waits until the client has all that was written. A connection that is closed before
+// takes with it what has not left yet.
+func (c *Conn) Settle() { c.acks.wait(c.written.Load(), c.QUIC.Context().Done()) }
 
 // ConnectionState is the TLS state of the connection.
 func (c *Conn) ConnectionState() tls.ConnectionState { return c.QUIC.ConnectionState().TLS }
 
-// Close ends the stream, as the real server does it, and leaves the rest to the client. The
-// real server closes the connection when the client has acknowledged everything, which this
-// library does not tell.
+// Close ends the connection as the real server does it after a session or a refused login.
 func (c *Conn) Close() error {
+	c.leaving.Do(func() { c.leave(CodeNormal) })
+	return nil
+}
+
+// Stop ends it as a server that is told to stop. A Close after that changes nothing.
+func (c *Conn) Stop() { c.leaving.Do(func() { c.leave(CodeShutdown) }) }
+
+// leave ends the stream and reads no further. The connection is closed when the client has
+// everything, also the end of the stream.
+func (c *Conn) leave(code quicgo.ApplicationErrorCode) {
 	var stream *quicgo.Stream
 	// Somebody may be waiting for the stream.
 	if c.mu.TryLock() {
@@ -154,13 +200,15 @@ func (c *Conn) Close() error {
 		c.mu.Unlock()
 	}
 	if stream == nil {
-		return c.QUIC.CloseWithError(0, "")
+		_ = c.QUIC.CloseWithError(code, "")
+		return
 	}
-	err := stream.Close()
+	_ = stream.Close()
+	stream.CancelRead(0)
 	c.listener.leaving.Go(func() {
-		<-c.QUIC.Context().Done()
+		c.acks.wait(c.written.Load()+1, c.QUIC.Context().Done())
+		_ = c.QUIC.CloseWithError(code, "")
 	})
-	return err
 }
 
 // Cut ends the connection without a word that the client takes for an end.

@@ -3,6 +3,7 @@ package channel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -77,14 +78,17 @@ func (s *stream) Close(farewell time.Duration) {
 	})
 }
 
-// foreign is the stream of a QUIC connection. An end that the server or the path has
-// brought is net.ErrClosed for the library: that is hidden, because the link takes it for
-// a connection that somebody has closed on this side.
+// foreign is the stream of a QUIC connection. A write that fails with net.ErrClosed says to
+// the login and to the link that the reader knows why. That is so for io.EOF of a QUICConn.
+// Everything else that the libraries call net.ErrClosed is hidden: the reader may not know it.
 type foreign struct{ QUICConn }
 
 func (f foreign) Write(p []byte) (int, error) {
 	n, err := f.QUICConn.Write(p)
-	if errors.Is(err, net.ErrClosed) {
+	switch {
+	case errors.Is(err, io.EOF):
+		err = fmt.Errorf("the connection has ended: %w", net.ErrClosed)
+	case errors.Is(err, net.ErrClosed):
 		err = gone{err}
 	}
 	return n, err

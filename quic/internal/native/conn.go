@@ -2,8 +2,10 @@ package native
 
 import (
 	"cmp"
+	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -29,30 +31,66 @@ type conn struct {
 
 func newConn(socket *net.UDPConn, l Limits) *conn {
 	return &conn{
-		socket: socket, transport: &quicgo.Transport{Conn: socket}, tail: newTail(), shutdown: cmp.Or(l.Shutdown, shutdownWait),
+		socket: socket, transport: &quicgo.Transport{Conn: socket}, tail: newTail(l.Held), shutdown: cmp.Or(l.Shutdown, shutdownWait),
 	}
 }
 
 func (c *conn) Read(p []byte) (int, error) {
 	n, err := c.stream.Read(p)
 	c.tail.took(n, err)
-	if err != nil && isOrderly(err) {
-		err = io.EOF
+	if n > 0 || err == nil {
+		// The library gives the error again.
+		return n, nil
 	}
-	return n, err
+	return 0, c.meaning(err)
 }
 
-// isOrderly reports that the server has closed the connection as it should. A packet that says
-// so is encrypted: nobody else can send it.
-func isOrderly(err error) bool {
+// meaning says what an end of the reading was: io.EOF for one that the server has meant for
+// this client, and another error for everything else, also for a server that stops.
+func (c *conn) meaning(err error) error {
+	isEnd := errors.Is(err, io.EOF)
+	if isEnd {
+		// The server ends its stream in both cases, and closes the connection when that was
+		// acknowledged. Only the code of the close says which it was.
+		limit := time.NewTimer(closeWait)
+		defer limit.Stop()
+		select {
+		case <-c.quic.Context().Done():
+			err = context.Cause(c.quic.Context())
+		case <-c.tail.over:
+		case <-limit.C:
+		}
+	}
 	var closed *quicgo.ApplicationError
-	return errors.As(err, &closed) && closed.Remote && (closed.ErrorCode == codeNormal || closed.ErrorCode == codeShutdown)
+	isClosed := errors.As(err, &closed) && closed.Remote
+	switch {
+	case isClosed && closed.ErrorCode == codeShutdown:
+		return fmt.Errorf("the server is stopping: %w", err)
+	case isEnd:
+		return io.EOF
+	case isClosed && closed.ErrorCode == codeNormal:
+		if !c.tail.sawClose() {
+			return fmt.Errorf("this version of quic-go may have lost what the server has sent last: %w", err)
+		}
+		return io.EOF
+	}
+	return err
 }
 
+// Write leaves it to Read to say what an end was. A server that ends a connection reads no
+// further and says so at once, while its last replies are still on their way.
 func (c *conn) Write(p []byte) (int, error) {
 	c.writing.Lock()
 	defer c.writing.Unlock()
-	return c.stream.Write(p)
+	n, err := c.stream.Write(p)
+	if err != nil {
+		select {
+		case <-c.tail.over:
+		default:
+			err = io.EOF
+		}
+	}
+	return n, err
 }
 
 func (c *conn) ConnectionState() tls.ConnectionState { return c.quic.ConnectionState().TLS }
@@ -79,9 +117,20 @@ func (c *conn) Abort() {
 	c.ending.Do(func() {
 		close(c.tail.over)
 		if c.quic != nil {
+			isFirst := c.quic.Context().Err() == nil
 			_ = c.quic.CloseWithError(codeNormal, "")
+			if isFirst {
+				c.linger()
+			}
 		}
 		_ = c.transport.Close()
 		_ = c.socket.Close()
 	})
+}
+
+// linger keeps the socket for as long as packets take that are on their way here. The library
+// answers them with the close again, in case the first one was lost: else the server would hold
+// the connection for its whole idle time.
+func (c *conn) linger() {
+	time.Sleep(min(2*c.quic.ConnectionStats().SmoothedRTT+5*time.Millisecond, maxLinger))
 }

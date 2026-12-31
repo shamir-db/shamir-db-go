@@ -12,6 +12,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"reflect"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -96,6 +97,11 @@ func Open(ctx context.Context, e address.Endpoint, o Options) (Channel, error) {
 	}
 	if ctx.Err() != nil {
 		return nil, fault.Wrap(fault.Local, fault.CodeCanceled, step, "nobody waits for the connection", ctx.Err())
+	}
+	var known *fault.Error
+	if errors.As(err, &known) && known.Kind != fault.Transport && !errors.Is(err, context.DeadlineExceeded) {
+		// A server has answered. That another address of its name was silent changes nothing.
+		return nil, err
 	}
 	if within.Err() != nil {
 		detail := "the server did not answer in time"
@@ -197,7 +203,7 @@ func overQUIC(ctx context.Context, e address.Endpoint, o Options) (Channel, erro
 	if err != nil {
 		return nil, failed(err)
 	}
-	if conn == nil {
+	if held := reflect.ValueOf(conn); !held.IsValid() || held.Kind() == reflect.Pointer && held.IsNil() {
 		return nil, fault.New(fault.Local, fault.CodeInput, step, "the dialer of QUIC gave neither a connection nor an error")
 	}
 	state := conn.ConnectionState()

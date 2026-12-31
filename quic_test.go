@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	endpoint "github.com/shamir-db/shamir-db-go/internal/transport/address"
@@ -79,12 +80,19 @@ func quicServer(t *testing.T) (server *peer.Server, addr string, key shamir.Cred
 	return server, l.Endpoint.String(), shamir.Key(peer.Account, peer.KeyID, server.Signer()), shamir.WithPin(shamir.Pin(server.Pin()))
 }
 
+// nothing is what a dialer gives by mistake: a pointer that is nil, in an interface that is not.
+type nothing struct{ shamir.QUICConn }
+
 func TestQUICNeedsItsModule(t *testing.T) {
 	_, addr, key, pin := quicServer(t)
 	for name, option := range map[string]shamir.Option{
 		"no dialer":                pin,
 		"a dialer that is nil":     shamir.WithQUIC(nil),
 		"a dialer without a reply": shamir.WithQUIC(func(context.Context, string, *tls.Config) (shamir.QUICConn, error) { return nil, nil }),
+		"a dialer that gives nil": shamir.WithQUIC(func(context.Context, string, *tls.Config) (shamir.QUICConn, error) {
+			var conn *nothing
+			return conn, nil
+		}),
 	} {
 		_, err := shamir.Open(inTime(t), addr, key, option)
 		failure := wantCode(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
@@ -148,7 +156,15 @@ func TestWhatADialerCanNotLeaveOut(t *testing.T) {
 		}
 	}
 	memory := tls.NewLRUClientSessionCache(1)
-	remembering := dialer(&aborted, func(config *tls.Config) { config.ClientSessionCache = memory })
+	var isResumed atomic.Bool
+	remembering := func(ctx context.Context, address string, config *tls.Config) (shamir.QUICConn, error) {
+		config.ClientSessionCache = memory
+		conn, err := plain(ctx, address, config)
+		if err == nil {
+			isResumed.Store(conn.ConnectionState().DidResume)
+		}
+		return conn, err
+	}
 	first, err := shamir.Open(inTime(t), addr, key, pin, shamir.WithQUIC(remembering))
 	if err != nil {
 		t.Fatal(err)
@@ -188,6 +204,9 @@ func TestWhatADialerCanNotLeaveOut(t *testing.T) {
 			t.Errorf("%s: the connection was left open", name)
 		}
 	}
+	if !isResumed.Load() {
+		t.Error("no connection has continued an earlier session of TLS, so nothing was tried with one")
+	}
 	events := server.Events()
 	if count := len(slices.DeleteFunc(events, func(event string) bool { return event != "key" })); count != 1 {
 		t.Errorf("%d logins went through, want the first one only", count)
@@ -221,6 +240,21 @@ func TestErrorsOfADialer(t *testing.T) {
 		if !errors.Is(err, test.err) || failure.Retryable != (test.code == shamir.ErrConnection) {
 			t.Errorf("%s: %+v", name, failure)
 		}
+	}
+}
+
+// One address of a name has answered and is not the right server, another one says nothing. That
+// the time is over then changes nothing of the answer.
+func TestARefusalAtTheEndOfTheTime(t *testing.T) {
+	_, addr, key, pin := quicServer(t)
+	refusal := &tls.CertificateVerificationError{Err: errors.New("unknown")}
+	_, err := shamir.Open(inTime(t), addr, key, pin, shamir.WithLimits(shamir.Limits{Connect: 20 * time.Millisecond}), shamir.WithQUIC(
+		func(ctx context.Context, _ string, _ *tls.Config) (shamir.QUICConn, error) {
+			<-ctx.Done()
+			return nil, refusal
+		}))
+	if failure := wantCode(t, "a refusal", err, shamir.ErrCertificate, shamir.NotApplied); failure.Retryable {
+		t.Errorf("another try is of no use: %+v", failure)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/quic/internal/native"
 	"github.com/shamir-db/shamir-db-go/quic/tests/listen"
+	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -46,7 +47,7 @@ func settings(e address.Endpoint, l native.Limits) link.Config {
 }
 
 func withPassword() link.Password {
-	return link.Password{Account: superuser, Secret: crypto.NewSecret([]byte(adminPassword))}
+	return link.Password{Account: server.Superuser, Secret: crypto.NewSecret([]byte(server.Password))}
 }
 
 func mustOpen(t *testing.T, c link.Config, with link.Credentials) *link.Link {
@@ -122,7 +123,7 @@ func logOut(t *testing.T, l *link.Link) {
 // TestKeyLogin enrols a key over QUIC, which the server allows over its native profile, and
 // logs in with it.
 func TestKeyLogin(t *testing.T) {
-	c := settings(theServer(t).native, native.Limits{})
+	c := settings(server.Shared(t).QUIC, native.Limits{})
 	key, err := credential.GenerateEd25519(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +141,7 @@ func TestKeyLogin(t *testing.T) {
 	id := member[string](t, member[msgpack.Map](t, mustAsk(t, l, body, err, replyKeyAdded), 0), 0)
 	logOut(t, l)
 
-	l = mustOpen(t, c, link.Key{Account: superuser, ID: id, Signer: key})
+	l = mustOpen(t, c, link.Key{Account: server.Superuser, ID: id, Signer: key})
 	mustPing(t, l)
 	// The session goes on over another connection.
 	state, err := l.Session().ResumeState()
@@ -158,7 +159,7 @@ func TestKeyLogin(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = link.Open(patient(t), c, link.Key{Account: superuser, ID: id, Signer: other}); !errors.Is(err, fault.ErrLoginRefused) {
+	if _, err = link.Open(patient(t), c, link.Key{Account: server.Superuser, ID: id, Signer: other}); !errors.Is(err, fault.ErrLoginRefused) {
 		t.Errorf("another key: %v", err)
 	}
 }
@@ -166,7 +167,7 @@ func TestKeyLogin(t *testing.T) {
 // TestReconnectAfterACut silences the way to the server. The client notices it by itself, opens
 // another connection and goes on with its session.
 func TestReconnectAfterACut(t *testing.T) {
-	relay := listen.NewRelay(t, theServer(t).native)
+	relay := listen.NewRelay(t, server.Shared(t).QUIC)
 	soon := native.Limits{Idle: 3 * time.Second, KeepAlive: 500 * time.Millisecond}
 	k, err := keeper.New(keeper.Config{Link: settings(relay.Endpoint, soon), Credentials: withPassword()})
 	if err != nil {
@@ -193,7 +194,7 @@ func TestReconnectAfterACut(t *testing.T) {
 // TestRevokedSession ends a session from another one of the same account. The server closes the
 // connection behind its last word.
 func TestRevokedSession(t *testing.T) {
-	c := settings(theServer(t).native, native.Limits{})
+	c := settings(server.Shared(t).QUIC, native.Limits{})
 	l, other := mustOpen(t, c, withPassword()), mustOpen(t, c, withPassword())
 	mustPing(t, l)
 	mustRequest(t, other, `{"op": "logout", "other_sessions": true}`, replySessionsEnded)

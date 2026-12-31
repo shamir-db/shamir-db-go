@@ -20,14 +20,22 @@ const (
 	shutdownWait  = 2 * time.Second
 )
 
+// Bounds of this side alone.
+const (
+	// stagger is the time between the tries of two addresses of one name (RFC 8305, 5).
+	stagger = 250 * time.Millisecond
+	// closeWait is how long the close of a server may come after the end of its stream. It
+	// takes one round trip.
+	closeWait = time.Second
+	// maxLinger bounds what Abort waits for the last packets.
+	maxLinger = 100 * time.Millisecond
+)
+
 // Codes with which a side closes in an orderly way.
 const (
 	codeNormal   quicgo.ApplicationErrorCode = 0
 	codeShutdown quicgo.ApplicationErrorCode = 1
 )
-
-// stagger is the time between the tries of two addresses of one name (RFC 8305, 5).
-const stagger = 250 * time.Millisecond
 
 // Limits are what tests change. The zero value of each is the one of the protocol.
 type Limits struct {
@@ -35,10 +43,15 @@ type Limits struct {
 	Idle, KeepAlive time.Duration
 	// Shutdown is how long Close waits for the server.
 	Shutdown time.Duration
+	// Held hears that the server has closed the connection, before anything of it is given up.
+	Held func()
+	// Deaf: the library says nothing of a close before it gives up what is not read, as another
+	// version of it may do.
+	Deaf bool
 }
 
 func (l Limits) config(trace qlogwriter.Trace) *quicgo.Config {
-	return &quicgo.Config{
+	config := &quicgo.Config{
 		Versions: []quicgo.Version{quicgo.Version1},
 		// The opening is bounded by its context.
 		HandshakeIdleTimeout: idle,
@@ -49,7 +62,9 @@ func (l Limits) config(trace qlogwriter.Trace) *quicgo.Config {
 		InitialConnectionReceiveWindow: receiveWindow, MaxConnectionReceiveWindow: receiveWindow,
 		// The server opens no streams.
 		MaxIncomingStreams: -1, MaxIncomingUniStreams: -1,
-
-		Tracer: func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace { return trace },
 	}
+	if !l.Deaf {
+		config.Tracer = func(context.Context, bool, quicgo.ConnectionID) qlogwriter.Trace { return trace }
+	}
+	return config
 }

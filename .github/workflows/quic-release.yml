@@ -1,0 +1,46 @@
+name: quic without replace
+
+# Everywhere else the module quic is built with the main module beside it. A program gets the
+# version that quic/go.mod names. Run this by hand before a tag quic/vX.Y.Z. It fails as long as
+# the main module has no release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quic:
+    name: quic with the released main module
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+        working-directory: quic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Take the main module as a program gets it
+        run: |
+          set -euo pipefail
+          main=github.com/shamir-db/shamir-db-go
+          named="$(go mod edit -json | python -B -c 'import json, sys; print(next(r["Version"] for r in json.load(sys.stdin)["Require"] if r["Path"] == sys.argv[1]))' "$main")"
+          go mod edit -dropreplace="$main"
+          # Only the checksum of the main module may be new. Another version would be a wrong go.mod.
+          go mod tidy
+          got="$(go list -m -f '{{.Version}}' "$main")"
+          echo "$main $got"
+          if [ "$got" != "$named" ]; then
+            echo "go.mod names $named, which is not enough" >&2
+            exit 1
+          fi
+      - name: Vet
+        run: go vet ./...
+      - name: Tests with race detector
+        run: go test -race ./...

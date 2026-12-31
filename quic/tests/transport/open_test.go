@@ -14,6 +14,7 @@ import (
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/quic"
+	"github.com/shamir-db/shamir-db-go/quic/internal/native"
 	"github.com/shamir-db/shamir-db-go/quic/tests/listen"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
@@ -132,13 +133,30 @@ func TestCertificate(t *testing.T) {
 	})
 }
 
+// sessions remembers those of TLS, and says when it has got one.
+type sessions struct {
+	tls.ClientSessionCache
+	stored chan struct{}
+}
+
+func (s sessions) Put(key string, state *tls.ClientSessionState) {
+	s.ClientSessionCache.Put(key, state)
+	select {
+	case s.stored <- struct{}{}:
+	default:
+	}
+}
+
 // Early data can be replayed. The client asks for none, also when the server offers to continue
-// a TLS session.
+// a TLS session. That it really does shows a dialer that remembers one, which the client refuses.
 func TestNoEarlyData(t *testing.T) {
 	noGoroutinesLeft(t, "tickets", func(t *testing.T) {
 		var handshakes atomic.Int32
 		server, addr, pin := service(t, listen.Options{
-			TLS: func(config *tls.Config) { config.SessionTicketsDisabled = false },
+			TLS: func(config *tls.Config) {
+				config.SessionTicketsDisabled = false
+				config.SetSessionTicketKeys([][32]byte{{1}})
+			},
 			Write: func(c *listen.Conn, n int) bool {
 				if n == 0 {
 					number := handshakes.Add(1)
@@ -149,11 +167,35 @@ func TestNoEarlyData(t *testing.T) {
 				return true
 			},
 		})
-		for range 2 {
-			pinged(t, "a login", addr, shamir.Key(peer.Account, peer.KeyID, server.Signer()), pin)
+		key := shamir.Key(peer.Account, peer.KeyID, server.Signer())
+		memory := sessions{tls.NewLRUClientSessionCache(1), make(chan struct{}, 1)}
+		var resumed atomic.Int32
+		remembering := shamir.WithQUIC(func(ctx context.Context, address string, config *tls.Config) (shamir.QUICConn, error) {
+			config.ClientSessionCache = memory
+			conn, err := native.Limits{}.Dial(ctx, address, config)
+			if err == nil && conn.ConnectionState().DidResume {
+				resumed.Add(1)
+			}
+			return conn, err
+		})
+		client, err := shamir.Open(patient(t), addr, key, pin, remembering)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if count := handshakes.Load(); count != 2 {
-			t.Errorf("there were %d connections", count)
+		peer.Soon(t, "a session of TLS to remember", memory.stored)
+		if err := client.Close(patient(t)); err != nil {
+			t.Error(err)
+		}
+		_, err = shamir.Open(patient(t), addr, key, pin, remembering)
+		if wantError(t, "a session of TLS that goes on", err, shamir.ErrInvalid); resumed.Load() != 1 {
+			t.Errorf("%d connections have continued an earlier one, want the second", resumed.Load())
+		}
+
+		for range 2 {
+			pinged(t, "a login", addr, key, pin)
+		}
+		if count := handshakes.Load(); count != 3 {
+			t.Errorf("there were %d logins, want 3", count)
 		}
 	})
 }

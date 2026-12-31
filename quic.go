@@ -22,7 +22,8 @@ import (
 //
 // The bytes of another connection than that of the TLS state fail in the login, because the
 // server signs the exporter of the connection that it has itself. What the client can not see is
-// in the description of QUICConn.
+// in the description of QUICConn. After the login a dialer sees all that goes over its
+// connection and can change it: take only one that you trust like your own code.
 func WithQUIC(dial QUICDialer) Option {
 	return func(o *options) {
 		if dial == nil {
@@ -47,19 +48,24 @@ func WithQUIC(dial QUICDialer) Option {
 // error, and an alert of TLS a tls.AlertError.
 type QUICDialer func(ctx context.Context, address string, config *tls.Config) (QUICConn, error)
 
-// QUICConn is a QUIC connection with its one stream. One goroutine reads while another writes;
-// Close and Abort come from any.
+// QUICConn is a QUIC connection with its one stream. One goroutine reads. Two may write at the
+// same time, and the bytes of one Write stay together. Close and Abort come from any goroutine,
+// also while others read and write.
 //
 // Whoever makes one has to keep what the client can not check: all bytes go over the connection
 // of ConnectionState, in their order and none lost, none is sent before the handshake is
 // complete, and an end that is not a word of the server is never io.EOF.
 type QUICConn interface {
 	// Read gives the bytes of the server. It returns io.EOF when the server has ended the stream
-	// or has closed the connection with one of the codes 0 and 1, and not before all bytes in
-	// front of that were read. Every other end, such as silence, another code or a reset, is
-	// another error: between the messages of a login the client takes io.EOF for a refusal.
+	// or has closed the connection with the code 0, and not before all bytes in front of that
+	// were read. Every other end is another error, such as silence, a reset or another code. A
+	// server that stops ends the stream too, and only then closes with the code 1: that is no
+	// io.EOF, so Read waits a moment for the code. The reason for all this is the login, where
+	// the client takes io.EOF for a refusal and does not send the password again.
 	Read(p []byte) (int, error)
-	// Write keeps nothing of p when it returns.
+	// Write keeps nothing of p when it returns. It returns io.EOF when the server reads no
+	// further, or the connection has ended and this side has not done it. Then Read knows the
+	// rest: what the server has sent before that, and what the end was.
 	Write(p []byte) (int, error)
 	// ConnectionState is the TLS state of this very connection, as crypto/tls gives it.
 	ConnectionState() tls.ConnectionState

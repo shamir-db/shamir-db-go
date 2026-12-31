@@ -1,7 +1,7 @@
-// Package live_test runs against a real shamir-server. SHAMIR_SERVER_BIN names the
-// program; without it the tests are skipped, and with SHAMIR_LIVE_REQUIRED set
-// they fail instead.
-package live_test
+// Package server starts a real shamir-server for the live tests of both modules.
+// SHAMIR_SERVER_BIN names the program; without it the tests are skipped, and with
+// SHAMIR_LIVE_REQUIRED set they fail instead.
+package server
 
 import (
 	"errors"
@@ -26,41 +26,57 @@ import (
 const (
 	programVariable  = "SHAMIR_SERVER_BIN"
 	requiredVariable = "SHAMIR_LIVE_REQUIRED"
-
-	superuser     = "admin"
-	adminPassword = "correct horse battery staple"
 )
 
-// server is a server in a directory of its own. Mostly it is the one of all tests.
-type server struct {
-	program, dir string
+// The account that every server has.
+const (
+	Superuser = "admin"
+	Password  = "correct horse battery staple"
+)
+
+// Server is a server in a directory of its own. Mostly it is the one of all tests.
+type Server struct {
+	Dir     string
+	program string
 	// local is the address that stays when the server is started again.
 	local string
 
-	// The rest belongs to the last start.
-	command   *exec.Cmd
-	log       *logBook
-	exited    chan struct{}
-	endpoints map[string]address.Endpoint
+	// The rest belongs to the last start. Exited is closed when the program has ended.
+	Exited  chan struct{}
+	command *exec.Cmd
+	log     *logBook
+	listeners
+}
+
+// listeners are those that a native client can use, and one for browsers.
+type listeners struct {
+	// Endpoints are those of the main module, by the names of their transports.
+	Endpoints map[string]address.Endpoint
+	// QUIC is for the module quic. Browser is QUIC too, and speaks another protocol over it.
+	QUIC, Browser address.Endpoint
+}
+
+func (l listeners) areOpen() bool {
+	return len(l.Endpoints) == 4 && l.QUIC.Kind() != 0 && l.Browser.Kind() != 0
 }
 
 var started struct {
 	once   sync.Once
-	server *server
+	server *Server
 	err    error
 }
 
-func TestMain(m *testing.M) {
+// Main runs the tests of a package, and ends the server of all tests after them.
+func Main(m *testing.M) int {
 	code := m.Run()
 	if started.server != nil {
 		started.server.stop()
 	}
-	os.Exit(code)
+	return code
 }
 
-// theServer starts the server for the first test that needs it. When a test
-// fails, the end of the server's log is shown with it.
-func theServer(t *testing.T) *server {
+// path is the server program, or the end of the test.
+func path(t *testing.T) string {
 	t.Helper()
 	program := os.Getenv(programVariable)
 	if program == "" {
@@ -69,20 +85,46 @@ func theServer(t *testing.T) *server {
 		}
 		t.Skipf("no live test: %s names no server program", programVariable)
 	}
+	return program
+}
+
+// Shared is the server of all tests, which starts for the first one that needs it.
+func Shared(t *testing.T) *Server {
+	t.Helper()
+	program := path(t)
 	started.once.Do(func() { started.server, started.err = start(program) })
 	if started.err != nil {
 		t.Fatal(started.err)
 	}
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("the log of the server:\n%s", started.server.log.tail())
-		}
-	})
+	started.server.ShowLog(t)
 	return started.server
 }
 
-// configuration has the four listeners a native client can use. The rate of
-// logins is raised: all tests come from one network, in the first minute.
+// Own starts a server for this test alone.
+func Own(t *testing.T) *Server {
+	t.Helper()
+	own, err := start(path(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(own.stop)
+	own.ShowLog(t)
+	return own
+}
+
+// ShowLog shows the end of the present log when the test fails.
+func (s *Server) ShowLog(t *testing.T) {
+	log := s.log
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("the log of the server:\n%s", log.tail())
+		}
+	})
+}
+
+// configuration has all listeners that a native client can use, and the one of QUIC for
+// browsers. The rate of logins is raised: all tests come from one network, in the first
+// minute.
 const configuration = `data_dir: %[1]s/data
 
 logging: {
@@ -121,6 +163,19 @@ listeners: [
         addr: %[2]s
         profile: plain
     }
+    {
+        kind: quic
+        addr: 127.0.0.1:0
+        profile: tls_exporter
+    }
+    {
+        kind: quic
+        addr: 127.0.0.1:0
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            https://app.example.com
+        ]
+    }
 ]
 
 tls: {
@@ -148,10 +203,10 @@ observability: {
 
 const configName = "server.ktav"
 
-// patience bounds the start of the server and every wait of a test.
-const patience = time.Minute
+// Patience bounds the start of the server and every wait of a test.
+const Patience = time.Minute
 
-func start(program string) (*server, error) {
+func start(program string) (*Server, error) {
 	dir, err := os.MkdirTemp("", "shamir-go")
 	if err != nil {
 		return nil, err
@@ -164,20 +219,20 @@ func start(program string) (*server, error) {
 	if err := os.WriteFile(config, fmt.Appendf(nil, configuration, filepath.ToSlash(dir), local), 0o600); err != nil {
 		return nil, err
 	}
-	s := &server{program: program, dir: dir, local: local}
-	if err := s.run(); err != nil {
+	s := &Server{program: program, Dir: dir, local: local}
+	if err := s.Run(); err != nil {
 		_ = os.RemoveAll(dir)
 		return nil, err
 	}
 	return s, nil
 }
 
-// run starts the program in the directory of the server, also once more when it has ended. The
+// Run starts the program in the directory of the server, also once more when it has ended. The
 // password is that of the first start; later ones find the account.
-func (s *server) run() (err error) {
-	command := exec.Command(s.program, "--config", filepath.Join(s.dir, configName), "--bootstrap-password-stdin")
+func (s *Server) Run() (err error) {
+	command := exec.Command(s.program, "--config", filepath.Join(s.Dir, configName), "--bootstrap-password-stdin")
 	log, exited := &logBook{changed: make(chan struct{}, 1)}, make(chan struct{})
-	command.Stdin = strings.NewReader(adminPassword + "\n")
+	command.Stdin = strings.NewReader(Password + "\n")
 	command.Stdout, command.Stderr = log, log
 	command.WaitDelay = 5 * time.Second
 	if err := command.Start(); err != nil {
@@ -187,10 +242,10 @@ func (s *server) run() (err error) {
 		defer close(exited)
 		_ = command.Wait()
 	}()
-	s.command, s.log, s.exited = command, log, exited
-	limit := time.After(patience)
+	s.command, s.log, s.Exited = command, log, exited
+	limit := time.After(Patience)
 	for {
-		if s.endpoints, err = log.endpoints(s.local); err != nil || len(s.endpoints) == 4 {
+		if s.listeners, err = log.listeners(s.local); err != nil || s.areOpen() {
 			break
 		}
 		select {
@@ -199,27 +254,36 @@ func (s *server) run() (err error) {
 		case <-exited:
 			err = errors.New("the server has ended")
 		case <-limit:
-			err = fmt.Errorf("the server did not open its listeners in %v", patience)
+			err = fmt.Errorf("the server did not open its listeners in %v", Patience)
 		}
 		break
 	}
 	if err != nil {
-		s.kill()
+		s.end()
 		return fmt.Errorf("%w; its log:\n%s", err, log.tail())
 	}
 	return nil
 }
 
-// kill ends the program, which is a child of this process.
-func (s *server) kill() {
-	_ = s.command.Process.Kill()
-	<-s.exited
+// Kill ends the program, which is a child of this process, in the middle of its work.
+func (s *Server) Kill() error { return s.command.Process.Kill() }
+
+// CanInterrupt says whether Interrupt works here. On Windows the server hears only Ctrl+C,
+// which would go to every program of this console, the tests too.
+const CanInterrupt = runtime.GOOS != "windows"
+
+// Interrupt tells the program to stop in its own way.
+func (s *Server) Interrupt() error { return s.command.Process.Signal(os.Interrupt) }
+
+func (s *Server) end() {
+	_ = s.Kill()
+	<-s.Exited
 }
 
 // stop ends the server and leaves nothing of it.
-func (s *server) stop() {
-	s.kill()
-	_ = os.RemoveAll(s.dir)
+func (s *Server) stop() {
+	s.end()
+	_ = os.RemoveAll(s.Dir)
 }
 
 // logBook collects what the server prints.
@@ -260,19 +324,17 @@ func (l *logBook) tail() string {
 	return strings.Join(lines[max(0, len(lines)-80):], "\n")
 }
 
-// endpoints finds the listeners that are open, by the names of their transports.
-func (l *logBook) endpoints(local string) (map[string]address.Endpoint, error) {
-	found := map[string]address.Endpoint{}
+// listeners finds those that are open.
+func (l *logBook) listeners(local string) (found listeners, err error) {
+	found.Endpoints = map[string]address.Endpoint{}
 	for _, line := range l.lines() {
 		if !strings.Contains(line, "listener bound") {
 			continue
 		}
 		if strings.Contains(line, local) {
-			endpoint, err := address.NewLocal(local)
-			if err != nil {
-				return nil, err
+			if found.Endpoints["local"], err = address.NewLocal(local); err != nil {
+				return found, err
 			}
-			found["local"] = endpoint
 			continue
 		}
 		bound, of, with := port.FindStringSubmatch(line), kind.FindStringSubmatch(line), profile.FindStringSubmatch(line)
@@ -287,23 +349,35 @@ func (l *logBook) endpoints(local string) (map[string]address.Endpoint, error) {
 			name, way = "plain", address.Plain
 		case "Ws TlsExporter":
 			name, way = "websocket", address.WebSocket
+		case "Quic TlsExporter", "Quic TlsNoExport":
+			way = address.QUIC
 		default:
 			continue
 		}
 		number, err := strconv.ParseUint(bound[1], 10, 16)
 		if err != nil {
-			return nil, err
+			return found, err
 		}
-		if found[name], err = address.New(way, "127.0.0.1", uint16(number)); err != nil {
-			return nil, err
+		endpoint, err := address.New(way, "127.0.0.1", uint16(number))
+		if err != nil {
+			return found, err
+		}
+		switch {
+		case way != address.QUIC:
+			found.Endpoints[name] = endpoint
+		case with[1] == "TlsExporter":
+			found.QUIC = endpoint
+		default:
+			found.Browser = endpoint
 		}
 	}
 	return found, nil
 }
 
-// relay passes bytes to the server and back until it is cut.
-type relay struct {
-	endpoint address.Endpoint
+// Relay passes bytes to the server and back until it is cut. The one for QUIC is in the
+// tests of its module.
+type Relay struct {
+	Endpoint address.Endpoint
 	listener net.Listener
 	work     sync.WaitGroup
 
@@ -311,18 +385,19 @@ type relay struct {
 	open []net.Conn
 }
 
-func newRelay(t *testing.T, to address.Endpoint) *relay {
+// NewRelay starts one that ends with the test.
+func NewRelay(t *testing.T, to address.Endpoint) *Relay {
 	t.Helper()
-	r := &relay{}
+	r := &Relay{}
 	var err error
 	dial := func() (net.Conn, error) { return net.Dial("tcp", to.DialAddress()) }
 	if to.Kind() == address.Local {
 		path := ""
 		r.listener, path = peer.ListenLocal(t)
-		r.endpoint, err = address.NewLocal(path)
+		r.Endpoint, err = address.NewLocal(path)
 		dial = func() (net.Conn, error) { return peer.DialLocal(to.Path()) }
 	} else if r.listener, err = net.Listen("tcp", "127.0.0.1:0"); err == nil {
-		r.endpoint, err = address.New(to.Kind(), "127.0.0.1", uint16(r.listener.Addr().(*net.TCPAddr).Port))
+		r.Endpoint, err = address.New(to.Kind(), "127.0.0.1", uint16(r.listener.Addr().(*net.TCPAddr).Port))
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -351,14 +426,14 @@ func newRelay(t *testing.T, to address.Endpoint) *relay {
 	})
 	t.Cleanup(func() {
 		_ = r.listener.Close()
-		r.cut()
+		r.Cut()
 		r.work.Wait()
 	})
 	return r
 }
 
-// cut closes every connection.
-func (r *relay) cut() {
+// Cut closes every connection.
+func (r *Relay) Cut() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, conn := range r.open {

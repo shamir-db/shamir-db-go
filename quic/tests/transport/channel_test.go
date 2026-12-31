@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net"
 	"slices"
 	"testing"
 	"time"
@@ -128,22 +129,47 @@ func TestFrameIsCutAtEachByte(t *testing.T) {
 	})
 }
 
-// TestCodes: the server may close the connection and not the stream before. Two codes are the
-// end of an orderly server, all others are failures.
+// TestCodes: the server may close the connection and not the stream before. One code is an end
+// that it has meant for this client. A server that stops is another matter, and all other codes
+// are failures.
 func TestCodes(t *testing.T) {
 	noGoroutinesLeft(t, "codes", func(t *testing.T) {
-		for code, isOrderly := range map[quicgo.ApplicationErrorCode]bool{0: true, 1: true, 2: false, 0x100: false} {
+		for code, isEnd := range map[quicgo.ApplicationErrorCode]bool{0: true, 1: false, 2: false, 0x100: false} {
 			client, server := connect(t, native.Limits{}, listen.Options{Write: func(c *listen.Conn, _ int) bool {
 				_ = c.QUIC.CloseWithError(code, "")
 				return false
 			}})
 			_ = server.Write([]byte("not sent"))
 			_, err := client.Read(patient(t), limit)
-			if wantFault(t, "a close", err, fault.ErrTransport); errors.Is(err, fault.ErrEnded) != isOrderly {
+			if wantFault(t, "a close", err, fault.ErrTransport); errors.Is(err, fault.ErrEnded) != isEnd {
 				t.Errorf("the code %#x: %v", uint64(code), err)
 			}
 			client.Close(0)
 		}
+	})
+}
+
+// TestAServerThatReadsNoMore: the write fails and leaves the word to the reader, who gets what
+// the server has sent before, and its end.
+func TestAServerThatReadsNoMore(t *testing.T) {
+	noGoroutinesLeft(t, "last", func(t *testing.T) {
+		client, server := connect(t, native.Limits{}, listen.Options{})
+		if err := server.Write([]byte("last")); err != nil {
+			t.Fatal(err)
+		}
+		server.Close()
+		var err error
+		for ctx := patient(t); err == nil; {
+			err = client.Write(ctx, []byte("a"))
+		}
+		if wantFault(t, "a write", err, fault.ErrTransport); !errors.Is(err, net.ErrClosed) {
+			t.Errorf("the write does not leave it to the reader: %v", err)
+		}
+		if got, err := client.Read(patient(t), limit); err != nil || string(got) != "last" {
+			t.Errorf("the last frame: %q, %v", got, err)
+		}
+		_, err = client.Read(patient(t), limit)
+		wantFault(t, "the end", err, fault.ErrEnded)
 	})
 }
 

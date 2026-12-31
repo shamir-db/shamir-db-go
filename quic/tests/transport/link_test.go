@@ -86,30 +86,47 @@ func TestLogins(t *testing.T) {
 }
 
 // TestLoginThatEndsAtEachFrame ends the connection in the place of each frame of the server.
-// When the server does it in its way, it has refused; when the connection breaks, nobody knows,
-// and a password must not be taken for a wrong one.
+// When the server ends it for this client, it has refused. When it stops, or the connection
+// breaks, nobody knows, and a password must not be taken for a wrong one. The user is told the
+// same whether the end is there before the client sends its next frame, or comes after it.
 func TestLoginThatEndsAtEachFrame(t *testing.T) {
 	stages := []link.Stage{link.StageSilent, link.StageProof, link.StageAccepted, link.StageAccepted}
 	for name, test := range map[string]struct {
 		end    func(c *listen.Conn)
 		target error
 	}{
-		"refused": {func(c *listen.Conn) { _ = c.Close() }, fault.ErrLoginRefused},
-		"cut":     {func(c *listen.Conn) { c.Cut() }, fault.ErrTransport},
+		"refused":         {func(c *listen.Conn) { _ = c.Close() }, fault.ErrLoginRefused},
+		"refused at once": {closing(0), fault.ErrLoginRefused},
+		"stopped":         {(*listen.Conn).Stop, fault.ErrTransport},
+		"stopped at once": {closing(1), fault.ErrTransport},
+		"cut":             {closing(7), fault.ErrTransport},
 	} {
 		noGoroutinesLeft(t, name, func(t *testing.T) {
 			for at, stage := range stages {
-				_, c := served(t, listen.Options{Write: func(c *listen.Conn, n int) bool {
-					if n == at {
-						test.end(c)
+				for _, isEarly := range []bool{false, true} {
+					_, c := served(t, listen.Options{
+						Write: func(c *listen.Conn, n int) bool {
+							if n == at && !isEarly {
+								test.end(c)
+							}
+							return n < at
+						},
+						Wrote: func(c *listen.Conn, n int) {
+							if n == at-1 && isEarly {
+								test.end(c)
+							}
+						},
+					}, nil)
+					_, err := link.Open(patient(t), c, withPassword(peer.Password))
+					wantFault(t, "the login", err, test.target)
+					var opening *link.OpenError
+					if !errors.As(err, &opening) {
+						continue
 					}
-					return n < at
-				}}, nil)
-				_, err := link.Open(patient(t), c, withPassword(peer.Password))
-				wantFault(t, "the login", err, test.target)
-				var opening *link.OpenError
-				if !errors.As(err, &opening) || opening.Stage != stage || opening.Spent != (stage == link.StageProof) {
-					t.Errorf("in the place of the frame %d: %+v, want the stage %d", at, opening, stage)
+					if opening.Stage != stage || opening.Spent != (stage == link.StageProof) {
+						t.Errorf("in the place of the frame %d, early %v: stage %d, spent %v, want the stage %d: %v",
+							at, isEarly, opening.Stage, opening.Spent, stage, err)
+					}
 				}
 			}
 			// One frame later the login is through.
@@ -192,9 +209,8 @@ func TestManyRequests(t *testing.T) {
 	})
 }
 
-// TestLastReplies: a server that stops answers what it has taken, and ends the stream behind
-// that. Its close of the connection, which follows, is in TestNothingIsLostAtAClose beside the
-// code.
+// TestLastReplies: a server answers what it has taken, ends the stream behind that, and closes
+// the connection when the client has acknowledged everything.
 func TestLastReplies(t *testing.T) {
 	noGoroutinesLeft(t, "last", func(t *testing.T) {
 		const count = 8
@@ -222,6 +238,36 @@ func TestLastReplies(t *testing.T) {
 		peer.Soon(t, "the end of the link", l.Over())
 		if err := l.Err(); !errors.Is(err, fault.ErrEnded) {
 			t.Errorf("the end of the link: %v", err)
+		}
+	})
+}
+
+// TestRequestBesideTheLastReply: a server that stops reads no further, and says so while its
+// last reply is on the way. A request that can not be written because of that must not end the
+// link before the reply is there.
+func TestRequestBesideTheLastReply(t *testing.T) {
+	noGoroutinesLeft(t, "last", func(t *testing.T) {
+		for range 10 {
+			server, c := served(t, listen.Options{}, func(s *peer.Session, r peer.Request) error {
+				if err := s.Reply(r.ID, r.Body); err != nil || len(r.Body) < 1000 {
+					return err
+				}
+				return errors.New("the server stops")
+			})
+			l := linked(t, c, withKey(server))
+			var others sync.WaitGroup
+			for range 4 {
+				others.Go(func() {
+					for l.Err() == nil {
+						_, _ = l.Do(patient(t), []byte("another request"))
+					}
+				})
+			}
+			mustEcho(t, l, make([]byte, 1<<20))
+			others.Wait()
+			if err := l.Err(); !errors.Is(err, fault.ErrEnded) {
+				t.Errorf("the end of the link: %v", err)
+			}
 		}
 	})
 }

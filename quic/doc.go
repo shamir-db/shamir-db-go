@@ -14,9 +14,14 @@
 // when Limits.Connect has passed.
 //
 // Both sides ask every 10 seconds whether the other one is there, and give the connection up
-// after 30 seconds of silence. The server ties a connection to the address of the client: when
-// that changes, for example in another network, the connection is lost and the next request
-// opens another one.
+// when that has no answer for 30 seconds, so after 40 seconds of silence at the latest. The
+// server ties a connection to the address of the client: when that changes, for example in
+// another network, the connection is lost and the next request opens another one.
+//
+// The package leans on the order in which github.com/quic-go/quic-go ends a connection, which
+// the API of that library does not promise. It is tested with v0.67.0. With a version that does
+// it in another order the last replies of a server that closes may be lost; the client then
+// reports a broken connection, not an end that the server has meant.
 //
 // It is a module of its own, so that a program which does not use it downloads and builds no
 // QUIC library.

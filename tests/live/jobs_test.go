@@ -109,7 +109,7 @@ func TestMigrationThatIsCorrected(t *testing.T) {
 func TestBackupThatIsWaitedFor(t *testing.T) {
 	client := openAdmin(t)
 	begin := func(directory string) string {
-		started := fetch[receipt.BackupStarted](t, client, "default", admin.StartBackup(filepath.Join(theServer(t).dir, directory)))
+		started := fetch[receipt.BackupStarted](t, client, "default", admin.StartBackup(filepath.Join(theServer(t).Dir, directory)))
 		return started.Payload.ID
 	}
 	wait := func(id string) {

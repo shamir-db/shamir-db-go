@@ -194,6 +194,8 @@ func (l *Listener) secure(raw net.Conn) (*Conn, error) {
 	case address.QUIC:
 		config.NextProtos, bind = []string{"shamir/1"}, identity.QUICTLS
 	}
+	// The same for every connection, or no client could continue a session of TLS.
+	config.SetSessionTicketKeys([][32]byte{{1}})
 	stream := tls.Server(raw, config)
 	if err := stream.Handshake(); err != nil {
 		return nil, fmt.Errorf("the TLS handshake: %w", err)

@@ -21,11 +21,7 @@ func (l Limits) Dial(ctx context.Context, address string, config *tls.Config) (s
 	if err != nil {
 		return nil, err
 	}
-	c, err := l.race(ctx, servers, config)
-	if err != nil {
-		return nil, err
-	}
-	return c, nil
+	return l.DialFirst(ctx, Mixed(servers), config)
 }
 
 func resolve(ctx context.Context, address string) ([]netip.AddrPort, error) {
@@ -48,47 +44,123 @@ func resolve(ctx context.Context, address string) ([]netip.AddrPort, error) {
 	return servers, nil
 }
 
-// race takes the first connection there is. When it returns, nothing is left of the others.
-func (l Limits) race(ctx context.Context, servers []netip.AddrPort, config *tls.Config) (*conn, error) {
+// Mixed lets IPv6 and IPv4 take turns, beginning with the first address: often it is a whole
+// family that does not work (RFC 8305, 4).
+func Mixed(servers []netip.AddrPort) []netip.AddrPort {
+	var families [2][]netip.AddrPort
+	for _, server := range servers {
+		family := 0
+		if server.Addr().Is4() != servers[0].Addr().Is4() {
+			family = 1
+		}
+		families[family] = append(families[family], server)
+	}
+	mixed := make([]netip.AddrPort, 0, len(servers))
+	for i := range servers {
+		for _, family := range families {
+			if i < len(family) {
+				mixed = append(mixed, family[i])
+			}
+		}
+	}
+	return mixed
+}
+
+// DialFirst takes the first connection there is to one of the servers. The next one gets its
+// try when the last has failed or a moment has passed. A server that answers and is not the
+// right one ends it, as over TCP, where only the first that answers is asked. When DialFirst
+// returns, nothing is left of the others.
+func (l Limits) DialFirst(ctx context.Context, servers []netip.AddrPort, config *tls.Config) (shamir.QUICConn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	type result struct {
+		at   int
 		conn *conn
 		err  error
 	}
-	results := make(chan result, len(servers))
-	for i, server := range servers {
+	results := make(chan result)
+	turn := time.NewTimer(0)
+	defer turn.Stop()
+	begun, running, isDecided := 0, 0, false
+	begin := func() {
+		at := begun
+		begun++
+		running++
+		turn.Reset(stagger)
 		go func() {
-			turn := time.NewTimer(time.Duration(i) * stagger)
-			defer turn.Stop()
-			select {
-			case <-turn.C:
-				c, err := l.connect(ctx, server, config)
-				results <- result{c, err}
-			case <-ctx.Done():
-				results <- result{err: ctx.Err()}
-			}
+			c, err := l.connect(ctx, servers[at], config)
+			results <- result{at, c, err}
 		}()
 	}
+
 	var won *conn
-	var failure error
-	for range servers {
-		switch r := <-results; {
-		case r.err != nil:
-			if failure == nil {
-				failure = r.err
+	failures := make([]error, len(servers))
+	for running > 0 || begun == 0 {
+		var next <-chan time.Time
+		if begun < len(servers) && !isDecided {
+			next = turn.C
+		}
+		select {
+		case <-next:
+			begin()
+		case r := <-results:
+			running--
+			switch {
+			case r.err == nil && won == nil:
+				won = r.conn
+			case r.err == nil:
+				r.conn.Abort()
+			default:
+				failures[r.at] = r.err
 			}
-		case won == nil:
-			won = r.conn
-			cancel()
-		default:
-			r.conn.Abort()
+			isDecided = isDecided || won != nil || isRefusal(r.err) || ctx.Err() != nil
+			if isDecided {
+				cancel()
+			} else if begun < len(servers) {
+				begin()
+			}
 		}
 	}
 	if won == nil {
-		return nil, failure
+		return nil, telling(failures)
 	}
 	return won, nil
+}
+
+// isRefusal reports that a server has answered which is not the right one.
+func isRefusal(err error) bool {
+	var certificate *tls.CertificateVerificationError
+	var alert tls.AlertError
+	return errors.As(err, &certificate) || errors.As(err, &alert)
+}
+
+// telling picks the error that says most, and of two such the one of the first address, so that
+// nobody is told something else because another address was faster.
+func telling(failures []error) (most error) {
+	best := -1
+	for _, failure := range failures {
+		if weight := weightOf(failure); weight > best {
+			most, best = failure, weight
+		}
+	}
+	return most
+}
+
+func weightOf(err error) int {
+	var local *net.OpError
+	switch {
+	case err == nil:
+		// There was no try.
+		return -1
+	case isRefusal(err):
+		return 3
+	case errors.As(err, &local):
+		// Nothing has left this computer, for example because it has no IPv6.
+		return 0
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return 1
+	}
+	return 2
 }
 
 func (l Limits) connect(ctx context.Context, server netip.AddrPort, config *tls.Config) (*conn, error) {

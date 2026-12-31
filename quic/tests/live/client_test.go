@@ -9,26 +9,22 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
-	"time"
-
-	quicgo "github.com/quic-go/quic-go"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/quic"
-	"github.com/shamir-db/shamir-db-go/quic/internal/native"
-	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
+	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func patient(t testing.TB) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), patience)
+	ctx, cancel := context.WithTimeout(context.Background(), server.Patience)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -44,17 +40,18 @@ func trusting(t *testing.T) []shamir.Option {
 	return []shamir.Option{shamir.WithPinFile(filepath.Join(dir, "pins.json")), shamir.TrustNewServer()}
 }
 
-// openClient opens the public client. The test closes it.
-func openClient(t *testing.T, s *server, transport shamir.Option) *shamir.Client {
+// openClient opens the public client of a server, whose address may be that of a relay. The
+// test closes it.
+func openClient(t *testing.T, s *server.Server, at address.Endpoint, transport shamir.Option) *shamir.Client {
 	t.Helper()
-	client, err := shamir.Open(patient(t), s.native.String(), shamir.Password(superuser, adminPassword), append(trusting(t), transport)...)
+	client, err := shamir.Open(patient(t), at.String(), shamir.Password(server.Superuser, server.Password), append(trusting(t), transport)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		err := client.Close(context.Background())
 		select {
-		case <-s.exited:
+		case <-s.Exited:
 			// A server of the test that was stopped can not confirm it.
 		default:
 			if err != nil {
@@ -104,8 +101,8 @@ func TestClientOverQUIC(t *testing.T) {
 		"records": records, "transactions": transactions, "subscriptions": subscriptions, "large reply": largeReply,
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := theServer(t)
-			test(t, openClient(t, s, quic.Transport()), openClient(t, s, quic.Transport()))
+			s := server.Shared(t)
+			test(t, openClient(t, s, s.QUIC, quic.Transport()), openClient(t, s, s.QUIC, quic.Transport()))
 		})
 	}
 }
@@ -234,64 +231,16 @@ func largeReply(t *testing.T, client, _ *shamir.Client) {
 }
 
 func TestWhatIsRefused(t *testing.T) {
-	s := theServer(t)
-	password := shamir.Password(superuser, adminPassword)
-	_, err := shamir.Open(patient(t), s.native.String(), shamir.Password(superuser, "another password"), append(trusting(t), quic.Transport())...)
+	s := server.Shared(t)
+	password := shamir.Password(server.Superuser, server.Password)
+	_, err := shamir.Open(patient(t), s.QUIC.String(), shamir.Password(server.Superuser, "another password"), append(trusting(t), quic.Transport())...)
 	wantRefusal(t, "a wrong password", err, shamir.ErrLoginRefused)
-	_, err = shamir.Open(patient(t), s.native.String(), password, shamir.WithPin(shamir.Pin{1}), quic.Transport())
+	_, err = shamir.Open(patient(t), s.QUIC.String(), password, shamir.WithPin(shamir.Pin{1}), quic.Transport())
 	wantRefusal(t, "a wrong pin", err, shamir.ErrPinMismatch)
-	_, err = shamir.Open(patient(t), s.browser.String(), password, append(trusting(t), quic.Transport())...)
+	_, err = shamir.Open(patient(t), s.Browser.String(), password, append(trusting(t), quic.Transport())...)
 	wantRefusal(t, "the listener for browsers", err, shamir.ErrProtocol)
 	// The right one goes through, and ends the count of the failures.
-	if err := openClient(t, s, quic.Transport()).Ping(patient(t)); err != nil {
+	if err := openClient(t, s, s.QUIC, quic.Transport()).Ping(patient(t)); err != nil {
 		t.Error(err)
-	}
-}
-
-// A server that is stopped says so, and one that is killed says nothing. Both end what was open.
-func TestServerThatStops(t *testing.T) {
-	theServer(t)
-	soon := native.Limits{Idle: 3 * time.Second, KeepAlive: 500 * time.Millisecond}
-	ways := map[string]struct {
-		stop      func(own *server) error
-		transport shamir.Option
-	}{
-		"killed": {func(own *server) error { return own.command.Process.Kill() }, shamir.WithQUIC(soon.Dial)},
-	}
-	if runtime.GOOS != "windows" {
-		// On Windows the server hears only Ctrl+C, which would go to every program of this
-		// console, the tests too.
-		ways["in order"] = struct {
-			stop      func(own *server) error
-			transport shamir.Option
-		}{func(own *server) error { return own.command.Process.Signal(os.Interrupt) }, quic.Transport()}
-	}
-	for name, way := range ways {
-		t.Run(name, func(t *testing.T) {
-			own := startOwn(t)
-			client := openClient(t, own, way.transport)
-			db := newDatabase(t, client, "users")
-			users, err := client.Subscribe(patient(t), db, query.Subscribe(query.Watch("users")).Initial())
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := events(t, users, 1); got[0] != "ready" {
-				t.Errorf("at first there is %q", got)
-			}
-			if err := way.stop(own); err != nil {
-				t.Fatal(err)
-			}
-			var last error
-			for _, err := range users.Events(patient(t)) {
-				last = err
-			}
-			wantRefusal(t, "the subscription", last, shamir.ErrConnection)
-			// The code of the close is known here, or the client would have waited for its own limit.
-			var silent *quicgo.IdleTimeoutError
-			if errors.As(last, &silent) != (name == "killed") {
-				t.Errorf("the connection has ended with %v", last)
-			}
-			peer.Soon(t, "the end of the server", own.exited)
-		})
 	}
 }
