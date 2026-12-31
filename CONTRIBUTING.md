@@ -27,16 +27,55 @@ editing files.
 
 ## Tests against a server
 
-`tests/live` runs against a real `shamir-server`. `SHAMIR_SERVER_BIN` names the
-program; the tests start it with a configuration and a data directory of their
-own. Without the variable they are skipped, which `go test -v` says.
+`tests/live` and the examples of the guide run against a real `shamir-server`.
+`SHAMIR_SERVER_BIN` names the program; `internal/transport/livetest` starts it
+with a configuration and a data directory of its own, stops it in order or kills
+it, and starts it again. Without the variable they do not run, which
+`go test -v` says.
 
 The CI job `live` builds the server on Linux and Windows from the commit that
-`testdata/contract/manifest.json` records, keeps the program by that commit, and
-fails when a live test is skipped or does not run. A manual run of the workflow
-takes another commit in `server_commit`: so a change of the server is tried
-against this client before it is merged. The gate of such a run fails, whatever
-its tests say, because it says nothing about the contract of the commit.
+`testdata/contract/manifest.json` records and keeps the program by that commit.
+None of its tests can go missing in silence:
+
+- The job sets `SHAMIR_LIVE_REQUIRED`, which turns every skip for want of a
+  server into a failure. `TestNoneOfTheseGoesWithoutAServer` runs all tests of
+  `tests/live` without a server, each new one too, and wants a failure of every
+  one.
+- The job refuses a log with a skipped test or a skipped part of one.
+- It compares the names of all tests and examples in the sources with the names
+  of those that passed.
+
+A manual run of the workflow takes another commit in `server_commit`: so a change
+of the server is tried against this client before it is merged. The gate of such
+a run fails, whatever its tests say, because it says nothing about the contract
+of the commit.
+
+On Windows the server hears only Ctrl+C, which goes to every program of a
+console. `livetest` gives it a console of its own and presses the keys there, by
+a helper: the test program itself, started once more. So a `TestMain` whose tests
+stop a server in order calls `livetest.Helper` first.
+
+## The guide
+
+The pages are in `docs`, their examples in `docs/examples`, in a folder of the
+same name. An example is a function `Example_…` with an `// Output:`; its body
+runs by `guide.Run` in a database of its own with the shop that `docs/README.md`
+describes. What needs no server stands in `docs/examples/named_test.go`. All of
+them are in files of tests, so that nobody imports them.
+
+No example of a page is only text:
+
+- `TestPages` wants each block of Go word by word in one of the sources, each
+  output from the example before it, and each example in a page. A line
+  `// ...` in a block leaves out lines of the source.
+- `TestNames` wants each name in the text, such as `query.Field` or
+  `Client.Run`, in its package, and `TestLinks` a file and a heading for each
+  link.
+- `TestFirstSteps` goes through `docs/first-steps.md` from top to bottom in the
+  live job: with its configuration, its password, its commands and its two
+  programs, and compares what it says that they print.
+
+So write the example first, then copy it into the page.
 
 ## Repository layout
 

@@ -1,0 +1,177 @@
+# Transactions and conflicts
+
+A batch can be a transaction by itself, see [All or nothing](batches.md#all-or-nothing). This
+page is for the case that your own code decides between two steps.
+
+## The usual case
+
+`shamir.Transact` begins a transaction, runs a function in it, and commits when the function
+gives no error. Otherwise it rolls back and gives the error of the function.
+
+```go
+first := query.Field("number").Eq(1)
+done, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	result, err := tx.Run(ctx, query.From("orders").Where(first))
+	if err != nil {
+		return err
+	}
+	order, err := shamir.Decode[Order](result)
+	if err != nil {
+		return err
+	}
+	if order.State != "open" {
+		return errors.New("the order is paid already")
+	}
+	_, err = tx.Execute(ctx, query.NewBatch().
+		Add("order", query.Update("orders", map[string]any{"state": "paid"}, first)).
+		Add("note", query.Insert("notes", map[string]any{"order": 1, "text": "thank you"})))
+	return err
+})
+if err != nil {
+	return err
+}
+fmt.Println(done.Status)
+```
+
+```text
+committed
+```
+
+The requests of the transaction go through `tx`. What goes through `client` meanwhile is not a
+part of it, does not see it, and is not undone with it.
+
+## Two at the same time
+
+What happens when somebody else changes what the transaction has read depends on its isolation,
+which `shamir.TxIsolation` chooses:
+
+| Isolation | The transaction | When another one was faster |
+|---|---|---|
+| `query.Snapshot`, the default | sees one moment | the last writer wins: a value that was calculated from an old one overwrites the change of the other |
+| `query.Serializable` | the same | the commit fails, when a record that it has read was changed |
+| `query.Pessimistic` | locks the records that it touches | others of its kind wait; the commit fails, when anybody else has changed what it writes |
+
+So whatever writes a value that it has calculated from one that it has read takes
+`query.Serializable`. New records are the exception: one that another transaction adds to the
+range that was read is not noticed.
+
+A conflict is no mistake. The way on is to do all of it again, with the new values, and
+`shamir.TxRepeats` says how often:
+
+```go
+first := query.Field("number").Eq(1)
+tries := 0
+_, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	tries++
+	result, err := tx.Run(ctx, query.From("orders").Where(first))
+	if err != nil {
+		return err
+	}
+	order, err := shamir.Decode[Order](result)
+	if err != nil {
+		return err
+	}
+	if tries == 1 {
+		// Somebody else is faster this time.
+		_, err := client.Run(ctx, db, query.Update("orders", map[string]any{"total": 100}, first))
+		if err != nil {
+			return err
+		}
+	}
+	_, err = tx.Run(ctx, query.Update("orders", map[string]any{"total": order.Total + 5}, first))
+	return err
+}, shamir.TxIsolation(query.Serializable), shamir.TxRepeats(5))
+if err != nil {
+	return err
+}
+// ...
+fmt.Println("tries:", tries, "total:", order.Total)
+```
+
+```text
+tries: 2 total: 105
+```
+
+Without `shamir.TxRepeats` nothing is repeated, and the error is `ErrTransactionConflict` with
+`Error.Restart` set. The function may run several times, so it does nothing that can not be done
+twice, such as sending a mail: that belongs behind the commit.
+
+## Without a transaction: only what I have seen
+
+One record needs no transaction. Read it with its version, and let the write demand the same:
+
+```go
+first := query.Field("number").Eq(1)
+seen, err := client.Run(ctx, db, query.From("orders").Where(first).WithVersion())
+if err != nil {
+	return err
+}
+version := seen.Versions[0]
+change := func(total int) error {
+	_, err := client.Run(ctx, db,
+		query.Update("orders", map[string]any{"total": total}, first).ExpectedVersion(version))
+	return err
+}
+fmt.Println("the first change:", change(31))
+fmt.Println("the second one is refused:", errors.Is(change(32), shamir.ErrVersionConflict))
+```
+
+```text
+the first change: <nil>
+the second one is refused: true
+```
+
+This is also the way for a person who edits a record for minutes, because the version may wait
+as long as it likes. A transaction may not: the server ends it after 30 seconds without a
+request, and after 5 minutes in any case.
+
+## By hand
+
+`Client.Begin` gives the transaction itself, for a program where one function is not enough:
+
+```go
+tx, err := client.Begin(ctx, db)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx) // does nothing after Commit
+
+if _, err := tx.Run(ctx, query.Delete("orders", query.Field("state").Eq("paid"))); err != nil {
+	return err
+}
+inside, err := tx.Run(ctx, query.From("orders"))
+if err != nil {
+	return err
+}
+fmt.Println(len(inside.Rows), "orders for the transaction")
+
+if err := tx.Rollback(ctx); err != nil {
+	return err
+}
+after, err := client.Run(ctx, db, query.From("orders"))
+if err != nil {
+	return err
+}
+fmt.Println(len(after.Rows), "orders after the rollback")
+```
+
+```text
+2 orders for the transaction
+4 orders after the rollback
+```
+
+## What to know
+
+- A client has one transaction at a time. Another `Client.Begin` waits until it has ended, so
+  never begin one inside of another. For transactions side by side open several clients, see
+  [One client for many goroutines](../program/goroutines.md#transactions-side-by-side).
+- A transaction lives on its connection. When that breaks, every call of the transaction says
+  so, and nothing of it is in effect.
+- When the answer to a commit is lost, nobody knows whether it is in effect. The error has
+  `OutcomeUnknown`, and the client does not repeat it. A record that only this transaction
+  writes, with a key that you have made before, tells: see
+  [When nobody knows](../program/errors.md#when-nobody-knows).
+- The operations of the packages `ddl` and `admin` take effect at once and are not undone.
+  Stored functions can not be called in a transaction.
+- A commit may say `Transaction.Pending`: it is in effect, and new readers see it a moment later.
+  `Client.WaitVisible` waits for that.

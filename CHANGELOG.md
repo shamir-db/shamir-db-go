@@ -67,7 +67,9 @@
   `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
   `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
 - The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
-
+- A guide in `docs`, from the start of a server to a program with migrations, subscriptions and
+  login keys. Its examples run against a real server, and a test compares the pages with them.
+- Comments for all codes of the server that have a constant, and for what an operation answers.
 
 ### Fixed
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the
@@ -83,3 +85,5 @@
 - The kinds of the operations of a schema migration were read one number too low.
 - The comment of `query.SubscribeOp.FromVersion`: the changes begin with that version, not
   after it.
+- The example of `Client.Subscribe` also goes on when the session has come to its end, which is
+  after 8 hours at the latest.

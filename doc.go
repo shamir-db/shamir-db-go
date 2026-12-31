@@ -14,6 +14,10 @@
 // the structure of the data and for administration. Execute sends a batch of operations, Run
 // and Fetch a single one, Do any request, and DoNamed one that is written as JSON.
 //
+// The guide, https://github.com/shamir-db/shamir-db-go/blob/master/docs/README.md, begins with
+// the start of a server and has a page for each thing that a program does. What follows here is
+// what holds for all of it.
+//
 // # Results
 //
 // A Result has rows as Go maps with the names of their fields, and the id of each record

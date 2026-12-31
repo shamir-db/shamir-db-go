@@ -19,14 +19,18 @@ type FieldType string
 // of a smaller unit.
 const (
 	String FieldType = "string"
-	// Int is an integer of 64 bits with a sign.
+	// Int is an integer of 64 bits with a sign, Float a number of 64 bits with a fraction. An
+	// integer does not pass for a Float.
 	Int   FieldType = "int"
 	Float FieldType = "f64"
 	Bool  FieldType = "bool"
+	// Bytes is a []byte, List a list of anything, see ArrayOf, and Map an object inside of the
+	// record.
 	Bytes FieldType = "bin"
 	List  FieldType = "list"
 	Map   FieldType = "map"
-	Null  FieldType = "null"
+	// Null takes nothing but null.
+	Null FieldType = "null"
 	// Any takes every type, for a rule that asks something else.
 	Any FieldType = "any"
 )
@@ -231,9 +235,11 @@ type TextFormat string
 // The forms of a text.
 const (
 	Email TextFormat = "email"
-	URL   TextFormat = "url"
-	UUID  TextFormat = "uuid"
-	Date  TextFormat = "date"
+	// URL begins with http:// or https://.
+	URL  TextFormat = "url"
+	UUID TextFormat = "uuid"
+	// Date is a day, 2026-12-31, or a time as time.RFC3339 writes it.
+	Date TextFormat = "date"
 )
 
 // TextFormat asks for a text of this form.

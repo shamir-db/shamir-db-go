@@ -19,7 +19,7 @@ func BackupStatus() Op { return flagged("BackupStatus", "backup_status") }
 // CancelBackup ends the backup that runs.
 func CancelBackup() Op { return flagged("CancelBackup", "cancel_backup") }
 
-// StartExportOp begins an export.
+// StartExportOp is the operation that StartExport makes.
 type StartExportOp struct{ operation }
 
 // StartExport begins an export of a part of the data into the directory that the server
@@ -57,7 +57,7 @@ const (
 	Everybody ActivityScope = "all"
 )
 
-// ActivityKind says what ListActivity shows.
+// ActivityKind says what ListActivity shows: whose sessions there are, or what they have open.
 type ActivityKind string
 
 // The kinds.
@@ -70,7 +70,7 @@ const (
 	Everything ActivityKind = "all"
 )
 
-// ListActivityOp shows what is running.
+// ListActivityOp is the operation that ListActivity makes.
 type ListActivityOp struct{ operation }
 
 // ListActivity shows what is running on this server, page by page: for CancelRequest,

@@ -1,0 +1,112 @@
+# Requests as JSON
+
+The builders of this module do not need a client. Every request has a method `Named` that gives
+it as JSON, in the form that all clients and tools of ShamirDB read: with the names of the
+fields, and without a connection.
+
+One use of that is mcp-jack, a listener of the server for programs that speak its protocol,
+agents above all. It takes exactly this JSON as the arguments of its single tool, `request`, and
+answers in the same form. So a Go program can build the requests for it with types that the
+compiler checks. Whether a server has the listener, and how it is reached, its administrator
+knows.
+
+## Build a request
+
+```go
+adults := query.From("users").Where(query.Field("age").Gte(18))
+request := query.ExecuteRequest("shop", query.NewBatch().Add("adults", adults))
+
+text, err := request.Named()
+if err != nil {
+	fmt.Println(err)
+	return
+}
+fmt.Println(string(text))
+```
+
+```json
+{"op":"execute","query_version":5,"db":"shop","batch":{"id":1,"queries":{"adults":{"from":"users","where":{"op":"gte","field":["age"],"value":18}}}}}
+```
+
+`query.ExecuteRequest` takes a batch, also of a single operation. What is a request of its own,
+such as `admin.StatusRequest`, has the method too.
+
+A mistake is found here, and not on the server. The error says where it is, in the words of the
+builders:
+
+```go
+late := query.From("orders").Where(query.Field("paid_at").Lt(time.Now()))
+_, err := query.ExecuteRequest("shop", query.NewBatch().Add("late", late)).Named()
+fmt.Println(err)
+```
+
+```text
+query: operation "late": Where: field "paid_at": Lt: a value of the Go type time.Time has no form in a request
+```
+
+## Confirm
+
+An operation that destroys something or gives rights needs `Confirm`, as it does with a client.
+In the JSON it is the word `confirm`, and the server takes that for the confirmation when the
+request comes through mcp-jack:
+
+```go
+text, err := query.ExecuteRequest("shop", query.NewBatch().
+	Add("drafts", ddl.DropTable("drafts").Confirm())).Named()
+```
+
+```json
+{"op":"execute","query_version":5,"db":"shop","batch":{"id":1,"queries":{"drafts":{"drop_table":"drafts","repo":"main","hmac":"confirm"}}}}
+```
+
+An agent that writes its requests itself has to write that word itself. So a person who looks at
+the request sees what is meant to be destroyed.
+
+## Read the answer
+
+The answer is JSON too. `kind` names it, and the results of a batch stand under their aliases:
+
+```go
+var reply struct {
+	Kind     string `json:"kind"`
+	Response struct {
+		Results map[string]struct {
+			Records []Order `json:"records"`
+		} `json:"results"`
+	} `json:"response"`
+}
+if err := json.Unmarshal(answer, &reply); err != nil {
+	return err
+}
+fmt.Println(reply.Kind)
+for _, order := range reply.Response.Results["open"].Records {
+	fmt.Println(order.Number, order.User)
+}
+```
+
+For the open orders of the shop, where `Order` has tags for JSON, this prints:
+
+```text
+batch
+1 Ada
+3 Bo
+```
+
+An answer of the kind `error` is a refusal. It has the code and the outcome that
+[Errors and outcomes](errors.md) describes.
+
+JSON has no word for some values, so they are objects with one member that begins with `$`. A
+builder writes them by itself; who reads an answer has to know them:
+
+| Value | In JSON |
+|---|---|
+| an integer beyond 53 bits | `{"$i64": "9007199254740993"}`, `{"$u64": "18446744073709551615"}` |
+| a float without a fraction | `{"$f64": "5"}` |
+| bytes | `{"$bin": "AP8"}`, base64url without padding |
+| an object of the user that looks like one of these | `{"$map": {"$bin": "a text"}}` |
+
+## With a client
+
+`Client.DoNamed` sends such a text over an ordinary connection and gives the answer as text, for a
+program that passes both on. `shamir.NamedJSON` is a request that was written as text, for
+`Client.Do`, whose answer has Go types.

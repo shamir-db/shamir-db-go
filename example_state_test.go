@@ -104,11 +104,12 @@ func ExampleClient_ChangesSince() {
 	}
 }
 
-// The names of all users, kept up to date. When the connection breaks, another subscription goes
-// on from the last change; when that is not known, or the journal has a gap behind it, it begins
-// with all records again. That is for a table which fits into the memory for events, see
-// Client.Subscribe. Where others may drop the repository and make it again, the program also
-// compares its history before it goes on, as the example of Client.ChangesSince does.
+// The names of all users, kept up to date. When the connection breaks or the session ends,
+// another subscription goes on from the last change; when that is not known, or the journal has
+// a gap behind it, it begins with all records again. That is for a table which fits into the
+// memory for events, see Client.Subscribe. Where others may drop the repository and make it
+// again, the program also compares its history before it goes on, as the example of
+// Client.ChangesSince does.
 func ExampleClient_Subscribe() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
@@ -136,7 +137,8 @@ func ExampleClient_Subscribe() {
 			}
 		}
 		_ = users.Close(ctx)
-		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrJournalGap) {
+		// A session lasts for 8 hours at most.
+		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrSessionExpired) && !errors.Is(err, shamir.ErrJournalGap) {
 			break
 		}
 		if position, known := users.Position(); known {

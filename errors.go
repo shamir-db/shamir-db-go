@@ -26,7 +26,7 @@ import (
 // for each of them.
 type Code string
 
-// Error is the code itself.
+// Error gives the word with the name of the package before it.
 func (c Code) Error() string { return "shamir: " + string(c) }
 
 // Codes of this client.
@@ -74,32 +74,62 @@ const (
 
 // Codes of the server that programs ask for most.
 const (
-	ErrAccessDenied         Code = "access_denied"
-	ErrPermissionDenied     Code = "permission_denied"
-	ErrNotFound             Code = "not_found"
-	ErrAlreadyExists        Code = "exists"
-	ErrUnknownDatabase      Code = "unknown_db"
-	ErrUnknownRepo          Code = "unknown_repo"
-	ErrUnknownTable         Code = "unknown_table"
-	ErrStillReferenced      Code = "still_referenced"
-	ErrValidation           Code = "validation"
-	ErrInvalidRequest       Code = "invalid_request"
-	ErrUniqueViolation      Code = "unique_violation"
-	ErrForeignKeyViolation  Code = "fk_violation"
-	ErrVersionConflict      Code = "version_conflict"
-	ErrTransactionConflict  Code = "tx_conflict"
-	ErrTransactionNotFound  Code = "tx_not_found"
+	// ErrAccessDenied: the user has no right to this database, repository, table or function.
+	// ErrPermissionDenied: the request is for a superuser, or needs a login of the last five
+	// minutes.
+	ErrAccessDenied     Code = "access_denied"
+	ErrPermissionDenied Code = "permission_denied"
+	// ErrNotFound: there is no such thing. It is also the error of Fetch and Decode when one
+	// record is wanted and there is none.
+	ErrNotFound Code = "not_found"
+	// ErrAlreadyExists: the name is taken; IfNotExists makes that a success.
+	ErrAlreadyExists Code = "exists"
+	// ErrUnknownDatabase, ErrUnknownRepo, ErrUnknownTable: there is none of this name. A table
+	// that the user may not read looks the same.
+	ErrUnknownDatabase Code = "unknown_db"
+	ErrUnknownRepo     Code = "unknown_repo"
+	ErrUnknownTable    Code = "unknown_table"
+	// ErrStillReferenced: it is not empty, or something else needs it; see the steps Cascade.
+	ErrStillReferenced Code = "still_referenced"
+	// ErrValidation: a rule of the table or a limit of the batch refuses the request.
+	// ErrInvalidRequest: the operation is not possible in this way or at this place.
+	ErrValidation     Code = "validation"
+	ErrInvalidRequest Code = "invalid_request"
+	// ErrUniqueViolation: another record has these values of a unique index.
+	// ErrForeignKeyViolation: a field points at no record, or records still point at this one.
+	ErrUniqueViolation     Code = "unique_violation"
+	ErrForeignKeyViolation Code = "fk_violation"
+	// ErrVersionConflict: somebody has changed the record since the version that
+	// ExpectedVersion names. ErrTransactionConflict: another transaction was faster, see
+	// Error.Restart.
+	ErrVersionConflict     Code = "version_conflict"
+	ErrTransactionConflict Code = "tx_conflict"
+	// ErrTransactionNotFound: the transaction is over, for example with its connection.
+	ErrTransactionNotFound Code = "tx_not_found"
+	// ErrConfirmationRequired: the operation destroys something or gives rights, and its step
+	// Confirm is missing.
 	ErrConfirmationRequired Code = "hmac_required"
-	ErrReadOnly             Code = "read_only_replica"
-	ErrLockTimeout          Code = "lock_timeout"
-	ErrTimeout              Code = "timeout"
-	ErrResultTooLarge       Code = "result_too_large"
-	ErrServerBusy           Code = "server_busy"
-	ErrRateLimited          Code = "rate_limited"
-	ErrCursorNotFound       Code = "cursor_not_found"
-	ErrCursorExpired        Code = "cursor_expired"
-	ErrSessionExpired       Code = "session_expired"
-	ErrResyncRequired       Code = "resync_required"
+	// ErrReadOnly: the server is a replica and takes writes only from its leader.
+	ErrReadOnly Code = "read_only_replica"
+	// ErrLockTimeout: another transaction has held a lock for too long. ErrTimeout: the batch
+	// took longer than query.MaxExecutionTime allows.
+	ErrLockTimeout Code = "lock_timeout"
+	ErrTimeout     Code = "timeout"
+	// ErrResultTooLarge: the results are larger than query.MaxResultSize or than an answer can
+	// be. What the batch has written may be in effect. A Cursor reads more.
+	ErrResultTooLarge Code = "result_too_large"
+	// ErrServerBusy: too much is at work. ErrRateLimited: too many logins or requests in a
+	// short time. The same succeeds later.
+	ErrServerBusy  Code = "server_busy"
+	ErrRateLimited Code = "rate_limited"
+	// ErrCursorNotFound: the cursor was read to its end or closed, or its session is over.
+	// ErrCursorExpired: nobody has asked it for a page for too long.
+	ErrCursorNotFound Code = "cursor_not_found"
+	ErrCursorExpired  Code = "cursor_expired"
+	// ErrSessionExpired: the session has come to its end. The next request opens another one.
+	ErrSessionExpired Code = "session_expired"
+	// ErrResyncRequired: this replica needs a new first copy, see Client.WaitReplica.
+	ErrResyncRequired Code = "resync_required"
 
 	// ErrDictionaryMismatch: the ids of the field names belong to a dictionary that the server
 	// does not have any more. It was started again, or the repository was replaced: the code does
@@ -128,7 +158,7 @@ const (
 	Applied
 )
 
-// String names the outcome.
+// String is "applied", "not applied" or "outcome unknown".
 func (o Outcome) String() string {
 	switch o {
 	case NotApplied:
@@ -195,7 +225,7 @@ func (e *Error) Error() string {
 	return text.String()
 }
 
-// Unwrap returns the cause.
+// Unwrap gives Err, for errors.Is and errors.As.
 func (e *Error) Unwrap() error { return e.Err }
 
 // Is matches the Code of the error, and those of the faults behind it.

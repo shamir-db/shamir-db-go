@@ -23,7 +23,7 @@ func WholeRepo(db, name string) Scope {
 	return Scope{call: "WholeRepo", db: db, repo: name, hasRepo: true}
 }
 
-// OneTable is one table.
+// OneTable is one table of a repository.
 func OneTable(db, repo, name string) Scope {
 	return Scope{call: "OneTable", db: db, repo: repo, table: name, hasRepo: true, isTable: true}
 }
@@ -195,7 +195,7 @@ func alterSubscription(call, name string, action form.Part) Op {
 	return Op{operation{made.Put("action", action)}}
 }
 
-// DropSubscriptionOp ends a subscription.
+// DropSubscriptionOp is the operation that DropSubscription makes. It needs Confirm.
 type DropSubscriptionOp struct{ operation }
 
 // DropSubscription ends a subscription. It needs Confirm. The data stays here, and becomes

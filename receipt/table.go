@@ -95,7 +95,7 @@ type Binding struct {
 	Priority    uint16 `shamir:"priority"`
 }
 
-// Bindings is the answer of ListValidators for one table.
+// Bindings is the answer of ListValidatorsOf.
 type Bindings struct {
 	Table      string    `shamir:"table"`
 	Validators []Binding `shamir:"validators"`

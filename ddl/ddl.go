@@ -107,7 +107,7 @@ func inRepo(made draft.Object, name string) draft.Object {
 	return made.Put("repo", draft.Name(name, "a repository"), "Repo")
 }
 
-// CreateDatabaseOp makes a database.
+// CreateDatabaseOp is the operation that CreateDatabase makes.
 type CreateDatabaseOp struct{ operation }
 
 // CreateDatabase makes an empty database: a repository comes next, see CreateRepo.
@@ -122,7 +122,7 @@ func (op CreateDatabaseOp) IfNotExists() CreateDatabaseOp {
 	return op
 }
 
-// DropDatabaseOp removes a database.
+// DropDatabaseOp is the operation that DropDatabase makes. It needs Confirm.
 type DropDatabaseOp struct{ operation }
 
 // DropDatabase removes a database. It needs Confirm, and Cascade when it still has

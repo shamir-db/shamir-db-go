@@ -27,7 +27,7 @@ func newUser(t *testing.T, owner *shamir.Client, name string) {
 // nobody is there to confirm its logout.
 func openWith(t *testing.T, transport string, with shamir.Credentials) (*shamir.Client, error) {
 	t.Helper()
-	client, err := shamir.Open(patient(t), theServer(t).endpoints[transport].String(), with,
+	client, err := shamir.Open(patient(t), theServer(t).Endpoints()[transport].String(), with,
 		shamir.WithPins(&knownServers), shamir.TrustNewServer())
 	if err == nil {
 		t.Cleanup(func() { _ = client.Close(patient(t)) })
@@ -60,7 +60,7 @@ func mustPingClient(t *testing.T, client *shamir.Client) {
 // The proof of the old password is bound to the connection, so each transport has its turn.
 func TestChangeOfThePassword(t *testing.T) {
 	owner := openAdmin(t)
-	for transport := range theServer(t).endpoints {
+	for transport := range theServer(t).Endpoints() {
 		t.Run(transport, func(t *testing.T) {
 			name := "go_changes_" + transport
 			newUser(t, owner, name)

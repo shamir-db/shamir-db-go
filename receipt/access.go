@@ -61,19 +61,22 @@ type User struct {
 	Database  string `shamir:"database,nullzero"`
 }
 
-// UserCreated is the reply to CreateScramUserRequest.
+// UserCreated is the reply to CreateScramUserRequest. ID is not the number that Chown and the
+// groups take: that is User.ID.
 type UserCreated struct {
 	Name string `shamir:"name"`
 	ID   []byte `shamir:"user_id"`
 }
 
-// Privilege is the reply to SetSuperuserRequest and SetReplicatorRequest.
+// Privilege is the reply to GrantSuperuserRequest, RevokeSuperuserRequest and those about a
+// replicator. On says whether the user has the right now.
 type Privilege struct {
 	User string `shamir:"user"`
 	On   bool   `shamir:"on"`
 }
 
-// SessionsEnded is the reply to a logout and to KickSessionRequest.
+// SessionsEnded is the reply to LogoutRequest, LogoutEverywhereRequest, KickSessionRequest and
+// KickAllSessionsRequest: how many sessions have ended.
 type SessionsEnded struct {
 	Count uint32 `shamir:"count"`
 }
@@ -88,7 +91,7 @@ type AuthKeyAdded struct {
 	Key AuthKey `shamir:"key"`
 }
 
-// AuthKey is a login key.
+// AuthKey is a login key as the server lists it: with its public half only.
 type AuthKey struct {
 	ID          string `shamir:"kid"`
 	Algorithm   string `shamir:"algorithm"`

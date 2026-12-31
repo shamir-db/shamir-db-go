@@ -215,7 +215,8 @@ func (o *options) keep(store identity.Store) {
 	o.stores++
 }
 
-// WithLimits changes limits.
+// WithLimits sets the deadlines and numbers of a client, all of them: what is zero in limits is
+// the default, also when an option before has set it.
 func WithLimits(limits Limits) Option {
 	return func(o *options) {
 		if min(limits.Connect, limits.Login, limits.Write, limits.Answer) < 0 || min(limits.Requests, limits.Retries) < 0 {

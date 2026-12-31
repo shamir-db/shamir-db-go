@@ -9,7 +9,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// CreateTableOp makes a table.
+// CreateTableOp is the operation that CreateTable makes.
 type CreateTableOp struct {
 	operation
 	step
@@ -49,7 +49,7 @@ func (op CreateTableOp) Retention(retention Retention) CreateTableOp {
 	return op
 }
 
-// DropTableOp removes a table.
+// DropTableOp is the operation that DropTable makes. It needs Confirm.
 type DropTableOp struct{ operation }
 
 // DropTable removes a table with its records. It needs Confirm. A table that a foreign key
@@ -83,7 +83,7 @@ func (op DropTableOp) Confirm() DropTableOp {
 	return op
 }
 
-// RenameTableOp gives a table another name.
+// RenameTableOp is the operation that RenameTable makes.
 type RenameTableOp struct {
 	operation
 	step
@@ -313,7 +313,8 @@ func (op PurgeHistoryOp) Confirm() PurgeHistoryOp {
 	return op
 }
 
-// ChangesSinceOp reads the changes of a repository.
+// ChangesSinceOp is the operation that ChangesSince makes. Client.ChangesSince asks it page after
+// page, and finds a gap.
 type ChangesSinceOp struct{ operation }
 
 // ChangesSince gives what was committed in a repository after this version, as far as its

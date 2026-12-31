@@ -95,7 +95,7 @@ type ReplicaState struct {
 	Rest                 map[string]any `shamir:",rest"`
 }
 
-// MigrationStatus is the answer about the application migrations of a database.
+// MigrationStatus is the answer of migration.Status.
 type MigrationStatus struct {
 	ProtocolVersion uint16 `shamir:"protocol_version"`
 	Target          struct {
@@ -130,7 +130,8 @@ type AppliedMigration struct {
 	Checksum []byte `shamir:"checksum"`
 }
 
-// MigrationPlan is what a migration would do.
+// MigrationPlan is the answer of migration.Plan, and of migrate.Set.Plan: what the next migration
+// would do.
 type MigrationPlan struct {
 	ProtocolVersion uint16 `shamir:"protocol_version"`
 	Migration       struct {
@@ -162,7 +163,7 @@ type PlannedOperation struct {
 	AffectedDatabaseRegistrations []string `shamir:"affected_database_registrations"`
 }
 
-// MigrationResult is what became of a migration that was applied.
+// MigrationResult is the answer of migration.Apply: what became of the migration.
 type MigrationResult struct {
 	ProtocolVersion uint16 `shamir:"protocol_version"`
 	ID              string `shamir:"migration_id"`

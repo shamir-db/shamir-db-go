@@ -1,0 +1,121 @@
+# Large tables
+
+An answer has to fit into memory, here and in the server, and the server gives 10 MiB for a
+batch that asks for nothing else. There are two ways to read more than that.
+
+## All of it: a cursor
+
+A cursor gives the records of a query page by page, and the loop asks for the next page by
+itself:
+
+```go
+cursor, err := client.Cursor(ctx, db, query.From("orders"), shamir.PageSize(1000))
+if err != nil {
+	return err
+}
+sum := 0
+for order, err := range shamir.Rows[Order](ctx, cursor) {
+	if err != nil {
+		return err
+	}
+	sum += order.Total
+}
+fmt.Println("all orders together:", sum)
+```
+
+```text
+all orders together: 145
+```
+
+- All records are those of the moment in which the cursor was opened, whatever is written
+  meanwhile.
+- The end of the loop closes the cursor, also a `break` or a `return`.
+- An error is the last thing of the loop: when a page is lost, the loop says so and never leaves
+  records out in silence.
+- The server ends a cursor that nobody has asked for a page for a minute, and each one after 10
+  minutes. So do not wait for a person inside of the loop.
+- The query has neither `Limit` nor `Offset`: a cursor gives everything that matches.
+
+When the connection breaks for good, open another cursor and begin again. A program that has to
+go on where it was orders the records by a unique field, remembers the last one that it has
+finished with, and begins the next cursor with `Where(query.Field("number").Gt(last))`.
+
+Every page is as much work for the server as the whole query. For a table of many millions of
+records take large pages, up to 10,000 records, or read parts of the table by a condition that
+an index answers.
+
+## One page after the other: a list for people
+
+A cursor lives for minutes, a person who turns pages takes longer. `After` goes on behind a
+record by its values of `OrderBy`, and needs nothing on the server between two pages:
+
+```go
+// page gives the two orders behind the last one of the page before, the most expensive first.
+func page(ctx context.Context, client *shamir.Client, db string, last *shamir.Row) ([]shamir.Row, error) {
+	orders := query.From("orders").OrderBy(query.Field("total").Desc()).Limit(2)
+	if last != nil {
+		orders = orders.After(last.Fields["total"]).AfterID(last.ID)
+	}
+	result, err := client.Run(ctx, db, orders)
+	if err != nil {
+		return nil, err
+	}
+	return result.Rows, nil
+}
+```
+
+```go
+var last *shamir.Row
+for {
+	rows, err := page(ctx, client, db, last)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	var totals []any
+	for _, row := range rows {
+		totals = append(totals, row.Fields["total"])
+	}
+	fmt.Println(totals...)
+	last = &rows[len(rows)-1]
+}
+```
+
+```text
+50 45
+30 20
+```
+
+`AfterID` keeps records with the same total from being lost or shown twice. In a web page the
+value and the id of the last record stand in the link to the next page. `Offset` works too, but
+the server reads all that it leaves out.
+
+## Write many records
+
+One `query.Insert` takes many records and stores all of them or none. Cut a long list into parts
+of about a thousand, and let only the ids come back:
+
+```go
+for part := range slices.Chunk(records, 1000) {
+	_, err := client.Run(ctx, db, query.Insert("notes", part...).Returning(query.Identity()))
+	if err != nil {
+		return err
+	}
+}
+count, err := shamir.Fetch[struct {
+	Notes int `shamir:"notes"`
+}](ctx, client, db, query.From("notes").Select(query.CountAll().As("notes")))
+if err != nil {
+	return err
+}
+fmt.Println(count.Notes, "notes")
+```
+
+```text
+2500 notes
+```
+
+A program that may be interrupted here gives each record a key of its own, so that it can send
+the same part again: [When nobody knows](../program/errors.md#when-nobody-knows).

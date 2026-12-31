@@ -187,8 +187,11 @@ jobs:
         with:
           go-version: '1.27.x'
           cache: false
-      # A test that was skipped or did not run fails the job.
-      - name: Live tests
+      # Each test and each example of the guide that the sources have is among those that
+      # passed, by its name; a skipped one, also a part of a test, fails the job. The examples
+      # stand in files of tests, so that nobody can import them. One package after the other:
+      # each starts servers of its own.
+      - name: Live tests and the examples of the guide
         env:
           SHAMIR_LIVE_REQUIRED: '1'
           PROGRAM: ${{ steps.server.outputs.program }}
@@ -199,15 +202,17 @@ jobs:
           test -x "$SHAMIR_SERVER_BIN"
           sha256sum "$SHAMIR_SERVER_BIN"
           log="$RUNNER_TEMP/live.log"
-          go test -race -count=1 -timeout 10m -v ./tests/live 2>&1 | tee "$log"
+          go test -race -count=1 -p 1 -timeout 15m -v ./tests/live ./docs/examples/... 2>&1 | tee "$log"
           if grep -E '^[[:space:]]*--- SKIP' "$log"; then
             echo 'a live test was skipped' >&2
             exit 1
           fi
-          expected="$(cat tests/live/*_test.go | grep -Ec '^func Test[A-Za-z]+\(t \*testing\.T\)' || true)"
-          passed="$(grep -Ec '^--- PASS' "$log" || true)"
-          if [ "$expected" -eq 0 ] || [ "$passed" -ne "$expected" ]; then
-            echo "$passed live tests passed, the sources have $expected" >&2
+          git ls-files -- 'tests/live/*_test.go' 'docs/examples/*_test.go' | xargs cat |
+            sed -nE 's/^func ((Test|Example)[A-Za-z0-9_]*)\(.*/\1/p' | grep -vx TestMain | sort > "$RUNNER_TEMP/expected"
+          sed -nE 's/^--- PASS: ((Test|Example)[A-Za-z0-9_]*) .*/\1/p' "$log" | sort > "$RUNNER_TEMP/passed"
+          test -s "$RUNNER_TEMP/expected"
+          if ! diff "$RUNNER_TEMP/expected" "$RUNNER_TEMP/passed"; then
+            echo 'the tests that passed (>) are not those of the sources (<)' >&2
             exit 1
           fi
 

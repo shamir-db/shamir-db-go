@@ -63,7 +63,7 @@ type FunctionEntry struct {
 	Kind string `shamir:"kind"`
 }
 
-// Validators is the answer of ListValidators for the whole server.
+// Validators is the answer of ListValidators.
 type Validators struct {
 	Validators []ValidatorEntry `shamir:"validators"`
 }

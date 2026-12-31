@@ -31,7 +31,7 @@ const (
 // overEveryTransport runs test for each listener of the server.
 func overEveryTransport(t *testing.T, test func(t *testing.T, c link.Config)) {
 	s := theServer(t)
-	for name, endpoint := range s.endpoints {
+	for name, endpoint := range s.Endpoints() {
 		t.Run(name, func(t *testing.T) { test(t, trusting(endpoint)) })
 	}
 }

@@ -110,7 +110,7 @@ type ExportCancelled struct {
 	Cancelled bool `shamir:"cancelled"`
 }
 
-// Cancelled is the answer of CancelRequest, CancelTx and CancelCursorAdmin: "cancelled",
+// Cancelled is the answer of CancelRequest, CancelTx and CancelCursor: "cancelled",
 // "already_finished", "already_committing" or "not_cancellable".
 type Cancelled struct {
 	Outcome string `shamir:"outcome"`
@@ -166,7 +166,7 @@ type Shape struct {
 	Cost
 }
 
-// Cost counts executions.
+// Cost is how often queries were run, how long all of that took, and how many have failed.
 type Cost struct {
 	Executions uint64 `shamir:"executions"`
 	TotalNanos uint64 `shamir:"total_nanos"`

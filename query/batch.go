@@ -172,7 +172,8 @@ func (b Batch) Name(name string) Batch {
 	return b
 }
 
-// Transactional stores everything or nothing.
+// Transactional makes one transaction of the batch, which stores everything or nothing. All of
+// its tables are in one repository.
 func (b Batch) Transactional() Batch {
 	b.transactional = true
 	return b
@@ -688,7 +689,8 @@ func (op SubscribeOp) Operation() form.Part {
 	return o.Part()
 }
 
-// UnsubscribeOp ends a subscription.
+// UnsubscribeOp is the operation that Unsubscribe makes. Subscription.Close of the client sends
+// it by itself.
 type UnsubscribeOp struct {
 	id    uint64
 	given bool

@@ -307,7 +307,7 @@ func (r ResultRef) Count() Expr { return r.at("count") }
 // Row is one row, the first one is 0.
 func (r ResultRef) Row(index uint64) RowRef { return RowRef{result: r, index: index} }
 
-// First is Row(0).
+// First is the first row, Row(0).
 func (r ResultRef) First() RowRef { return r.Row(0) }
 
 // inside goes on to a field. A name that the path would read as something else is

@@ -20,7 +20,7 @@ const (
 	InMemory Engine = "in_memory"
 )
 
-// CreateRepoOp makes a repository.
+// CreateRepoOp is the operation that CreateRepo makes.
 type CreateRepoOp struct {
 	operation
 	durability durability
@@ -155,7 +155,7 @@ func ChangelogMaxBytes(bytes uint64) DurabilityOption {
 	return setting("ChangelogMaxBytes", "changelog_retention_max_bytes", draft.Positive(bytes, "the size"))
 }
 
-// DropRepoOp removes a repository.
+// DropRepoOp is the operation that DropRepo makes. It needs Confirm.
 type DropRepoOp struct{ operation }
 
 // DropRepo removes a repository. It needs Confirm, and Cascade when it still has tables.

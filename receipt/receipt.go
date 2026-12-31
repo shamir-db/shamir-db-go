@@ -57,7 +57,8 @@ type Tables struct {
 	Repo   string   `shamir:"repo"`
 }
 
-// Names is the answer of an operation on the field names of a repository.
+// Names is the answer of the two operations on the field names of a repository, which only the
+// client itself sends.
 type Names struct {
 	// Incarnation names the dictionary that the server has in memory now. It is another one after
 	// a restart too, so it does not tell one repository from the next one: see Repo.LineageID.

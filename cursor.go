@@ -12,7 +12,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/query"
 )
 
-// CursorOption changes a cursor.
+// CursorOption changes a cursor of Client.Cursor: PageSize.
 type CursorOption func(*cursorSettings)
 
 type cursorSettings struct{ pageSize uint32 }

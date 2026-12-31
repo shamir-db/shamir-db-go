@@ -25,7 +25,7 @@ type Request interface {
 // confirms an operation that destroys something.
 type NamedJSON string
 
-// Named gives the text.
+// Named gives the text as it is. It is read, and refused, when it is sent.
 func (text NamedJSON) Named() ([]byte, error) { return []byte(text), nil }
 
 // Format shows how long the text is, whatever the verb is: a log is no place for the values

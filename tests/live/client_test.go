@@ -53,7 +53,7 @@ func (m *pinMemory) Save(_ context.Context, server string, previous *shamir.Pin,
 // openClient opens the public client over one of the listeners. The test closes it.
 func openClient(t *testing.T, transport, account, password string) *shamir.Client {
 	t.Helper()
-	endpoint := theServer(t).endpoints[transport]
+	endpoint := theServer(t).Endpoints()[transport]
 	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
 		shamir.WithPins(&knownServers), shamir.TrustNewServer())
 	if err != nil {
@@ -128,7 +128,7 @@ func byName(table string) query.Query { return query.From(table).OrderBy(query.F
 
 // Tables, records and their types over every transport.
 func TestClientOnEveryTransport(t *testing.T) {
-	for transport := range theServer(t).endpoints {
+	for transport := range theServer(t).Endpoints() {
 		t.Run(transport, func(t *testing.T) {
 			client := openClient(t, transport, superuser, adminPassword)
 			db := newDatabase(t, client, "users")

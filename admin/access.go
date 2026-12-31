@@ -19,10 +19,10 @@ func resource(kind string, part form.Part) Resource {
 	return Resource{kind: kind, tree: value.Object{{Name: kind, Value: part.Tree}}, err: part.Err}
 }
 
-// Database is a database.
+// Database is a database. Whoever works with something in it needs `r` and `x` here.
 func Database(name string) Resource { return resource("database", draft.Name(name, "a database")) }
 
-// Repo is a repository of a database.
+// Repo is a repository of a database. Whoever works with one of its tables needs `x` here.
 func Repo(db, name string) Resource {
 	return resource("store", place([]string{"a database", "a repository"}, db, name))
 }
