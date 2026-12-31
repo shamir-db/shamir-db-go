@@ -48,12 +48,13 @@ func (c *conn) Read(p []byte) (int, error) {
 }
 
 // meaning says what an end of the reading was: io.EOF for one that the server has meant for
-// this client, which only the code 0 says, and another error for everything else.
+// this client, and another error for everything else. Such an end has two parts. The first is
+// the end of the stream, which the library gives only behind all bytes before it. The second is
+// the close of the connection, which follows when the first was acknowledged: its code is 0,
+// and another one when the server stops. One part alone says nothing, as after a cut.
 func (c *conn) meaning(err error) error {
 	isEnd := errors.Is(err, io.EOF)
 	if isEnd {
-		// The server ends its stream also when it stops, and closes the connection when that was
-		// acknowledged. Without the code nobody knows why, as after a cut.
 		err = c.closed()
 	}
 	var closed *quicgo.ApplicationError
@@ -61,12 +62,12 @@ func (c *conn) meaning(err error) error {
 	switch {
 	case isClosed && closed.ErrorCode == codeShutdown:
 		return fmt.Errorf("the server is stopping: %w", err)
-	case isClosed && closed.ErrorCode == codeNormal && !isEnd && !c.tail.hasAll():
-		return fmt.Errorf("this version of quic-go may have lost what the server has sent last: %w", err)
-	case isClosed && closed.ErrorCode == codeNormal:
+	case isEnd && isClosed && closed.ErrorCode == codeNormal:
 		return io.EOF
 	case isEnd:
 		return fmt.Errorf("the server has ended the stream, and nobody knows why: %w", err)
+	case isClosed && closed.ErrorCode == codeNormal:
+		return fmt.Errorf("the connection was closed before the end of the stream: %w", err)
 	}
 	return err
 }

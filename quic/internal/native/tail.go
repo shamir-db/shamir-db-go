@@ -12,14 +12,13 @@ import (
 // tail saves the last bytes of the server. The server closes the connection as soon as the
 // library has acknowledged everything, and the library throws away at a close what nobody has
 // read yet: the reader would lose the last replies of a server that stops. So the loop of the
-// connection waits at the close until all that has arrived was read.
+// connection waits at the close until all that has arrived was read, the end of the stream too.
 //
 // The only place at which the library lets somebody in between is its log: RecordEvent is called
 // for a packet after its frames were handled, and before the connection ends because of them.
 // That holds for quic-go v0.67.0, the only version this was tested with. When another one, which
-// a program can get by another dependency, does it in another order, conn.Read sees a close that
-// tail has not seen, or less than has arrived here, and says so. TestNothingIsLostAtAClose fails
-// then.
+// a program can get by another dependency, does it in another order, conn.Read gets a close
+// without the end of the stream, which is an error. TestNothingIsLostAtAClose fails then.
 type tail struct {
 	// ended is closed when the server has ended its stream, over when this side ends the
 	// connection, and taken when the close has to wait no longer.
@@ -30,8 +29,9 @@ type tail struct {
 
 	mu sync.Mutex
 	// arrived is what the library has of the stream, and read counts what the reader has got.
-	arrived parts.Parts
-	read    int64
+	// size is the length of the stream once isEnded says that it is known.
+	arrived    parts.Parts
+	read, size int64
 	// failed: the reader has got an error, so there is nothing more for it.
 	isEnded, isHeld, isTaken, failed bool
 }
@@ -53,18 +53,16 @@ func (t *tail) took(n int, err error) {
 
 // settle needs the mutex.
 func (t *tail) settle() {
-	if t.isHeld && !t.isTaken && (t.failed || t.read >= t.arrived.Front()) {
+	if !t.isHeld || t.isTaken {
+		return
+	}
+	// With the whole stream there the reader comes to its end, which is an error for it. Else it
+	// waits for ever behind the last byte before the gap.
+	isWhole := t.isEnded && t.arrived.Front() >= t.size
+	if t.failed || !isWhole && t.read >= t.arrived.Front() {
 		t.isTaken = true
 		close(t.taken)
 	}
-}
-
-// hasAll reports whether the close of the server came by here, and the reader has got all that
-// had arrived before it.
-func (t *tail) hasAll() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.isHeld && t.read >= t.arrived.Front()
 }
 
 // AddProducer implements qlogwriter.Trace.
@@ -95,7 +93,7 @@ func (t *tail) add(begin, end int64, isLast bool) {
 	defer t.mu.Unlock()
 	t.arrived.Add(begin, end)
 	if isLast && !t.isEnded {
-		t.isEnded = true
+		t.isEnded, t.size = true, end
 		close(t.ended)
 	}
 }

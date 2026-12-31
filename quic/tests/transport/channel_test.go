@@ -129,19 +129,18 @@ func TestFrameIsCutAtEachByte(t *testing.T) {
 	})
 }
 
-// TestCodes: the server may close the connection and not the stream before. One code is an end
-// that it has meant for this client. A server that stops is another matter, and all other codes
-// are failures.
+// TestCodes: a server that means this client ends the stream before it closes the connection.
+// So whatever the code is, a close alone is no such end.
 func TestCodes(t *testing.T) {
 	noGoroutinesLeft(t, "codes", func(t *testing.T) {
-		for code, isEnd := range map[quicgo.ApplicationErrorCode]bool{0: true, 1: false, 2: false, 0x100: false} {
+		for _, code := range []quicgo.ApplicationErrorCode{0, 1, 2, 0x100} {
 			client, server := connect(t, native.Limits{}, listen.Options{Write: func(c *listen.Conn, _ int) bool {
 				_ = c.QUIC.CloseWithError(code, "")
 				return false
 			}})
 			_ = server.Write([]byte("not sent"))
 			_, err := client.Read(patient(t), limit)
-			if wantFault(t, "a close", err, fault.ErrTransport); errors.Is(err, fault.ErrEnded) != isEnd {
+			if wantFault(t, "a close", err, fault.ErrTransport); errors.Is(err, fault.ErrEnded) {
 				t.Errorf("the code %#x: %v", uint64(code), err)
 			}
 			client.Close(0)

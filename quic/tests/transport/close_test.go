@@ -82,7 +82,7 @@ func TestNothingIsLostAtAClose(t *testing.T) {
 	}{
 		"the end of a session":       {func(c *listen.Conn) { _ = c.Close() }, true},
 		"a server that stops":        {(*listen.Conn).Stop, false},
-		"a close without an end":     {closing(0), true},
+		"a close without an end":     {closing(0), false},
 		"a stop without an end":      {closing(1), false},
 		"a failure behind the bytes": {closing(7), false},
 		"a failure behind the end":   {func(c *listen.Conn) { c.Leave(listen.CodeCut) }, false},
@@ -102,22 +102,23 @@ func TestNothingIsLostAtAClose(t *testing.T) {
 
 // Another version of the library may close without a word to its log, or say it and not wait.
 // What it has thrown away then is lost, and its close is not taken for the end that the server
-// has meant.
+// has meant, although the server has done all for that.
 func TestACloseThatWasNotHeld(t *testing.T) {
 	for name, other := range map[string]native.Limits{"deaf": {Deaf: true}, "hasty": {Hasty: true}} {
 		noGoroutinesLeft(t, name, func(t *testing.T) {
-			c := ending(t, other, []byte("a"), closing(0))
-			// A write fails when the library has given up the stream, and with it what is not read.
+			c := ending(t, other, []byte("a"), func(c *listen.Conn) { _ = c.Close() })
+			// A read of nothing takes nothing, and fails once the library has given up what is not
+			// read. A write fails a moment before that.
 			for limit := time.Now().Add(peer.Patience); ; time.Sleep(time.Millisecond) {
-				if _, err := c.Write([]byte("b")); err != nil {
+				if _, err := c.Read(nil); err != nil {
 					break
 				}
 				if time.Now().After(limit) {
 					t.Fatal("the connection does not end")
 				}
 			}
-			if got, err := io.ReadAll(c); err == nil {
-				t.Errorf("a close behind lost bytes looks like an end, after %q", got)
+			if got, err := io.ReadAll(c); err == nil || len(got) != 0 {
+				t.Errorf("behind a close that has lost everything: %q, %v", got, err)
 			}
 		})
 	}

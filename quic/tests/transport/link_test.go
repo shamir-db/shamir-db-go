@@ -96,12 +96,12 @@ func TestLoginThatEndsAtEachFrame(t *testing.T) {
 		target error
 	}{
 		"refused":         {func(c *listen.Conn) { _ = c.Close() }, fault.ErrLoginRefused},
-		"refused at once": {closing(0), fault.ErrLoginRefused},
 		"stopped":         {(*listen.Conn).Stop, fault.ErrTransport},
 		"stopped at once": {closing(1), fault.ErrTransport},
 		"cut":             {closing(7), fault.ErrTransport},
-		// The end of the stream alone says nothing: the server may be stopping.
-		"cut behind the stream": {func(c *listen.Conn) { c.Leave(listen.CodeCut) }, fault.ErrTransport},
+		// Each half of a refusal alone says nothing.
+		"closed without an end": {closing(0), fault.ErrTransport},
+		"cut behind the end":    {func(c *listen.Conn) { c.Leave(listen.CodeCut) }, fault.ErrTransport},
 	} {
 		noGoroutinesLeft(t, name, func(t *testing.T) {
 			for at, stage := range stages {
