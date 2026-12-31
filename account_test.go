@@ -202,6 +202,19 @@ func TestAccountInOtherLetters(t *testing.T) {
 	}
 }
 
+// A session deadline above the signed nanosecond range remains an absolute UTC time.
+func TestSessionDeadlineBeyondMaxInt64Nanoseconds(t *testing.T) {
+	want := time.Unix(9_223_372_036, 978_232_596).UTC()
+	server, addr := serve(t, nil, func(server *peer.Server) {
+		server.Now = func() time.Time { return want.Add(-8 * time.Hour) }
+	})
+	client := open(t, server, addr, shamir.Key(peer.Account, peer.KeyID, server.Signer()))
+	got := client.Session().Ends
+	if !got.Equal(want) || got.Location() != time.UTC {
+		t.Errorf("session ends at %v (%v), want %v (UTC)", got, got.Location(), want)
+	}
+}
+
 // What the client knows of the server, with a change of its key that is under way.
 func TestSessionOfTheClient(t *testing.T) {
 	server, addr := serve(t, nil)

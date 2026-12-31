@@ -92,9 +92,9 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 // needs a pointer, a slice, a map, an any or `nullzero`. Only a float32 rounds. A field that the
 // record does not have keeps the zero value of its type. A text is also read into a value.Decimal,
 // a value.RecordID, a big.Int and every type with UnmarshalText, such as time.Time. For an
-// administrative receipt or root reply only, recognized temporal member names are converted from
-// their wire units to time.Time or time.Duration; record fields and function values are never
-// converted by member name.
+// administrative receipt or root reply only, recognized temporal members of protocol structures
+// are converted from their wire units to time.Time or time.Duration; opaque payloads such as
+// record values, schema defaults and audit details keep their ordinary value-decoding rules.
 //
 // Every error is an *Error. Its place leads to the value, and no error shows one. Its outcome
 // is Applied: the request itself has run.
@@ -380,7 +380,7 @@ func decodeMap(target reflect.Value, v any, temporalFields bool) error {
 	out := reflect.MakeMapWithSize(typ, len(members))
 	for name, member := range members {
 		inner := reflect.New(typ.Elem()).Elem()
-		if err := decode(inner, member, temporalFields); err != nil {
+		if err := decode(inner, member, temporalFields && !opaqueTemporalField(name)); err != nil {
 			return inside(err, fmt.Sprintf("field %q", name))
 		}
 		out.SetMapIndex(reflect.ValueOf(name).Convert(typ.Key()), inner)
@@ -405,14 +405,15 @@ func decodeStruct(target reflect.Value, members map[string]any, id any, temporal
 		if !given || member == nil && field.NullZero {
 			continue
 		}
-		if temporalFields {
+		fieldTemporal := temporalFields && !opaqueTemporalField(field.Name)
+		if fieldTemporal {
 			converted, err := temporal(field.Name, member, field.Type)
 			if err != nil {
 				return inside(err, fmt.Sprintf("field %q", field.Name))
 			}
 			member = converted
 		}
-		if err := decode(target.FieldByIndex(field.Index), member, temporalFields); err != nil {
+		if err := decode(target.FieldByIndex(field.Index), member, fieldTemporal); err != nil {
 			return inside(err, fmt.Sprintf("field %q", field.Name))
 		}
 	}
@@ -427,6 +428,17 @@ func decodeStruct(target reflect.Value, members map[string]any, id any, temporal
 	}
 	target.FieldByIndex(l.Rest).Set(reflect.ValueOf(rest))
 	return nil
+}
+
+// opaqueTemporalField names protocol members whose contents belong to the user, not the protocol.
+// Their descendants use ordinary value-decoding rules even when the enclosing answer is a receipt.
+func opaqueTemporalField(name string) bool {
+	switch name {
+	case "value", "default", "one_of", "details", "result":
+		return true
+	default:
+		return false
+	}
 }
 
 // temporalFieldNames lists the receipt members that use time units.

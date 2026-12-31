@@ -42,6 +42,47 @@ type temporalRecord struct {
 	Elapsed time.Duration `shamir:"elapsed_ns"`
 }
 
+type temporalUserFields struct {
+	TTL       time.Duration `shamir:"ttl_ms"`
+	CreatedAt time.Time     `shamir:"created_at_ns"`
+}
+
+type temporalUserMap map[string]temporalUserFields
+
+type temporalUserOptions struct {
+	OneOf []temporalUserFields `shamir:"one_of"`
+}
+
+type typedJournalValueChange struct {
+	Value temporalUserFields `shamir:"value"`
+}
+
+type typedJournalValueEvent struct {
+	Timestamp time.Time                 `shamir:"timestamp_ns"`
+	Changes   []typedJournalValueChange `shamir:"changes"`
+}
+
+type typedJournalUserValues struct {
+	Events []typedJournalValueEvent `shamir:"events"`
+}
+
+type defaultUserRule struct {
+	Default temporalUserFields `shamir:"default"`
+}
+
+type defaultUserValues struct {
+	Rules []defaultUserRule `shamir:"schema"`
+}
+
+type auditUserRecord struct {
+	Time    time.Time          `shamir:"time_ns"`
+	Details temporalUserFields `shamir:"details"`
+}
+
+type auditUserValues struct {
+	Records []auditUserRecord `shamir:"records"`
+}
+
 type timeTextRecord struct {
 	At time.Time `shamir:"at"`
 }
@@ -248,6 +289,61 @@ func TestDecodeTemporalReceipts(t *testing.T) {
 	if err != nil || userDuration.Wait != time.Second {
 		t.Errorf("user duration decode changed: %+v, %v", userDuration, err)
 	}
+}
+
+func TestDecodeTemporalReceiptPayloads(t *testing.T) {
+	userFields := map[string]any{"ttl_ms": int64(1250), "created_at_ns": "2026-12-30T10:00:00Z"}
+	row, err := shamir.Decode[temporalUserFields](rows(userFields))
+	want := temporalUserFields{TTL: 1250, CreatedAt: time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)}
+	if err != nil || !reflect.DeepEqual(row, want) {
+		t.Fatalf("ordinary user fields = %+v, %v; want %+v", row, err, want)
+	}
+
+	typedJournal, typedJournalErr := shamir.Decode[typedJournalUserValues](&shamir.Result{Receipt: map[string]any{
+		"events": []any{map[string]any{
+			"timestamp_ns": uint64(1_700_000_000_000_000_001),
+			"changes":      []any{map[string]any{"value": userFields}},
+		}},
+	}})
+	if typedJournalErr != nil ||
+		!typedJournal.Events[0].Timestamp.Equal(time.Unix(0, 1_700_000_000_000_000_001).UTC()) ||
+		!reflect.DeepEqual(typedJournal.Events[0].Changes[0].Value, row) {
+		t.Errorf("typed journal protocol and payload fields = %+v, %v; ordinary row = %+v", typedJournal, typedJournalErr, row)
+	}
+
+	defaults, defaultErr := shamir.Decode[defaultUserValues](&shamir.Result{Receipt: map[string]any{
+		"schema": []any{map[string]any{"default": userFields}},
+	}})
+	if defaultErr != nil || !reflect.DeepEqual(defaults.Rules[0].Default, row) {
+		t.Errorf("schema default = %+v, %v; ordinary row = %+v", defaults, defaultErr, row)
+	}
+	function, functionErr := shamir.Decode[temporalUserFields](&shamir.Result{Value: userFields})
+	if functionErr != nil || !reflect.DeepEqual(function, row) {
+		t.Errorf("function result = %+v, %v; ordinary row = %+v", function, functionErr, row)
+	}
+	audit, auditErr := shamir.Decode[auditUserValues](&shamir.Reply{Kind: "read_audit", Members: map[string]any{
+		"records": []any{map[string]any{
+			"time_ns": uint64(1_700_000_000_000_000_005), "details": userFields,
+		}},
+	}})
+	if auditErr != nil || !reflect.DeepEqual(audit.Records[0].Details, row) ||
+		!audit.Records[0].Time.Equal(time.Unix(0, 1_700_000_000_000_000_005).UTC()) {
+		t.Errorf("audit details = %+v, %v; ordinary row = %+v", audit, auditErr, row)
+	}
+
+	options, optionsErr := shamir.Decode[temporalUserOptions](&shamir.Result{Receipt: map[string]any{
+		"one_of": []any{userFields},
+	}})
+	if optionsErr != nil || !reflect.DeepEqual(options.OneOf, []temporalUserFields{row}) {
+		t.Errorf("one_of user payload = %+v, %v; ordinary row = %+v", options, optionsErr, row)
+	}
+	mapEdge, mapEdgeErr := shamir.Decode[temporalUserMap](&shamir.Result{Receipt: map[string]any{
+		"value": userFields,
+	}})
+	if mapEdgeErr != nil || !reflect.DeepEqual(mapEdge["value"], row) {
+		t.Errorf("map value user payload = %+v, %v; ordinary row = %+v", mapEdge, mapEdgeErr, row)
+	}
+
 }
 
 func TestDecodeSchemaDefaultPresenceRoundTrips(t *testing.T) {
