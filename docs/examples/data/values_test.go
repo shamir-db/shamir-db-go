@@ -13,29 +13,60 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
+type Size struct {
+	Width  int `shamir:"width"`
+	Height int `shamir:"height"`
+}
+
 type Product struct {
-	Name   string        `shamir:"name"`
-	Price  value.Decimal `shamir:"price"`
-	Weight *float64      `shamir:"weight"`
-	Tags   []string      `shamir:"tags"`
-	Size   struct {
-		Width  int `shamir:"width"`
-		Height int `shamir:"height"`
-	} `shamir:"size"`
-	Since time.Time      `shamir:"since"`
-	Rest  map[string]any `shamir:",rest"`
+	Name   string         `shamir:"name"`
+	Price  value.Decimal  `shamir:"price"`
+	Weight *float64       `shamir:"weight"`
+	Tags   []string       `shamir:"tags"`
+	Size   Size           `shamir:"size"`
+	Since  time.Time      `shamir:"since"`
+	Note   string         `shamir:"note,omitzero"`
+	Rest   map[string]any `shamir:",rest"`
 }
 
 func Example_struct() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		since := time.Date(2026, time.March, 1, 9, 30, 0, 0, time.UTC)
+		_, err := client.Run(ctx, db, query.Insert("products", Product{
+			Name:  "lamp",
+			Price: "19.90",
+			Tags:  []string{"light", "home"},
+			Size:  Size{Width: 12, Height: 40},
+			Since: since,
+			Rest:  map[string]any{"colour": "red"},
+		}))
+		if err != nil {
+			return err
+		}
+		read, err := client.Run(ctx, db, query.From("products"))
+		if err != nil {
+			return err
+		}
+		fmt.Println(read.Rows[0].Fields)
+		lamp, err := shamir.Decode[Product](read)
+		if err != nil {
+			return err
+		}
+		fmt.Println(lamp.Name, lamp.Price, lamp.Size.Height, lamp.Since.Equal(since), lamp.Rest)
+		return nil
+	})
+	// Output:
+	// map[colour:red name:lamp price:19.90 since:2026-03-01T09:30:00Z size:map[height:40 width:12] tags:[light home] weight:<nil>]
+	// lamp 19.90 40 true map[colour:red]
+}
+
+func Example_structInAMap() {
+	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		_, err := client.Run(ctx, db, query.Insert("products", map[string]any{
-			"name":   "lamp",
-			"price":  value.Decimal("19.90"),
-			"tags":   []string{"light", "home"},
-			"size":   map[string]any{"width": 12, "height": 40},
-			"since":  since.Format(time.RFC3339Nano),
-			"colour": "red",
+			"name":  "lamp",
+			"size":  Size{Width: 12, Height: 40},
+			"boxes": []Size{{20, 50}, {60, 50}},
+			"seen":  query.Fn("datetime/now"),
 		}))
 		if err != nil {
 			return err
@@ -44,13 +75,24 @@ func Example_struct() {
 		if err != nil {
 			return err
 		}
-		fmt.Println(lamp.Name, lamp.Price, lamp.Tags, lamp.Size.Height)
-		fmt.Println(lamp.Weight == nil, lamp.Since.Equal(since), lamp.Rest)
+		fmt.Println(lamp.Size.Height, lamp.Rest["boxes"])
 		return nil
 	})
 	// Output:
-	// lamp 19.90 [light home] 40
-	// true true map[colour:red]
+	// 40 [map[height:50 width:20] map[height:50 width:60]]
+}
+
+func Example_refusedStruct() {
+	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
+		_, err := client.Run(ctx, db, query.Insert("products", []Product{
+			{Name: "cup", Price: "3"},
+			{Name: "pen"},
+		}))
+		fmt.Println(err)
+		return nil
+	})
+	// Output:
+	// shamir: operation "result": record 1: "price": the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+` [invalid_input, not applied]
 }
 
 func Example_exact() {

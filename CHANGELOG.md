@@ -76,8 +76,21 @@
   `shamir.WithQUIC` is what it registers its connections with: the client makes the TLS
   configuration, takes the value that binds the login out of the TLS state itself, and refuses a
   connection that asks less of the server.
+- `query.Insert`, `Update` and `Upsert` take structs with the tag `shamir`, pointers to them and,
+  for an insert, a slice of them, by the same rules as `Decode`. Structs stand in a map of a record
+  too. The option `omitzero` leaves out the zero value of a field, and `nullzero` writes it as null.
+  The `_id` that a record has from reading is left out of a change, and refused in a new record.
+  The key of an upsert is no struct.
+- The changes of an update can be a row of another operation, `query.Result("a").First()`.
 
 ### Changed
+- `query.Record` is a constraint that every type meets, because Go has none for a struct with tags.
+  `query.Update`, `UpdateAll` and `Upsert` have no type parameters any more and take any value, so
+  `query.Change` is gone. What is no record is refused with the request, no longer by the compiler.
+- A place in a request that repeats itself without end, such as that of a map in itself, is cut.
+- A value, an expression or a filter that is reached in several ways counts as often as it is
+  written, so a few pointers can not keep the program at work or fill its memory: more than the
+  2,097,152 values or the 16 MiB of a request are refused while the request is made.
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.
@@ -108,3 +121,4 @@
   the connection.
 - The comment of `query.Batch`: its operations run one after the other.
 - `OutcomeUnknown` advises no more to send what is missing: it may still come.
+- `Decode` of bytes into an array whose items have a type based on `uint8` panicked.

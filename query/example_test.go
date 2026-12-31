@@ -77,6 +77,22 @@ func ExampleInsert() {
 	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ada":{"insert_into":"users","values":[{"age":37,"joined":{"$fn":"datetime/now"},"name":"Ada"}],"select":{"fields":[{"identity":true}]}}}}}
 }
 
+// A struct is written by the tags that read it again. It has no phone yet, so the record has no
+// such field, and the town that nobody knows is null.
+func ExampleInsert_struct() {
+	type User struct {
+		ID     value.RecordID `shamir:"_id"`
+		Name   string         `shamir:"name"`
+		Phone  string         `shamir:"phone,omitzero"`
+		Town   *string        `shamir:"town"`
+		Joined time.Time      `shamir:"joined"`
+	}
+	ada := User{Name: "Ada", Joined: time.Date(2026, time.March, 1, 9, 30, 0, 0, time.UTC)}
+	show(query.NewBatch().Add("ada", query.Insert("users", ada)))
+	// Output:
+	// {"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ada":{"insert_into":"users","values":[{"joined":"2026-03-01T09:30:00Z","name":"Ada","town":null}]}}}}
+}
+
 // A change of a record that nobody else has changed since version 41 was read.
 func ExampleUpdate() {
 	show(query.NewBatch().Add("rename", query.Update("users", map[string]any{"name": "Anna"},

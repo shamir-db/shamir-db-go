@@ -225,6 +225,11 @@ may hold a secret has its values in a `form.Hidden`, as `form.Request`, `form.En
 `draft.Object` do. It holds a function, so two equal builders are never `reflect.DeepEqual`:
 tests compare the text of `Named`.
 
+The tags of a struct are read in one place, `internal/ids/layout`, for `shamir.Decode` and for
+`internal/ids/layout/writing`, which makes the trees of records. It has a plan for each type and
+refuses one that `Decode` does not read: what one of the two learns, the other one learns too, and
+the round trips of `tests/transport/client` and `tests/live` get a field of that type.
+
 Packages `ddl`, `admin` and `migration` build operations with many members of which most
 may be left out. Each of them is a `draft.Object` of `internal/named/draft`: the constructor
 names all members in the order of the wire, a step sets one of them. An operation that the
