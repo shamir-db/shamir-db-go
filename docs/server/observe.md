@@ -9,7 +9,7 @@ A server tells a superuser about itself, so that a program needs neither its dis
 | `admin.ReadAudit` | who has logged in, and who has done what an administrator can do, as a `receipt.Audit` |
 | `admin.ServerMetrics` | what it counts and measures, as a `receipt.Metrics` |
 
-All three only read. The database has to be there and says nothing else: the answer is about the
+All three only read. The database name is only part of the request: the answer is about the
 server that the client is connected to, and a replica tells about itself. Such an operation is
 alone in its batch, so send it by `shamir.Fetch` or `Client.Run`. For everybody who is no
 superuser the error is `ErrPermissionDenied`.
@@ -35,47 +35,86 @@ for _, line := range log.Lines {
 warn because of an unknown table: true
 ```
 
-The newest line is the first one. The lines come from the memory of the server, which keeps the
-last 1024 from its start on, and of a long one the first 4096 bytes. An answer has 100 of them, or
-as many as `Limit` says. `Truncated` tells that more lines of the kind are there: ask for more at
-once, or for fewer kinds of them. `After` does not lead back to them.
+The newest line is the first one. The server keeps at most 1024 lines in memory from its start,
+across all levels, and of a long one the first 4096 bytes. An answer has 100 lines by default; the
+requested `Limit` is bounded by both the ring and the size of one reply. `Truncated` tells that more
+matching lines are there but no continuation leads to them: ask for more at once, or for fewer
+kinds of them. `After` does not lead back to them.
 
-**Every user can push the older lines out of this memory**, with requests that are refused. To find
-out later what has happened, let the server write a file, by `logging.file` in its settings, and
-read that with `Source(admin.LogFile)`. The lines come from the end of the file to its beginning,
-and `After` leads to the older ones. Without such a file the error is `ErrNotFound`.
+**Every user can push older lines of every level out of this memory**, with requests that are
+refused. To find out later what has happened, let the server write a file, by `logging.file` in its
+settings, and read that with `Source(admin.LogFile)`. The lines come from the end of the file to its
+beginning, and `After` leads to the older ones. Without such a file the error is `ErrNotFound`.
 
 ## Follow the log
 
-`Client.FollowLog` begins with the same lines and goes on with those that are written, in their
-order and each of them once:
+`FollowLog` makes a follower for the server's in-memory log. Its database argument is only part
+of the request and does not affect which log is read. `Pages(ctx)` gives the newest lines and then
+follows new ones:
 
 ```go
-for page, err := range client.FollowLog(ctx, db, refused) {
-	if err != nil {
-		return err
+base := refused
+number := 0
+for {
+	follower := client.FollowLog(db, refused)
+	retry := false
+	for page, err := range follower.Pages(ctx) {
+		if err != nil {
+			if ctx.Err() != nil || !errors.Is(err, shamir.ErrCanceled) {
+				return err
+			}
+			position := follower.Position()
+			refused = base
+			if position != "" {
+				refused = base.After(position)
+			}
+			retry = true
+			break
+		}
+		if page.Lost > 0 || page.Restarted {
+			fmt.Println("some lines are gone")
+		}
+		for _, line := range page.Lines {
+			number++
+			fmt.Println(number, line.Level)
+		}
+		if number >= 2 {
+			return nil
+		}
+		if err := mistype(ctx, client, db); err != nil {
+			return err
+		}
 	}
-	if page.Lost > 0 || page.Restarted {
-		fmt.Println("some lines are gone")
+	if !retry {
+		return nil
 	}
-	for _, line := range page.Lines {
-		number++
-		fmt.Println(number, line.Level)
-	}
-	// ...
 }
 ```
 
-```text
-1 warn
-2 warn
-```
+`FollowLog` accepts an initial position in the `admin.ReadLogOp` passed to it. To resume from a saved
+non-empty continuation, pass `admin.ReadLog().After(position)` (preserving the desired filters);
+`After("")` is refused. Use only one active `Pages(ctx)` iteration per follower; overlapping
+`Pages` calls are refused with `ErrInvalid`.
 
-The client asks once a second, or as `shamir.WaitEvery` says. `Lost` is how many lines were pushed
-out before the program has read them, and `Restarted` says that the server was started again: the
-lines from before that are gone with its memory. The loop ends with an error, among them
-`ErrCanceled` when the context ends. A program that wants to go on later keeps the `Continuation`
-of the last page and gives it to `After`; the filters are not in it.
+A follower does not repeat lines it has already yielded, but a new follower has no such history and
+may repeat lines around a gap. `Position()` is the continuation of the latest successful page,
+even when filtering left that page empty, and remains available after `Pages` yields an error.
+On an error, if `Position()` is empty, start a new follower without `After`; otherwise resume from
+that position with `refused.After(position)`. The client repolls immediately when a page has new
+lines, including a short page, until 1024 new lines have arrived since the last pause. It then
+pauses; an idle page also pauses. The pause is one second by default, or as `shamir.WaitEvery` says.
+The threshold prevents a request that writes its own log line from causing immediate polls forever.
+
+`Lost` counts all lines pushed out of the ring before they were read, including lines excluded
+by filters. `Restarted` says the server started again: all earlier lines are gone with its memory.
+`Until` is refused because a bounded time range cannot be followed. A request timeout may also be
+`ErrCanceled`; `ctx.Err() == nil` indicates that the request timed out, while a non-nil `ctx.Err()`
+says the context ended. Log messages may contain user data, and a cause can repeat request data;
+treat both as sensitive.
+
+When reading the log file, check `receipt.Log.FileChange` before interpreting `Continuation`. If it
+is `"rotated"`, restart without `After`; if it is `"unavailable"`, wait and retry, even when the page
+is empty or the continuation is unchanged.
 
 ## Who has done what
 
@@ -134,10 +173,12 @@ reads the records as they are: whether somebody has changed the file, it finds w
 
 For the audit log and for the file of the log:
 
-- Only an empty `Continuation` is the end. A page may have no line and no record and lead on all the
-  same, because the server reads only a part of the file at once.
-- `ErrCursorExpired` says that the file has given its name to a new one between two pages. Begin
-  again without `After`.
+- For the audit log, an empty `Continuation` is the end. For the log file, check `FileChange` first:
+  `"rotated"` means restart without `After`, while `"unavailable"` means wait and retry. This takes
+  precedence even on an empty page or when the continuation is unchanged. Otherwise a page may have
+  no line or record and still lead on, because the server reads only a part of the file at once.
+- For the audit log, `ErrCursorExpired` says that the file has given its name to a new one between
+  pages. Begin again without `After`.
 - The filters belong to the program: give them again with each page. The continuation of another
   source is `ErrInvalidRequest`.
 - `ErrServerBusy` says that the server reads for too many others at the moment.

@@ -6,6 +6,8 @@ import (
 	"iter"
 	"maps"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/admin"
@@ -15,68 +17,113 @@ import (
 )
 
 const (
-	// logLines is how many lines a page has without a Limit, and maxLogLines with a large one.
-	logLines    = 100
+	// maxLogLines is the largest page the server can return from its ring.
 	maxLogLines = 1024
 	// ringLines is far more than the server keeps in its memory: no line with a number so far
 	// below the newest one comes again.
 	ringLines = 16 * maxLogLines
 )
 
-// FollowLog gives the lines of the log of the server as they are written: the newest ones that
-// are there already, and then what follows, until ctx ends or the loop is left. db is any
-// database that is there. It is for a superuser.
+// LogFollower follows the in-memory log of a server. Its position and duplicate tracking are
+// kept between calls to Pages; a new follower does not share that tracking and may repeat lines.
+// The database name is needed by the request but otherwise has no bearing on the log.
 //
-//	warnings := admin.ReadLog().MinLevel(admin.LogWarn)
-//	for page, err := range client.FollowLog(ctx, "app", warnings) {
-//		if err != nil {
-//			return err
-//		}
-//		for _, line := range page.Lines {
-//			...
-//		}
-//	}
+// Only lines in the server's memory can be followed, not its log file. The server keeps at most
+// 1024 lines of all levels; filters may leave fewer. Limit is capped at 1024, and the reply
+// budget may make a page shorter still.
 //
-// A page has at least one line, or says that some are missing. Its lines are in the order in
-// which they were written, the first page too, and none comes twice. What is missing shows in
-// receipt.Log:
+// A request that times out is an error too. Check ctx.Err to tell a timeout of that request from
+// a context that ended; the follower retains its latest position after either kind of error. Only
+// one Pages loop may read a follower at a time; an overlapping loop gets ErrInvalid and does not
+// change the active loop's position.
+type LogFollower struct {
+	client  *Client
+	db      string
+	op      admin.ReadLogOp
+	options []WaitOption
+	every   time.Duration
+	invalid error
+
+	mu       sync.RWMutex
+	reading  atomic.Bool
+	position string
+	seen     map[uint64]struct{}
+}
+
+// FollowLog makes a follower for the in-memory log of the server. Pages asks for the newest
+// available lines and then follows new ones. The database name is supplied with each request but
+// need not name an existing database. It is for a superuser.
 //
-//	Lost       so many lines were pushed out of the memory of the server before they were read
-//	Restarted  the server was started again, and the lines from before that are gone
-//	Truncated  the first page has no room for all lines that are there: a larger Limit has
+// Filters are applied by the server. Position advances even when a page has no lines because all
+// its lines were filtered out, so it can be used with ReadLog().After to resume after an error.
+// Lost may include lines at levels omitted by the filters, because the ring keeps all levels.
+// Until is refused: a bounded time range cannot be followed. The ring may lose lines while a
+// follower is paused.
 //
-// The client asks again at once after a full page, else after a pause, which WaitEvery changes.
-// An error ends the loop, and ErrCanceled is the end of ctx. A lost connection and a server that
-// is busy are passed over once, as Wait does it. To go on after an error or in another program,
-// op gets After with the Continuation of the last page. The filters are not in it: op has them.
+// The request is repolled immediately whenever it returns new lines, including a short page,
+// until 1024 new lines have been seen since the last pause. An idle page or that threshold causes
+// a pause, one second by default. A request may write its own log line, so the threshold prevents
+// self-feeding immediate polls. The server's reply budget caps pages at 1024 lines.
+func (c *Client) FollowLog(db string, op admin.ReadLogOp, options ...WaitOption) *LogFollower {
+	w := waiting{every: waitPause}
+	for _, option := range options {
+		if option != nil {
+			option(&w)
+		}
+	}
+	asked := op.Operation().Tree
+	position, _ := tree.Get(asked, "continuation")
+	f := &LogFollower{client: c, db: db, op: op, options: options, every: w.every, invalid: w.err,
+		position: logPosition(position), seen: map[uint64]struct{}{}}
+	if source, _ := tree.Get(asked, "source"); source == string(admin.LogFile) {
+		f.invalid = invalid("FollowLog: only the lines in the memory of the server can be followed, not admin.LogFile", nil)
+	}
+	if _, bounded := tree.Get(asked, "through_time_ns"); bounded {
+		f.invalid = invalid("FollowLog: Until can not be used for a log that is followed", nil)
+	}
+	return f
+}
+
+// Position is the continuation of the latest successfully received page, including a page whose
+// lines were all filtered out. Before a page succeeds, it is the continuation supplied in After,
+// or empty when none was supplied. It stays available after Pages yields an error. An empty
+// Position means no page has succeeded and no After was supplied; restart without adding After. A
+// non-empty Position can be passed to admin.ReadLog().After to resume with another follower.
+func (f *LogFollower) Position() string {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
+	return f.position
+}
+
+// Pages gives pages of the log until ctx ends or the loop is left. Only one Pages loop may be
+// active on a follower; another loop yields ErrInvalid without changing the active loop's
+// position. Lines within a page are in write order; a Lost count means lines disappeared between
+// positions and may include levels omitted by the filters, so no uninterrupted order is promised
+// across such a gap. Lost, Restarted and Truncated report gaps in the in-memory ring.
 //
-// Only the lines in the memory of the server can be followed, not its log file.
-func (c *Client) FollowLog(ctx context.Context, db string, op admin.ReadLogOp, options ...WaitOption) iter.Seq2[receipt.Log, error] {
+// Position can be passed to admin.ReadLog().After to resume with another follower. That new
+// follower has its own duplicate tracking, so it may repeat lines already yielded here.
+func (f *LogFollower) Pages(ctx context.Context) iter.Seq2[receipt.Log, error] {
 	return func(yield func(receipt.Log, error) bool) {
-		w := waiting{every: waitPause}
-		for _, option := range options {
-			if option != nil {
-				option(&w)
-			}
-		}
-		asked := op.Operation().Tree
-		if source, _ := tree.Get(asked, "source"); source == string(admin.LogFile) {
-			w.err = invalid("FollowLog: only the lines in the memory of the server can be followed, not admin.LogFile", nil)
-		}
-		if w.err != nil {
-			yield(receipt.Log{}, w.err)
+		if !f.reading.CompareAndSwap(false, true) {
+			yield(receipt.Log{}, invalid("another loop reads this log follower", nil))
 			return
 		}
-		full := logLines
-		if limit, given := tree.Get(asked, "limit"); given {
-			full = int(min(unsigned(limit), maxLogLines))
+		defer f.reading.Store(false)
+		if f.invalid != nil {
+			yield(receipt.Log{}, f.invalid)
+			return
 		}
-		op, seen := op, map[uint64]struct{}{}
+		linesSincePause := 0
 		for {
 			page, err := Wait(ctx, func(ctx context.Context) (receipt.Log, bool, error) {
-				page, err := Fetch[receipt.Log](ctx, c, db, op)
+				op := f.op
+				if position := f.Position(); position != "" {
+					op = op.After(position)
+				}
+				page, err := Fetch[receipt.Log](ctx, f.client, f.db, op)
 				return page, err == nil, err
-			}, options...)
+			}, f.options...)
 			switch {
 			case err != nil && ctx.Err() != nil:
 				err = failed(ctx.Err(), outcome.Effects{}, NotApplied)
@@ -87,23 +134,27 @@ func (c *Client) FollowLog(ctx context.Context, db string, op admin.ReadLogOp, o
 				yield(receipt.Log{}, err)
 				return
 			}
-			op = op.After(page.Continuation)
+
+			f.mu.Lock()
+			f.position = page.Continuation
 			if page.Restarted {
-				clear(seen)
+				clear(f.seen)
 			}
-			isFull := len(page.Lines) >= full
-			page.Lines = unseen(page.Lines, seen)
+			page.Lines = unseen(page.Lines, f.seen)
+			f.mu.Unlock()
+
+			linesSincePause += len(page.Lines)
 			isNews := len(page.Lines) > 0 || page.Lost > 0 || page.Restarted || page.Truncated
 			if isNews && !yield(page, nil) {
 				return
 			}
-			// A request may write a line itself, so new lines alone are no reason to hurry.
-			if isFull && len(page.Lines) > 0 {
+			if len(page.Lines) > 0 && linesSincePause < maxLogLines {
 				continue
 			}
-			timer := time.NewTimer(w.every)
+			timer := time.NewTimer(f.every)
 			select {
 			case <-timer.C:
+				linesSincePause = 0
 			case <-ctx.Done():
 				timer.Stop()
 				yield(receipt.Log{}, failed(ctx.Err(), outcome.Effects{}, NotApplied))
@@ -113,8 +164,8 @@ func (c *Client) FollowLog(ctx context.Context, db string, op admin.ReadLogOp, o
 	}
 }
 
-// unseen gives the lines that no page had before, in the order in which they were written. While
-// a line is still being written the server goes on before it, so that later ones come again.
+// unseen gives lines no page of this follower had before, in write order. While a line is still
+// being written, the server goes on before it, so that later ones may come again.
 func unseen(lines []receipt.LogLine, seen map[uint64]struct{}) []receipt.LogLine {
 	number := func(line receipt.LogLine) uint64 {
 		if line.Seq == nil {
@@ -138,4 +189,9 @@ func unseen(lines []receipt.LogLine, seen map[uint64]struct{}) []receipt.LogLine
 		maps.DeleteFunc(seen, func(seq uint64, _ struct{}) bool { return seq+ringLines < newest })
 	}
 	return lines
+}
+
+func logPosition(value any) string {
+	position, _ := value.(string)
+	return position
 }

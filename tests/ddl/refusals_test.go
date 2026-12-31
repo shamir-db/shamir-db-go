@@ -293,28 +293,51 @@ func TestRefusalsOfOperations(t *testing.T) {
 	}
 }
 
-// What asks the server about itself is the only operation of a batch, and of no other kind of
-// it: the server refuses it elsewhere without a reason.
 func TestOperationsThatAreAlone(t *testing.T) {
 	list := ddl.ListTables()
-	for call, op := range map[string]query.Operation{"ReadLog": admin.ReadLog(), "ReadAudit": admin.ReadAudit(), "ServerMetrics": admin.ServerMetrics()} {
+	controls := []struct {
+		call       string
+		op         query.Operation
+		allowsWhen bool
+	}{
+		{"ListActivity", admin.ListActivity(admin.Own, admin.Sessions), true},
+		{"CancelRequest", admin.CancelRequest(1), false},
+		{"CancelTx", admin.CancelTx(1), false},
+		{"CancelCursor", admin.CancelCursor(1), false},
+		{"ListShapeStats", admin.ListShapeStats("main"), true},
+		{"ResetShapeStats", admin.ResetShapeStats("main"), false},
+		{"ReadLog", admin.ReadLog(), false},
+		{"ReadAudit", admin.ReadAudit(), false},
+		{"ServerMetrics", admin.ServerMetrics(), false},
+	}
+	for _, control := range controls {
+		call, op := control.call, control.op
 		single := query.NewBatch().Add("d", op)
 		inside := `operation "d": ` + call + " stands in a batch of its own, not in a nested one, a loop, a subscription or a transaction"
-		for _, row := range []struct {
+		type row struct {
 			batch query.Batch
 			want  string
-		}{
+		}
+		rows := []row{
 			{query.NewBatch().Add("a", list).Add("d", op), `operation "d": ` + call + " has to be the only operation of its batch"},
 			{single.Add("a", list), `operation "d": ` + call + " has to be the only operation of its batch"},
 			{query.NewBatch().Add("d", op).Transactional(), `operation "d": ` + call + " is no part of a transaction"},
-			{query.NewBatch().Add("a", list).Add("d", op, query.DependsOn("a")),
-				`operation "d": ` + call + " takes neither DependsOn nor When: the server answers it beside everything else"},
-			{query.NewBatch().Add("d", op, query.When(query.Result("a").Count().Gt(1))),
-				`operation "d": ` + call + " takes neither DependsOn nor When: the server answers it beside everything else"},
 			{query.NewBatch().Add("a", query.SubBatch(single)), `operation "a": ` + inside},
 			{query.NewBatch().Add("a", query.ForEach([]any{1}, "x", single)), `operation "a": ` + inside},
 			{query.NewBatch().Add("a", query.Subscribe(query.Watch("t")).DeliverBatch(query.SubBatch(single))), `operation "a": DeliverBatch: ` + inside},
-		} {
+		}
+		if !control.allowsWhen {
+			rows = append(rows,
+				row{query.NewBatch().Add("a", list).Add("d", op, query.DependsOn("a")), `operation "d": ` + call + " does not support execution conditions or dependencies"},
+				row{query.NewBatch().Add("d", op, query.When(query.Literal(1).Eq(1))), `operation "d": ` + call + " does not support execution conditions or dependencies"},
+			)
+		} else {
+			request := query.ExecuteRequest("app", query.NewBatch().Add("d", op, query.When(query.Literal(1).Eq(1))))
+			if _, err := request.Named(); err != nil {
+				t.Errorf("%s should allow When: %v", call, err)
+			}
+		}
+		for _, row := range rows {
 			checkRefusal(t, query.ExecuteRequest("app", row.batch), row.want)
 		}
 	}

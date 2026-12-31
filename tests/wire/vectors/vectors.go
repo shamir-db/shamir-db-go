@@ -108,8 +108,9 @@ func isOfQuery(request *named.Request) bool {
 }
 
 // Compare says where cases and rows differ. A case has the name of its row, or begins with Mark.
-// notBuilt are the rows that the builders do not make, with the reason. The rows of coming are
-// those of a later contract: they may be missing.
+// notBuilt are the rows that the builders do not make, with the reason. coming are rows of a later
+// contract that may be missing. For now they are "read select an aggregate of the value null" and
+// "add_schema_rule with the default null"; remove each name when its row arrives.
 func Compare(rows []Request, cases map[string]*named.Request, notBuilt map[string]string, coming ...string) (wrong []string) {
 	seen := map[string]bool{}
 	for _, row := range rows {

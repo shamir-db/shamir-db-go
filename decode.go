@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/layout"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -242,7 +243,14 @@ func decode(target reflect.Value, v any) error {
 		if !ok {
 			return misfits()
 		}
-		return decodeStruct(target, members, nil)
+		if err := decodeStruct(target, members, nil); err != nil {
+			return err
+		}
+		if typ := target.Type(); typ == reflect.TypeFor[receipt.Rule]() {
+			_, hasDefault := members["default"]
+			target.FieldByName("HasDefault").SetBool(hasDefault)
+		}
+		return nil
 	default:
 		return misfits()
 	}

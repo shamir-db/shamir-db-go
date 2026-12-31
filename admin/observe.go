@@ -36,12 +36,12 @@ const (
 type ReadLogOp struct{ operation }
 
 // ReadLog reads the log of the server that answers, a page at a time, as a receipt.Log: the
-// newest lines, the newest one first. The database of the request has to be there and means
-// nothing else. It is for a superuser, and the only operation of its batch, without a condition
-// and outside of a transaction. The server asks for no confirmation.
+// newest lines, the newest one first. The database name is only part of the request; the answer
+// is about the server that the client is connected to. It is for a superuser, and the only
+// operation of its batch, without a condition and outside of a transaction. The server asks for no
+// confirmation. Log messages and a returned cause may contain request data.
 //
-// After goes on where another page has ended, and Client.FollowLog does that for lines that are
-// still to be written.
+// After goes on where another page has ended. FollowLog makes a follower that polls for new lines.
 func ReadLog() ReadLogOp {
 	return ReadLogOp{operation{draft.Operation("admin.ReadLogOp", "ReadLog",
 		"read_log", "source", "min_level", "target_prefix", "substring", "from_time_ns", "through_time_ns", "limit", "continuation",
@@ -85,8 +85,8 @@ func (op ReadLogOp) Until(moment time.Time) ReadLogOp {
 	return op
 }
 
-// Limit gives at most so many lines, 100 without it. The server gives no more than 1024 at once,
-// and fewer when they are more than it sends in one answer.
+// Limit gives at most so many lines, 100 without it. The server has at most 1024 lines in its
+// ring, across all levels, and bounds each reply too; filters or a short reply may leave fewer.
 func (op ReadLogOp) Limit(lines uint32) ReadLogOp {
 	op.made = op.made.Put("limit", draft.Positive(uint64(lines), "the limit"), "Limit")
 	return op
@@ -98,7 +98,9 @@ func (op ReadLogOp) Limit(lines uint32) ReadLogOp {
 //
 // shamir.ErrCursorExpired says that the file has given its name to another one since: begin again
 // without After. A continuation of the ring stays right when the server is started again, see
-// receipt.Log.Restarted.
+// receipt.Log.Restarted. For the file, check FileChange before Continuation: "rotated" means
+// restart without passing a continuation; "unavailable" means wait and retry, even when the page
+// is empty or its continuation is unchanged.
 func (op ReadLogOp) After(continuation string) ReadLogOp {
 	op.made = op.made.Put("continuation", continued(continuation), "After")
 	return op
@@ -110,7 +112,8 @@ type ReadAuditOp struct{ operation }
 // ReadAudit reads the audit log of the server that answers, a page at a time, as a
 // receipt.Audit: who has logged in, and who has done what an administrator can do. The newest
 // record is the first one. The server writes a record of its own for each such request, before it
-// answers. What is said of ReadLog about the rights, the batch and the database holds here too.
+// answers. What is said of ReadLog about the rights and batch holds here too; the database name is
+// only part of the request and does not select which audit log is read.
 //
 // The records are read as they are: whether somebody has changed the file, the server finds when
 // it is started.
@@ -170,7 +173,7 @@ type ServerMetricsOp struct{ operation }
 
 // ServerMetrics gives what the server that answers counts and measures of itself, as a
 // receipt.Metrics: the same as its page /metrics, also when that is turned off. What is said of
-// ReadLog about the rights, the batch and the database holds here too.
+// ReadLog about the rights and batch holds here too; the database name is only part of the request.
 func ServerMetrics() ServerMetricsOp {
 	return ServerMetricsOp{operation{draft.Operation("admin.ServerMetricsOp", "ServerMetrics",
 		"server_metrics", "name_prefix", "limit",

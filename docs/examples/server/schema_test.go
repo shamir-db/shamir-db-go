@@ -11,6 +11,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/migrate"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 )
 
 // schema is what the program needs of its database. A change is a new migration at the end;
@@ -94,6 +95,41 @@ func Example_index() {
 	// Output:
 	// FullScan
 	// IndexScan
+}
+
+func Example_schema_round_trip() {
+	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
+		if _, err := client.Run(ctx, db, ddl.CreateTable("settings").Schema(
+			ddl.Rule(query.Field("missing"), ddl.Any),
+			ddl.Rule(query.Field("null"), ddl.Any).Nullable().Default(nil),
+			ddl.Rule(query.Field("set"), ddl.Any).Default("ready"),
+		)); err != nil {
+			return err
+		}
+
+		schema, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
+		if err != nil {
+			return err
+		}
+		rules := make([]ddl.FieldRule, len(schema.Rules))
+		for i, read := range schema.Rules {
+			rule := ddl.Rule(query.Path(read.Path...), ddl.FieldType(read.Type))
+			if read.Nullable != nil && *read.Nullable {
+				rule = rule.Nullable()
+			}
+			if read.HasDefault {
+				rule = rule.Default(read.Default)
+			}
+			rules[i] = rule
+		}
+		if _, err := client.Run(ctx, db, ddl.SetTableSchema("settings", rules...).ExpectedVersion(schema.SchemaVersion)); err != nil {
+			return err
+		}
+		fmt.Println("settings schema restored")
+		return nil
+	})
+	// Output:
+	// settings schema restored
 }
 
 func Example_confirm() {

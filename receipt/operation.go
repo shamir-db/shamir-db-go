@@ -178,20 +178,25 @@ type Cost struct {
 // one first, and one of the file to the older lines.
 type Log struct {
 	Lines []LogLine `shamir:"records"`
-	// Continuation is what ReadLogOp.After takes. Only an empty one says that there is nothing
-	// more: a page without lines may have one, and one of the ring always has.
+	// Continuation is what ReadLogOp.After takes. For the file, check FileChange first. Only
+	// when FileChange is empty does an empty continuation mean there are no older lines; a page
+	// without lines may still have one. For the ring, a continuation always leads to the lines
+	// written since, oldest first.
 	Continuation string `shamir:"continuation"`
 	// RingID names the memory that the lines are from, another one after every start of the
 	// server. It is nil for the file.
 	RingID *uint64 `shamir:"ring_id"`
-	// Lost is how many lines after the continuation of the question the ring has not any more.
+	// Lost is how many lines after the continuation of the question the ring has not any more,
+	// including lines excluded by filters.
 	Lost uint64 `shamir:"lost"`
 	// Restarted says that the continuation is from before the last start of the server: the page
 	// begins with the first line that the ring has. Lost does not count what is gone with the
 	// former one.
 	Restarted bool `shamir:"restarted"`
 	// FileChange is "rotated" when the file has given its name to another one while it was read,
-	// and "unavailable" when no file has the name at the moment. The page has no lines then.
+	// and "unavailable" when no file has the name at the moment. The page has no lines then. Check
+	// this before Continuation: after "rotated", restart without After; after "unavailable", wait
+	// and retry, even if the page is empty or its continuation is unchanged.
 	FileChange string `shamir:"file_change"`
 	// Damaged and TooLong are how many lines of the file were passed over: they are none of a
 	// log, or too long.
@@ -215,7 +220,8 @@ type LogLine struct {
 	// Level is that of admin.LogLevel, such as "warn".
 	Level string `shamir:"level"`
 	// Target is the part of the server that has written the line.
-	Target  string `shamir:"target"`
+	Target string `shamir:"target"`
+	// Message is the text of the line; it may contain user data.
 	Message string `shamir:"message"`
 	// Truncated says that the line was too long for the ring, which has its beginning.
 	Truncated bool `shamir:"truncated"`

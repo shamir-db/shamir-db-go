@@ -41,8 +41,8 @@ type Names interface {
 }
 
 // NeverIssued is the id that no dictionary gives: a name nobody has written, in a read.
-// Further such names of a repository count down from it in the order of the names, as in the
-// other clients; the server keeps the upper half of the ids for them.
+// Further such names of a repository count down from it in lexical name order, matching the Rust
+// named-form crate; this does not claim that every client uses that ordering.
 const NeverIssued = math.MaxUint64
 
 const (

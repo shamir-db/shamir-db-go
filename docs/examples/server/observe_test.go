@@ -50,26 +50,42 @@ func Example_follow() {
 			return err
 		}
 
+		base := refused
 		number := 0
-		for page, err := range client.FollowLog(ctx, db, refused) {
-			if err != nil {
-				return err
+		for {
+			follower := client.FollowLog(db, refused)
+			retry := false
+			for page, err := range follower.Pages(ctx) {
+				if err != nil {
+					if ctx.Err() != nil || !errors.Is(err, shamir.ErrCanceled) {
+						return err
+					}
+					position := follower.Position()
+					refused = base
+					if position != "" {
+						refused = base.After(position)
+					}
+					retry = true
+					break
+				}
+				if page.Lost > 0 || page.Restarted {
+					fmt.Println("some lines are gone")
+				}
+				for _, line := range page.Lines {
+					number++
+					fmt.Println(number, line.Level)
+				}
+				if number >= 2 {
+					return nil
+				}
+				if err := mistype(ctx, client, db); err != nil {
+					return err
+				}
 			}
-			if page.Lost > 0 || page.Restarted {
-				fmt.Println("some lines are gone")
-			}
-			for _, line := range page.Lines {
-				number++
-				fmt.Println(number, line.Level)
-			}
-			if number == 2 {
-				break
-			}
-			if err := mistype(ctx, client, db); err != nil {
-				return err
+			if !retry {
+				return nil
 			}
 		}
-		return nil
 	})
 	// Output:
 	// 1 warn

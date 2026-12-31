@@ -101,8 +101,8 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	var s settings
 	form.Apply(&s, options)
 	b.first.Note(s.first.Err, step)
-	if call := readerOfServer(members); call != "" && (len(s.after) > 0 || s.when != nil) {
-		b.first.Note(form.Refuse("%s takes neither DependsOn nor When: the server answers it beside everything else", call), step)
+	if call, allowsOptions := standaloneOperation(members); call != "" && !allowsOptions && (len(s.after) > 0 || s.when != nil) {
+		b.first.Note(form.Refuse("%s does not support execution conditions or dependencies", call), step)
 	}
 	members = slices.Clip(members)
 	add := func(name string, tree any) { members = append(members, value.Member{Name: name, Value: tree}) }
@@ -124,22 +124,35 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	return b
 }
 
-// readersOfServer are the operations that ask the server about itself, by the calls that make
-// them. Each is alone in a batch of its own, and the server refuses it anywhere else without a
-// word about the reason.
-var readersOfServer = map[string]string{"read_log": "ReadLog", "read_audit": "ReadAudit", "server_metrics": "ServerMetrics"}
-
-// readerOfServer is the call of such an operation, empty for any other one.
-func readerOfServer(members value.Object) string {
-	if len(members) == 0 {
-		return ""
-	}
-	return readersOfServer[members[0].Name]
+// standaloneOperations are the operations that stand alone in a batch, by their wire member.
+// Only the two listing operations accept When and DependsOn.
+var standaloneOperations = map[string]struct {
+	call          string
+	allowsOptions bool
+}{
+	"list_activity":       {call: "ListActivity", allowsOptions: true},
+	"cancel_request":      {call: "CancelRequest"},
+	"cancel_tx":           {call: "CancelTx"},
+	"cancel_cursor_admin": {call: "CancelCursor"},
+	"list_shape_stats":    {call: "ListShapeStats", allowsOptions: true},
+	"reset_shape_stats":   {call: "ResetShapeStats"},
+	"read_log":            {call: "ReadLog"},
+	"read_audit":          {call: "ReadAudit"},
+	"server_metrics":      {call: "ServerMetrics"},
 }
 
-func (b Batch) checkReaders() error {
+// standaloneOperation is the call and whether it takes DependsOn and When, if any.
+func standaloneOperation(members value.Object) (string, bool) {
+	if len(members) == 0 {
+		return "", false
+	}
+	operation, ok := standaloneOperations[members[0].Name]
+	return operation.call, operation.allowsOptions && ok
+}
+
+func (b Batch) checkStandaloneOps() error {
 	for _, entry := range b.entries {
-		call := readerOfServer(entry.Members.Get())
+		call, _ := standaloneOperation(entry.Members.Get())
 		switch step := form.Quote("operation", entry.Alias); {
 		case call == "":
 		case len(b.entries) > 1:
@@ -154,7 +167,7 @@ func (b Batch) checkReaders() error {
 // inside is the batch as a part of another operation, or of a transaction that is open.
 func (b Batch) inside() form.Part {
 	for _, entry := range b.entries {
-		if call := readerOfServer(entry.Members.Get()); call != "" {
+		if call, _ := standaloneOperation(entry.Members.Get()); call != "" {
 			reason := form.Refuse("%s stands in a batch of its own, not in a nested one, a loop, a subscription or a transaction", call)
 			b.first.Note(reason, form.Quote("operation", entry.Alias))
 		}
@@ -429,7 +442,7 @@ func (b Batch) body() form.Part {
 	o.Fail(b.first.Err)
 	o.Fail(form.CheckOrder(b.entries))
 	o.Fail(form.CheckCompared(b.entries))
-	o.Fail(b.checkReaders())
+	o.Fail(b.checkStandaloneOps())
 	if b.indexes != "" && !b.transactional {
 		o.Fail(form.In(form.Refuse("only a transaction has it: add Transactional or Isolation"), "IndexVisibility"))
 	}

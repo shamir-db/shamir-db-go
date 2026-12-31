@@ -215,7 +215,7 @@ func TestLogOfTheServer(t *testing.T) {
 		t.Errorf("the lines after it are %+v", next)
 	}
 	var numbers []uint64
-	for page, err := range client.FollowLog(patient(t), db, lines, often) {
+	for page, err := range client.FollowLog(db, lines, often).Pages(patient(t)) {
 		if err != nil {
 			t.Fatal(err)
 		}
