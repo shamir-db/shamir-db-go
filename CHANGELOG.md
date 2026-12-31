@@ -66,6 +66,12 @@
 - Waiting for what the server does on its own, bounded by the context: `Client.WaitBackup`,
   `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
   `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
+- What a server tells a superuser about itself: `admin.ReadLog` with the lines of its log,
+  `admin.ReadAudit` with the records of its audit log, whose details have their names, and
+  `admin.ServerMetrics`. `Client.FollowLog` gives the lines as they are written, each once and in
+  their order, and says when some are missing. Each of the three is alone in its batch: the builders
+  refuse it beside another operation, with a condition, and in a nested batch, a loop, a
+  subscription or a transaction.
 - The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
 - A guide in `docs`, from the start of a server to a program with migrations, subscriptions and
   login keys. Its examples run against a real server, and a test compares the pages with them.
@@ -78,6 +84,11 @@
   connection that asks less of the server.
 
 ### Changed
+- In a read the names that nobody has written yet get their numbers by the order of the names, so
+  that all clients send the same bytes.
+- `null` is a value as the default of a rule, `ddl.FieldRule.Default(nil)`, and as what an aggregate
+  counts, `query.Count(query.Literal(nil))`. It was refused, or taken for nothing given. In a
+  migration the default null is still refused.
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.

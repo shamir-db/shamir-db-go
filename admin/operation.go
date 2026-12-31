@@ -97,11 +97,7 @@ func (op ListActivityOp) Limit(rows uint32) ListActivityOp {
 
 // After goes on where another page has ended, by the continuation that it has.
 func (op ListActivityOp) After(continuation string) ListActivityOp {
-	part := form.Part{Tree: continuation, Err: form.Text(continuation)}
-	if continuation == "" {
-		part.Err = form.Refuse("the continuation is empty: the last page has none")
-	}
-	op.made = op.made.Put("continuation", part, "After")
+	op.made = op.made.Put("continuation", continued(continuation), "After")
 	return op
 }
 

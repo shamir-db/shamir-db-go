@@ -5,9 +5,11 @@ it as JSON, in the form that all clients and tools of ShamirDB read: with the na
 fields, and without a connection.
 
 One use of that is mcp-jack, a listener of the server for programs that speak its protocol,
-agents above all. **It is not released yet**: a server of today has none. It will take exactly this
-JSON as the arguments of its single tool, `request`, and answer in the same form. So a Go
-program can build the requests for it with types that the compiler checks.
+agents above all. It takes exactly this JSON as the arguments of its single tool, `request`, and
+answers in the same form. So a Go program can build the requests for it with types that the
+compiler checks. **The listener is experimental and off by default**: the setting
+`security.jack_listener.enabled` of the server turns it on, and needs an `addr` and an `audience`
+beside it.
 
 ## Build a request
 

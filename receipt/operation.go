@@ -173,6 +173,139 @@ type Cost struct {
 	Errors     uint64 `shamir:"errors"`
 }
 
+// Log is the answer of ReadLog, a page of lines. Without a continuation in the question the newest
+// line is the first one. One of the ring leads to the lines that were written since, the oldest
+// one first, and one of the file to the older lines.
+type Log struct {
+	Lines []LogLine `shamir:"records"`
+	// Continuation is what ReadLogOp.After takes. Only an empty one says that there is nothing
+	// more: a page without lines may have one, and one of the ring always has.
+	Continuation string `shamir:"continuation"`
+	// RingID names the memory that the lines are from, another one after every start of the
+	// server. It is nil for the file.
+	RingID *uint64 `shamir:"ring_id"`
+	// Lost is how many lines after the continuation of the question the ring has not any more.
+	Lost uint64 `shamir:"lost"`
+	// Restarted says that the continuation is from before the last start of the server: the page
+	// begins with the first line that the ring has. Lost does not count what is gone with the
+	// former one.
+	Restarted bool `shamir:"restarted"`
+	// FileChange is "rotated" when the file has given its name to another one while it was read,
+	// and "unavailable" when no file has the name at the moment. The page has no lines then.
+	FileChange string `shamir:"file_change"`
+	// Damaged and TooLong are how many lines of the file were passed over: they are none of a
+	// log, or too long.
+	Damaged   uint64 `shamir:"damaged_lines"`
+	TooLong   uint64 `shamir:"too_long_lines"`
+	BytesRead uint64 `shamir:"bytes_read"`
+	// Truncated says that the ring has older lines of this kind, and that no continuation leads
+	// to them: ask for more lines at once, or for fewer kinds of them.
+	Truncated bool `shamir:"truncated"`
+}
+
+// LogLine is one line of the log.
+type LogLine struct {
+	// Seq is the number of a line of the ring: the same one with the same Log.RingID is the same
+	// line. Two pages may both have it.
+	Seq *uint64 `shamir:"seq"`
+	// Offset is where a line of the file begins, in bytes.
+	Offset *uint64 `shamir:"offset"`
+	// Time is in nanoseconds since 1970, nil for a line that has none.
+	Time *uint64 `shamir:"time_ns"`
+	// Level is that of admin.LogLevel, such as "warn".
+	Level string `shamir:"level"`
+	// Target is the part of the server that has written the line.
+	Target  string `shamir:"target"`
+	Message string `shamir:"message"`
+	// Truncated says that the line was too long for the ring, which has its beginning.
+	Truncated bool `shamir:"truncated"`
+}
+
+// Audit is the answer of ReadAudit, a page of records. The newest one is the first one.
+type Audit struct {
+	Records []AuditRecord `shamir:"records"`
+	// Continuation leads to the older records, by ReadAuditOp.After. Only an empty one says that
+	// there are none: a page without records may have one.
+	Continuation string `shamir:"continuation"`
+	// Damaged and TooLong are how many lines were passed over, and DamagedFiles the names of
+	// their files. The files of UnreadableFiles were passed over as a whole.
+	Damaged         uint64   `shamir:"damaged_lines"`
+	TooLong         uint64   `shamir:"too_long_lines"`
+	DamagedFiles    []string `shamir:"damaged_files"`
+	UnreadableFiles []string `shamir:"unreadable_files"`
+	BytesRead       uint64   `shamir:"bytes_read"`
+}
+
+// AuditRecord is one event of the audit log.
+type AuditRecord struct {
+	// Seq grows by one with every record.
+	Seq uint64 `shamir:"seq"`
+	// Time is in nanoseconds since 1970.
+	Time  uint64 `shamir:"time_ns"`
+	Event string `shamir:"event"`
+	// Transport is how the user was connected, "offline" for a command beside the server.
+	Transport string `shamir:"transport"`
+	// User is empty for an event without one.
+	User string `shamir:"user"`
+	// Subnet is the network of the client, not its whole address.
+	Subnet string `shamir:"ip_subnet"`
+	// Session is the beginning of the id of the session, eight bytes, or none.
+	Session []byte `shamir:"session_id_prefix"`
+	Result  string `shamir:"result"`
+	// Details is what the event says beyond that, most often a map[string]any, and nil for
+	// nothing. A map with "details_left_out_bytes" stands for details of that many bytes, which
+	// were too many. []byte is what this client can not read.
+	Details any `shamir:"details"`
+}
+
+// Metrics is the answer of ServerMetrics, ordered by name and labels.
+type Metrics struct {
+	Samples []Metric `shamir:"samples"`
+	// Total is how many there are of the kind that was asked for, also when Truncated says that
+	// they are not all here.
+	Total     uint64 `shamir:"total"`
+	Truncated bool   `shamir:"truncated"`
+}
+
+// Metric is one value that the server counts or measures. A histogram has Buckets, and a summary
+// Quantiles, and both have Sum and Count. The others have a Value.
+type Metric struct {
+	Name   string        `shamir:"name"`
+	Labels []MetricLabel `shamir:"labels"`
+	// Kind is "counter", "gauge", "histogram" or "summary".
+	Kind      string           `shamir:"kind"`
+	Value     *MetricValue     `shamir:"value"`
+	Buckets   []MetricBucket   `shamir:"buckets"`
+	Sum       *float64         `shamir:"sum"`
+	Count     *uint64          `shamir:"count"`
+	Quantiles []MetricQuantile `shamir:"quantiles"`
+}
+
+// MetricLabel tells one metric of a name from the others.
+type MetricLabel struct {
+	Name  string `shamir:"name"`
+	Value string `shamir:"value"`
+}
+
+// MetricValue has the one of the two that Metric.Kind says. A gauge may be infinite or no number.
+type MetricValue struct {
+	Counter *uint64  `shamir:"counter"`
+	Gauge   *float64 `shamir:"gauge"`
+}
+
+// MetricBucket is how many values were not above a bound, those of the smaller ones among them.
+type MetricBucket struct {
+	// UpperBound is nil for the last bucket, which has every value.
+	UpperBound *float64 `shamir:"upper_bound"`
+	Count      uint64   `shamir:"count"`
+}
+
+// MetricQuantile is the value that a part of all values, from 0 to 1, is not above.
+type MetricQuantile struct {
+	Quantile float64 `shamir:"quantile"`
+	Value    float64 `shamir:"value"`
+}
+
 // Status is the reply to StatusRequest.
 type Status struct {
 	Status struct {

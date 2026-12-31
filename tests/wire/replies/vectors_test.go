@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"math"
 	"os"
 	"reflect"
@@ -24,9 +23,6 @@ import (
 const (
 	contract         = "../../../testdata/contract/"
 	namedVectorsPath = contract + "docs/guide-docs/client-server-protocol-spec/named_vectors.json"
-	// ownVectorsPath are the `reply` rows of that file and the requests they answer. The
-	// contract copy gets the file with #2833; this one goes then.
-	ownVectorsPath = "testdata/named_replies.json"
 )
 
 // corpus is named_vectors.json: the bytes of a reply and what the TypeScript client gives
@@ -48,9 +44,6 @@ type row struct {
 func readCorpus(t testing.TB) *corpus {
 	t.Helper()
 	content, err := os.ReadFile(namedVectorsPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		content, err = os.ReadFile(ownVectorsPath)
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -383,7 +376,7 @@ func TestNamedVectorsOfReplies(t *testing.T) {
 			t.Errorf("%s: %v", r.Name, err)
 		}
 	}
-	if len(replies) < 168 {
+	if len(replies) < 181 {
 		t.Errorf("only %d replies were compared", len(replies))
 	}
 }

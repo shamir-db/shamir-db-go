@@ -24,6 +24,7 @@ After that each page stands alone.
 | make tables, indexes and rules, and ship them with a program | [Tables, indexes and migrations](server/schema.md) |
 | make users, give rights, use login keys | [Users and rights](server/users.md) |
 | wait for a backup or for an index | [Long jobs](server/jobs.md) |
+| read the log of the server, or who has done what | [Log, audit log and metrics](server/observe.md) |
 
 Every type and function is described in the documentation of the packages, which
 [pkg.go.dev](https://pkg.go.dev/github.com/shamir-db/shamir-db-go) shows, and `go doc` too.

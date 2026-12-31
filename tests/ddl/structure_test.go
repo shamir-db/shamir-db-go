@@ -305,6 +305,8 @@ func schemaCases() []testCase {
 				"auto_now": true
 			}
 		}`),
+		operation("add_schema_rule with the default null", ddl.AddSchemaRule("users", ddl.Rule(query.Field("score"), ddl.Any).Nullable().Default(nil)),
+			`{"add_schema_rule": "users", "repo": "main", "rule": {"path": ["score"], "type": "any", "nullable": true, "default": null}}`),
 		operation("add_schema_rule without an action", ddl.AddSchemaRule("users",
 			ddl.Rule(total, ddl.Any).ForeignKey("totals", query.Field("id"), ddl.OnDelete(ddl.NoAction))), `{
 			"add_schema_rule": "users",

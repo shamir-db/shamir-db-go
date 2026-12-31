@@ -75,7 +75,7 @@
 // tells nobody when it is done. WaitBackup, WaitExport, WaitIndex, WaitIndexChange,
 // WaitReplica and WaitVisible ask it once a second, or as WaitEvery says, until the end or
 // until the context ends; then the job goes on without them. Wait does the same with a
-// question of the program.
+// question of the program, and FollowLog gives the lines of the log of the server as they come.
 //
 // The migrations of an application are such a job too: package migration builds them, package
 // migrate has a Set of them, and its method Up belongs into the start of a program.

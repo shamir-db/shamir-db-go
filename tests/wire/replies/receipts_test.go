@@ -95,6 +95,9 @@ var rootReceivers = map[string]receiver{
 	"sessions_ended":   into[receipt.SessionsEnded](),
 	"auth_keys_listed": into[receipt.AuthKeys](),
 	"auth_key_added":   into[receipt.AuthKeyAdded](),
+	"read_log":         into[receipt.Log](),
+	"read_audit":       into[receipt.Audit](),
+	"server_metrics":   into[receipt.Metrics](),
 }
 
 // data are operations whose records are rows.

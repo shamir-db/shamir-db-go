@@ -6,8 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -18,8 +18,8 @@ import (
 )
 
 // namedVectors is named_vectors.json: requests of the TypeScript client and the bytes it
-// makes of them. A `request` row gives bytes, a `refused` row a place; a `reply` row waits
-// for the part of this module that reads replies by names.
+// makes of them. A `request` row gives bytes and the names that it asks for, a `refused` row a
+// place. The `reply` rows are compared in tests/wire/replies.
 type namedVectors struct {
 	// Dictionaries are {name: {repository: {incarnation: hex, fields: {id: name}}}}.
 	Dictionaries map[string]map[string]struct {
@@ -39,6 +39,28 @@ type namedVector struct {
 	Place string
 	// Dictionary is `full` when it is left out.
 	Dictionary string
+	// Names are those of each repository that are only read, and those that have to exist.
+	Names map[string]usedNames
+}
+
+type usedNames struct{ Read, Write []string }
+
+func namesOf(request *named.Request) map[string]usedNames {
+	all := map[string]usedNames{}
+	for _, repo := range request.Wanted() {
+		used := usedNames{Read: []string{}, Write: []string{}}
+		for _, field := range repo.Fields {
+			if field.Use == named.Write {
+				used.Write = append(used.Write, field.Name)
+			} else {
+				used.Read = append(used.Read, field.Name)
+			}
+		}
+		slices.Sort(used.Read)
+		slices.Sort(used.Write)
+		all[repo.Repo] = used
+	}
+	return all
 }
 
 func (vectors namedVectors) names(dictionary string) (named.Names, error) {
@@ -104,35 +126,15 @@ func (vectors namedVectors) judge(row namedVector) error {
 	if got := hex.EncodeToString(encoded.Body); got != row.Hex {
 		return fmt.Errorf("%s is not %s", got, row.Hex)
 	}
+	if asked := namesOf(request); !reflect.DeepEqual(asked, row.Names) {
+		return fmt.Errorf("asks for the names %v, not %v", asked, row.Names)
+	}
 	return nil
 }
 
-// judgeAll wants every row right and a request among them.
-func (vectors namedVectors) judgeAll() error {
-	var wrong []error
-	requests := 0
-	for _, row := range vectors.Vectors {
-		if err := vectors.judge(row); err != nil {
-			wrong = append(wrong, fmt.Errorf("%s: %w", row.Name, err))
-		}
-		if row.Kind == "request" {
-			requests++
-		}
-	}
-	if len(wrong) == 0 && requests == 0 {
-		return errors.New("no request was compared")
-	}
-	return errors.Join(wrong...)
-}
-
-// Without rows this compares nothing with the TypeScript client, and is skipped only
-// until #2833 lands. CI runs it once more with its output shown. The first row turns the
-// strict form on; the name then goes.
-func TestNamedVectorsAreMissingUntil2833(t *testing.T) {
+// The bytes, the names and the refusals are those of the TypeScript client.
+func TestNamedVectors(t *testing.T) {
 	content, err := os.ReadFile(namedVectorsPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		t.Skip("named_vectors.json is NOT THERE: no request of the TypeScript client was compared")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,16 +142,19 @@ func TestNamedVectorsAreMissingUntil2833(t *testing.T) {
 	if err := json.Unmarshal(content, &vectors); err != nil {
 		t.Fatal(err)
 	}
-	if len(vectors.Vectors) == 0 {
-		t.Skip("named_vectors.json is EMPTY: no request of the TypeScript client was compared")
+	compared := map[string]int{}
+	for _, row := range vectors.Vectors {
+		if err := vectors.judge(row); err != nil {
+			t.Errorf("%s: %v", row.Name, err)
+		}
+		compared[row.Kind]++
 	}
-	if err := vectors.judgeAll(); err != nil {
-		t.Error(err)
+	if compared["request"] < 360 || compared["refused"] < 87 {
+		t.Errorf("only %v rows were compared", compared)
 	}
 }
 
-// The runner itself: a right row, wrong ones, a refusal, a reply, and rows that compare
-// nothing.
+// The runner itself: right rows, and wrong ones that it has to find.
 func TestRunnerOfTheNamedVectors(t *testing.T) {
 	const text = `{"insert_into": "users", "values": [{"n": 7}]}`
 	names := named.Names{"main": {Incarnation: filled(7), IDs: map[string]uint64{"n": 1}}}
@@ -158,19 +163,22 @@ func TestRunnerOfTheNamedVectors(t *testing.T) {
 	if operation := numericVectors(t)["insertop-records-idmsgpack"]; operation == "" || !strings.Contains(body, operation) {
 		t.Errorf("%s has not the operation %s", body, operation)
 	}
+	const asked = `, "names": {"main": {"read": [], "write": ["n"]}}`
 	content := `{
 		"dictionaries": {"full": {"main": {"incarnation": "07070707070707070707070707070707", "fields": {"1": "n"}}}},
 		"vectors": [
-			{"name": "right", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `"},
+			{"name": "right", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `"` + asked + `},
 			{"name": "refused", "kind": "refused", "named": {"op": "tx_rollback", "db": "app"}, "place": "tx_handle"},
 			{"name": "refused with its root", "kind": "refused", "named": {"op": "tx_rollback", "db": "app"}, "place": "$.tx_handle"},
 			{"name": "reply", "kind": "reply", "named": {}, "hex": "00"},
-			{"name": "wrong kind", "kind": "requests", "named": ` + entryOf(text) + `, "hex": "` + body + `"},
-			{"name": "wrong row", "kind": "request", "hex": "` + body + `"},
+			{"name": "wrong kind", "kind": "requests", "named": ` + entryOf(text) + `, "hex": "` + body + `"` + asked + `},
+			{"name": "wrong row", "kind": "request", "hex": "` + body + `"` + asked + `},
 			{"name": "wrong row of a refusal", "kind": "refused", "named": {"op": "tx_rollback", "db": "app"}},
-			{"name": "wrong bytes", "kind": "request", "named": ` + entryOf(text) + `, "hex": "00"},
+			{"name": "wrong bytes", "kind": "request", "named": ` + entryOf(text) + `, "hex": "00"` + asked + `},
+			{"name": "wrong names", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `", "names": {"main": {"read": ["n"], "write": []}}},
+			{"name": "wrong without names", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `"},
 			{"name": "wrong form", "kind": "request", "named": {}, "hex": "00"},
-			{"name": "wrong dictionary", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `", "dictionary": "none"},
+			{"name": "wrong dictionary", "kind": "request", "named": ` + entryOf(text) + `, "hex": "` + body + `", "dictionary": "none"` + asked + `},
 			{"name": "wrong place", "kind": "refused", "named": {"op": "tx_rollback", "db": "app"}, "place": "db"},
 			{"name": "wrong refusal", "kind": "refused", "named": {"op": "ping"}, "place": "op"}
 		]
@@ -182,20 +190,6 @@ func TestRunnerOfTheNamedVectors(t *testing.T) {
 	for _, row := range vectors.Vectors {
 		if err := vectors.judge(row); (err != nil) != strings.HasPrefix(row.Name, "wrong") {
 			t.Errorf("%s: got %v", row.Name, err)
-		}
-	}
-	right := vectors
-	right.Vectors = vectors.Vectors[:4]
-	if err := right.judgeAll(); err != nil {
-		t.Error(err)
-	}
-	if err := vectors.judgeAll(); err == nil || !strings.Contains(err.Error(), "wrong bytes") {
-		t.Errorf("wrong rows: got %v", err)
-	}
-	for _, rows := range [][]namedVector{nil, vectors.Vectors[3:4], vectors.Vectors[1:3]} {
-		right.Vectors = rows
-		if err := right.judgeAll(); err == nil {
-			t.Errorf("%d rows without a request were enough", len(rows))
 		}
 	}
 }

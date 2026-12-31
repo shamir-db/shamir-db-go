@@ -1,5 +1,6 @@
 // Package admin builds what the operator of a server asks for: users, groups and rights,
-// replication, backup and export, what is running, login keys and sessions.
+// replication, backup and export, what is running, login keys and sessions, and the log, the
+// audit log and the metrics of the server.
 //
 //	orders := admin.Table("shop", "main", "orders")
 //	request := query.ExecuteRequest("shop", query.NewBatch().

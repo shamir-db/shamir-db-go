@@ -316,7 +316,7 @@ func (request *Request) Operations() []Operation { return request.operations }
 
 // Encode writes the request with the ids of these dictionaries.
 func (request *Request) Encode(names Names) (Encoded, error) {
-	lowered, err := lower.Request(request.root, newLookup(names), request.repos, request.readsOnly)
+	lowered, err := lower.Request(request.root, newLookup(names, request.wanted), request.repos, request.readsOnly)
 	if err != nil {
 		return Encoded{}, err
 	}

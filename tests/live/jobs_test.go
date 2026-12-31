@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -177,4 +179,129 @@ func TestWaitForAVersion(t *testing.T) {
 	// This server is no replica.
 	_, err = client.WaitReplica(patient(t), db, "main", done.CommitVersion, often)
 	wantRefusal(t, "a replica that is none", err, shamir.ErrNotFound, shamir.OutcomeUnknown)
+}
+
+// The server writes a line for each request that it refuses. A continuation leads to those that
+// were written since, and a loop follows them.
+func TestLogOfTheServer(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client)
+	refuse := func() {
+		t.Helper()
+		_, err := client.Run(patient(t), db, query.From("nowhere"))
+		wantRefusal(t, "a read of no table", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	}
+	lines := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
+	refuse()
+	refuse()
+	newest := fetch[receipt.Log](t, client, db, lines.Limit(1))
+	if len(newest.Lines) != 1 || !newest.Truncated || newest.RingID == nil || newest.Continuation == "" || newest.Restarted || newest.Lost != 0 {
+		t.Fatalf("the newest line is %+v", newest)
+	}
+	last := newest.Lines[0]
+	if last.Level != "warn" || last.Seq == nil || last.Time == nil || last.Offset != nil || last.Truncated ||
+		!strings.HasPrefix(last.Target, "shamir_server") || !strings.Contains(last.Message, "unknown_table") {
+		t.Fatalf("the newest line is %+v", last)
+	}
+
+	refuse()
+	refuse()
+	next := fetch[receipt.Log](t, client, db, lines.After(newest.Continuation))
+	if len(next.Lines) != 2 || next.Truncated || *next.RingID != *newest.RingID ||
+		*next.Lines[0].Seq <= *last.Seq || *next.Lines[1].Seq <= *next.Lines[0].Seq {
+		t.Errorf("the lines after it are %+v", next)
+	}
+	var numbers []uint64
+	for page, err := range client.FollowLog(patient(t), db, lines, often) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range page.Lines {
+			numbers = append(numbers, *line.Seq)
+		}
+		if len(numbers) == 4 {
+			refuse()
+		}
+		if len(numbers) > 4 {
+			break
+		}
+	}
+	if len(numbers) != 5 || !slices.IsSorted(numbers) || numbers[1] != *last.Seq {
+		t.Errorf("the lines that were followed are %d, with %d among them", numbers, *last.Seq)
+	}
+
+	_, err := client.Run(patient(t), db, lines.After("page-2"))
+	wantRefusal(t, "a continuation that nobody has given", err, shamir.ErrInvalidRequest, shamir.NotApplied)
+	_, err = client.Run(patient(t), db, lines.Source(admin.LogFile))
+	wantRefusal(t, "the file of a server without one", err, shamir.ErrNotFound, shamir.NotApplied)
+}
+
+// Who reads the audit log leaves a record with what he was looking for.
+func TestAuditLogOfTheServer(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client)
+	if none := fetch[receipt.Audit](t, client, db, admin.ReadAudit().User("nobody of "+db).Event("restore")); len(none.Records) != 0 {
+		t.Errorf("there are records of nobody: %+v", none)
+	}
+	reads := admin.ReadAudit().User(superuser).Event("read_audit").Result("ok")
+	page := fetch[receipt.Audit](t, client, db, reads.Limit(1))
+	if len(page.Records) != 1 || page.Damaged != 0 || page.TooLong != 0 || len(page.DamagedFiles) != 0 || len(page.UnreadableFiles) != 0 || page.BytesRead == 0 {
+		t.Fatalf("the newest record is %+v", page)
+	}
+	read := page.Records[0]
+	details, _ := read.Details.(map[string]any)
+	if read.User != superuser || read.Event != "read_audit" || read.Result != "ok" || read.Transport == "" || read.Time == 0 || len(read.Session) != 8 ||
+		details["user"] != "nobody of "+db || details["event"] != "restore" || details["continued"] != false || details["records"] != int64(0) {
+		t.Errorf("the record is %+v", read)
+	}
+
+	// Page by page to the beginning. The reads themselves do not get in between.
+	number := read.Seq
+	records, found := admin.ReadAudit().Limit(2), 0
+	for pages := 0; ; pages++ {
+		page := fetch[receipt.Audit](t, client, db, records)
+		for _, record := range page.Records {
+			if found++; found > 1 && record.Seq != number-1 {
+				t.Fatalf("the record %d stands behind %d", record.Seq, number)
+			}
+			number = record.Seq
+		}
+		if page.Continuation == "" {
+			if pages == 0 {
+				t.Error("everything stands on one page")
+			}
+			break
+		}
+		records = records.After(page.Continuation)
+	}
+	if number != 1 {
+		t.Errorf("the first record is number %d", number)
+	}
+	_, err := client.Run(patient(t), db, admin.ReadLog().After(page.Continuation))
+	wantRefusal(t, "a continuation of the audit log for the log", err, shamir.ErrInvalidRequest, shamir.NotApplied)
+}
+
+func TestMetricsOfTheServer(t *testing.T) {
+	client := openAdmin(t)
+	active := admin.ServerMetrics().NamePrefix("shamir_active_")
+	all := fetch[receipt.Metrics](t, client, "default", active)
+	values := map[string]float64{}
+	var names []string
+	for _, metric := range all.Samples {
+		names = append(names, metric.Name)
+		if metric.Kind != "gauge" || metric.Value == nil || metric.Value.Gauge == nil || metric.Value.Counter != nil || metric.Sum != nil {
+			t.Errorf("%s is no gauge: %+v", metric.Name, metric)
+			continue
+		}
+		values[metric.Name] = *metric.Value.Gauge
+	}
+	if all.Total != uint64(len(all.Samples)) || all.Truncated || !slices.IsSorted(names) || values["shamir_active_requests"] < 1 || values["shamir_active_sessions"] < 1 {
+		t.Errorf("the metrics are %v of %d, truncated %v", values, all.Total, all.Truncated)
+	}
+	if one := fetch[receipt.Metrics](t, client, "default", active.Limit(1)); len(one.Samples) != 1 || !one.Truncated || one.Total != all.Total {
+		t.Errorf("one of them is %+v", one)
+	}
+	if none := fetch[receipt.Metrics](t, client, "default", admin.ServerMetrics().NamePrefix("nothing_")); len(none.Samples) != 0 || none.Total != 0 || none.Truncated {
+		t.Errorf("a name that nobody has gives %+v", none)
+	}
 }

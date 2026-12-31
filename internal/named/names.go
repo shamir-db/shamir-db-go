@@ -1,6 +1,7 @@
 package named
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/lower"
@@ -58,13 +59,36 @@ type Dictionary struct {
 // lookup answers the walk from what the caller has found.
 type lookup struct {
 	names Names
-	// absent numbers the names without an id: with one id for two of them the server
-	// would find a column or a key twice.
-	absent collector
+	// wanted is what the request asks for, absent the names of it that have no id, by
+	// repository and in their order. They are gathered for the first of them.
+	wanted Wanted
+	absent map[string][]string
 }
 
-func newLookup(names Names) *lookup {
-	return &lookup{names: names, absent: collector{repos: map[string]*asked{}}}
+func newLookup(names Names, wanted Wanted) *lookup {
+	return &lookup{names: names, wanted: wanted, absent: map[string][]string{}}
+}
+
+// absentID is the id of a name that nobody has written. With one id for two of them the
+// server would find a column or a key twice.
+func (l *lookup) absentID(repo, name string) uint64 {
+	absent, gathered := l.absent[repo]
+	if !gathered {
+		for _, wanted := range l.wanted {
+			if wanted.Repo != repo {
+				continue
+			}
+			for _, field := range wanted.Fields {
+				if _, known := l.names[repo].IDs[field.Name]; !known {
+					absent = append(absent, field.Name)
+				}
+			}
+		}
+		slices.Sort(absent)
+		l.absent[repo] = absent
+	}
+	at, _ := slices.BinarySearch(absent, name)
+	return lower.NeverIssued - uint64(at)
 }
 
 func (l *lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, error) {
@@ -79,7 +103,7 @@ func (l *lookup) Field(repo, name string, use Use, at *tree.Place) (uint64, erro
 	case known:
 		return id, nil
 	case use == Read:
-		return lower.NeverIssued - (l.absent.remember(repo, name, use) - 1), nil
+		return l.absentID(repo, name), nil
 	}
 	return 0, at.Fail(tree.KindName, "field %s of repository %s is not registered", tree.Quote(name), tree.Quote(repo))
 }

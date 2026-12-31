@@ -34,7 +34,7 @@ nothing that may have run.
 | `shamir` | the client: login, requests, results, transactions, cursors, subscriptions, the journal, password and login keys, waiting for long jobs, errors |
 | `query` | builders of reads, filters, expressions, writes, calls, batches, cursors and subscriptions |
 | `ddl` | builders of databases, repositories, tables, indexes, schema rules, history, functions and validators |
-| `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys and sessions |
+| `admin` | builders of users, groups, rights, replication, backup, export, activity, login keys, sessions, logs and metrics |
 | `migration` | builders of the migrations of an application, with their checksums |
 | `migrate` | what applies them at the start of a program, and compares a database with them |
 | `receipt` | the answers of administrative operations as Go types |

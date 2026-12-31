@@ -5,8 +5,11 @@
     "crates/client/shamir-client-node/src/tests/golden/requests.txt",
     "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json",
     "docs/guide-docs/client-server-protocol-spec/future-replies.txt",
+    "docs/guide-docs/client-server-protocol-spec/named_vectors.json",
     "crates/query/shamir-query-builder/tests/fixtures/schema_migration_canonical_vectors.json",
     "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json",
+    "crates/query/shamir-query-types/test-vectors/admin_hmac_v2.json",
+    "crates/query/shamir-query-types/test-vectors/admin_reply_members.json",
     "crates/net/shamir-connect/test-vectors/auth_ok_base.msgpack",
     "crates/net/shamir-connect/test-vectors/auth_ok_hinted.msgpack"
   ],

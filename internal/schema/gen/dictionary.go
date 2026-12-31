@@ -95,9 +95,6 @@ type typeSet struct {
 	places map[string]string
 	// numbers are those of `Row.note` and `Mode::Off`, by their Rust names.
 	numbers map[string]uint64
-	// described: the dictionary has `wire_shape`s, and then the name of an adapter says
-	// nothing about the bytes. In an older one it is all there is.
-	described bool
 }
 
 // typeLine is one type, as a line of the tables with the lines of its variants.
@@ -125,32 +122,9 @@ type memberText struct {
 	name, typ, facts string
 }
 
-// adapters are the serde adapters that are known in a dictionary without `wire_shape`s:
-// "" writes what the type says, "A>B" writes the type A of the member as B.
-var adapters = map[string]string{
-	"serde_bytes":                              "",
-	"optional_bin":                             "",
-	"bytes_as_bin":                             "",
-	"opt_bytes_as_bin":                         "",
-	"reply_predecessor":                        "",
-	"crate::wire::scalars::checksum32":         "",
-	"crate::wire::scalars::checksum32::option": "",
-	"record_id_wire":                           "RecordId>Bin<16>",
-	"pagination_key":                           "DVal>LiteralDVal",
-	"nonzero_u64_wire":                         "NonZeroU64>NonZeroText",
-	"id_as_base58_string":                      "RecordId>RecordIdText",
-	"opt_record_id_base58":                     "RecordId>RecordIdText",
-	"crate::wire::record_id_string":            "RecordId>RecordIdText",
-	"crate::wire::record_id_string::option":    "RecordId>RecordIdText",
-}
-
 const tombstone = "tombstone"
 
-var (
-	modulePath = regexp.MustCompile(`[A-Za-z_0-9]+::`)
-	// The dictionary calls the target of an address by the name of a path.
-	fieldPath = regexp.MustCompile(`\bFieldPath\b`)
-)
+var modulePath = regexp.MustCompile(`[A-Za-z_0-9]+::`)
 
 func readDictionary(data []byte) (*typeSet, error) {
 	var dictionary source
@@ -172,7 +146,6 @@ func readDictionary(data []byte) (*typeSet, error) {
 		if entry.WireShape != nil {
 			types.onlyIn[name] = entry.WireShape.OnlyIn
 		}
-		types.described = types.described || entry.isDescribed()
 	}
 	for name, entry := range dictionary.Types {
 		line, err := types.lineOf(name, entry)
@@ -196,13 +169,6 @@ func readStrict(data []byte, target any) error {
 	reader := json.NewDecoder(bytes.NewReader(data))
 	reader.DisallowUnknownFields()
 	return reader.Decode(target)
-}
-
-// isDescribed reports whether the type or one of its members has a `wire_shape`.
-func (entry sourceType) isDescribed() bool {
-	has := func(field sourceField) bool { return field.WireShape != nil }
-	return entry.WireShape != nil || slices.ContainsFunc(entry.Fields, has) ||
-		slices.ContainsFunc(entry.Variants, func(variant sourceVariant) bool { return slices.ContainsFunc(variant.Fields, has) })
 }
 
 // number is that of the field: given, or its place.
@@ -306,12 +272,14 @@ func (types *typeSet) memberOf(place, name string, number uint64, field sourceFi
 	}
 	types.places[name], types.numbers[place] = place, number
 	var facts []string
+	// The name of an adapter says nothing about the bytes, but for the one of a BIN: the
+	// `wire_shape` does.
 	adapted, defaulted, isBin := false, false, false
 	for _, fact := range field.Serde {
 		switch fact.Name {
 		case "default":
 			defaulted = true
-			text, err := types.defaultOf(field, fact)
+			text, err := field.defaultOf()
 			if err != nil {
 				return member, err
 			}
@@ -323,30 +291,23 @@ func (types *typeSet) memberOf(place, name string, number uint64, field sourceFi
 		case "with":
 			adapted = true
 			isBin = value(fact) == "serde_bytes"
-			if !types.described {
-				if err := member.adapt(value(fact)); err != nil {
-					return member, err
-				}
-			}
 		}
 	}
 	if len(field.DefaultValue) > 0 && !defaulted {
 		return member, errors.New("a `default_value` without a `default`")
 	}
-	if types.described {
-		shape := field.WireShape
-		if shape == nil {
-			shape = &wireShape{}
-		}
-		if shape.saysMore("as", "flatten") {
-			return member, fmt.Errorf("a member has no wire shape %s", shape.text)
-		}
-		typ, ok := types.wireType(place, field.Type, shape.As, isBin)
-		if !ok || shape.saysMore("as") {
-			types.shapes[name] = shape
-		} else {
-			member.typ = typ
-		}
+	shape := field.WireShape
+	if shape == nil {
+		shape = &wireShape{}
+	}
+	if shape.saysMore("as", "flatten") {
+		return member, fmt.Errorf("a member has no wire shape %s", shape.text)
+	}
+	typ, ok := types.wireType(place, field.Type, shape.As, isBin)
+	if !ok || shape.saysMore("as") {
+		types.shapes[name] = shape
+	} else {
+		member.typ = typ
 	}
 	// Serde takes a missing option for none only where it reads it itself.
 	if strings.HasPrefix(member.typ, "Option<") && adapted && !defaulted {
@@ -356,46 +317,26 @@ func (types *typeSet) memberOf(place, name string, number uint64, field sourceFi
 	return member, nil
 }
 
-// adapt writes the type as an adapter of `adapters` does.
-func (member *memberText) adapt(adapter string) error {
-	change, known := adapters[adapter]
-	if !known {
-		return fmt.Errorf("the adapter %q is not known here", adapter)
-	}
-	if from, to, replaced := strings.Cut(change, ">"); replaced {
-		if !strings.Contains(member.typ, from) {
-			return fmt.Errorf("the adapter %q without a %s", adapter, from)
-		}
-		member.typ = strings.ReplaceAll(member.typ, from, to)
-	}
-	return nil
-}
-
-// defaultOf is the fact of a default: its value, else the zero of the type, or in an older
-// dictionary the function that gives it.
-func (types *typeSet) defaultOf(field sourceField, fact sourceFact) (string, error) {
-	switch {
-	case len(field.DefaultValue) > 0:
-		var text bytes.Buffer
-		if err := json.Compact(&text, field.DefaultValue); err != nil {
-			return "", err
-		}
-		if strings.ContainsAny(text.String(), " ;|") {
-			return "", fmt.Errorf("the tables cannot write the default %s", text.String())
-		}
-		return "value=" + text.String(), nil
-	case types.described || fact.Value == nil:
+// defaultOf is the fact of a default: its value, else the zero of the type.
+func (field sourceField) defaultOf() (string, error) {
+	if len(field.DefaultValue) == 0 {
 		return "default", nil
 	}
-	return "default=" + *fact.Value, nil
+	var text bytes.Buffer
+	if err := json.Compact(&text, field.DefaultValue); err != nil {
+		return "", err
+	}
+	if strings.ContainsAny(text.String(), " ;|") {
+		return "", fmt.Errorf("the tables cannot write the default %s", text.String())
+	}
+	return "value=" + text.String(), nil
 }
 
 func typeText(text string) string {
 	if strings.HasPrefix(text, tombstone) {
 		return tombstone
 	}
-	text = modulePath.ReplaceAllString(strings.ReplaceAll(text, " ", ""), "")
-	return fieldPath.ReplaceAllString(text, "FieldTarget")
+	return modulePath.ReplaceAllString(strings.ReplaceAll(text, " ", ""), "")
 }
 
 func value(fact sourceFact) string {

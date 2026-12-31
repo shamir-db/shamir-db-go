@@ -7,7 +7,7 @@ enum AccessReceiptDto pair
 - 1 chmod newtype | 0 0 ChmodAckReceipt
 - 2 chown newtype | 0 0 ChownAckReceipt
 - 3 chgrp newtype | 0 0 ChgrpAckReceipt
-struct AccessTreeNode | 0 name String | 1 kind String | 2 owner u64 | 3 owner_name Option<String> default | 4 group Option<u64> default | 5 group_name Option<String> default | 6 mode u32 | 7 setuid bool | 8 children Option<Vec<AccessTreeNode>> default | 9 builtin Option<bool> default
+struct AccessTreeNode | 0 name String | 1 kind String | 2 owner u64 | 3 owner_name Option<Option<String>> default;skip=Option::is_none | 4 group Option<Option<u64>> default;skip=Option::is_none | 5 group_name Option<Option<String>> default;skip=Option::is_none | 6 mode u32 | 7 setuid bool | 8 children Option<Option<Vec<AccessTreeNode>>> default;skip=Option::is_none | 9 builtin Option<Option<bool>> default;skip=Option::is_none
 struct AccessTreeOp | 0 access_tree bool | 1 depth Option<u32> default;skip=Option::is_none | 2 db Option<String> default;skip=Option::is_none
 struct AccessTreeReceipt | 0 resources AccessTreeNode | 1 functions Vec<AccessTreeNode> | 2 principals AccessPrincipals
 enum ActiveKeysChoice
@@ -45,7 +45,7 @@ enum Actor
 - 1 Admin newtype | 0 0 u64
 - 2 User newtype | 0 0 u64
 struct AddGroupMemberOp | 0 add_group_member GroupRef | 1 user u64 | 2 hmac Option<String> default;skip=Option::is_none
-struct AddSchemaRuleOp | 0 add_schema_rule String | 1 repo String default=default_repo | 2 rule FieldRuleDto
+struct AddSchemaRuleOp | 0 add_schema_rule String | 1 repo String value="main" | 2 rule FieldRuleDto
 enum AggFunc bare
 - 0 count unit
 - 1 sum unit
@@ -55,7 +55,7 @@ enum AggFunc bare
 enum AggregateField untagged bare
 - 0 Field newtype | 0 0 IdPath
 - 1 All unit
-struct AlterBufferConfigOp | 0 alter_buffer_config String | 1 repo String default=default_repo | 2 patch BufferConfigPatch
+struct AlterBufferConfigOp | 0 alter_buffer_config String | 1 repo String value="main" | 2 patch BufferConfigPatch
 struct AlterFunctionOp | 0 alter_function String | 1 optimize String
 struct AlterRepoDurabilityReceipt | 0 altered_repo String | 1 altered bool | 2 durability RepoDurability
 struct AlterRepoOp | 0 alter_repo String | 1 durability Option<DurabilityOverride> default;skip=Option::is_none
@@ -63,20 +63,21 @@ struct AlterSubscriptionOp | 0 alter_subscription String | 1 action SubAction
 enum At
 - 0 version newtype | 0 0 u64
 - 1 timestamp newtype | 0 0 u64
+struct AuditRecord | 0 seq u64 | 1 time_ns u64 | 2 event String | 3 transport String | 4 user String | 5 ip_subnet String | 6 session_id_prefix Vec<u8> | 7 result String | 8 details PackedValue
 enum AuthKeyAlgorithm
 - 0 ed25519 unit
 struct AuthKeyView | 0 kid String | 1 algorithm AuthKeyAlgorithm | 2 public_key Vec<u8> | 3 fingerprint String | 4 label String | 5 created_at_ns u64 | 6 revoked_at_ns Option<u64> | 7 credential_version u64
-struct BackupProgress | 0 stage String | 1 failed_stage Option<String> default | 2 started_at_unix_ns String | 3 per_repo Vec<BackupRepoProgress> | 4 last_error Option<String> default
+struct BackupProgress | 0 stage String | 1 failed_stage Option<Option<String>> default;skip=Option::is_none | 2 started_at_unix_ns String | 3 per_repo Vec<BackupRepoProgress> | 4 last_error Option<Option<String>> default;skip=Option::is_none
 enum BackupReceiptDto pair
 - 0 start newtype | 0 0 StartBackupReceipt
 - 1 status newtype | 0 0 StatusBackupReceipt
 - 2 cancel newtype | 0 0 CancelBackupReceipt
 struct BackupRepoProgress | 0 repo String | 1 bytes_hashed u64 | 2 files_hashed u64
-struct BackupSchedule | 0 enabled bool | 1 interval_seconds u64 | 2 window Option<String> default | 3 keep_last u64 | 4 run_on_start bool | 5 next_run_unix_ns Option<String> default | 6 last_run Option<BackupScheduleLastRun> default | 7 runs BackupScheduleRuns
-struct BackupScheduleLastRun | 0 started_at_unix_ns String | 1 result String | 2 stage String | 3 reason Option<String> default
+struct BackupSchedule | 0 enabled bool | 1 interval_seconds u64 | 2 window Option<Option<String>> default;skip=Option::is_none | 3 keep_last u64 | 4 run_on_start bool | 5 next_run_unix_ns Option<Option<String>> default;skip=Option::is_none | 6 last_run Option<Option<BackupScheduleLastRun>> default;skip=Option::is_none | 7 runs BackupScheduleRuns
+struct BackupScheduleLastRun | 0 started_at_unix_ns String | 1 result String | 2 stage String | 3 reason Option<Option<String>> default;skip=Option::is_none
 struct BackupScheduleRuns | 0 scheduled_started u64 | 1 scheduled_skipped_busy u64 | 2 scheduled_skipped_window u64 | 3 scheduled_failed u64 | 4 scheduled_completed u64 | 5 failure_streak u64 | 6 retention_deleted u64 | 7 retention_failed u64
 struct BackupStatusOp | 0 backup_status bool default;skip=is_false
-struct BatchLimits | 0 max_queries usize default=default_max_queries | 1 max_dependency_depth usize default=default_max_dependency_depth | 2 max_execution_time_secs u64 default=default_max_execution_time_secs | 3 max_result_size usize default=default_max_result_size | 4 max_nesting_depth usize default=default_max_nesting_depth | 5 max_iterations usize default=default_max_iterations | 6 max_total_queries usize default=default_max_total_queries | 7 max_total_work u64 default=default_max_total_work | 8 max_page_size u64 default=default_max_page_size | 9 max_offset u64 default=default_max_offset
+struct BatchLimits | 0 max_queries usize value=50 | 1 max_dependency_depth usize value=10 | 2 max_execution_time_secs u64 value=30 | 3 max_result_size usize value=10485760 | 4 max_nesting_depth usize value=4 | 5 max_iterations usize value=1000 | 6 max_total_queries usize value=10000 | 7 max_total_work u64 value=1000000 | 8 max_page_size u64 value=100000 | 9 max_offset u64 value=1000000
 enum BatchOp
 - 0 from newtype | 0 0 ReadQuery
 - 1 insert_into newtype | 0 0 InsertOp
@@ -169,9 +170,12 @@ enum BatchOp
 - 92 reset_shape_stats newtype | 0 0 ResetShapeStatsReq
 - 93 list_journal_holds newtype | 0 0 ListJournalHoldsOp
 - 94 cancel_journal_hold newtype | 0 0 CancelJournalHoldOp
-struct BatchRequest check | 0 id RequestId | 1 name tombstone | 2 transactional bool default | 3 isolation Option<IsolationLevel> default;skip=Option::is_none | 4 durability Option<RequestDurability> default;skip=Option::is_none | 5 index_visibility Option<IndexVisibility> default;skip=Option::is_none | 6 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 7 queries Queries | 8 return_all bool default | 9 return_only Option<Vec<OpAlias>> default;skip=Option::is_none | 10 limits BatchLimits default=BatchLimits::default | 11 interner_epochs tombstone | 12 result_encoding tombstone | 13 scopes Scopes optional;skip=Vec::is_empty;nonnil
-struct BatchResponse | 0 id RequestId | 1 results TMap<OpSlot,QueryResult> default | 2 execution_plan Vec<Vec<OpSlot>> | 3 edge_provenance TMap<OpSlot,TMap<OpSlot,EdgeKind>> default;skip=TMap::is_empty | 4 execution_time_us u64 | 5 transaction Option<TransactionInfo> default;skip=Option::is_none | 6 interner_delta tombstone
-struct BindValidatorOp | 0 bind_validator String | 1 db String | 2 repo String default=default_repo | 3 table String | 4 ops Vec<WriteOp> | 5 priority u16
+- 95 read_log newtype | 0 0 ReadLogReq
+- 96 read_audit newtype | 0 0 ReadAuditReq
+- 97 server_metrics newtype | 0 0 ServerMetricsReq
+struct BatchRequest check | 0 id RequestId | 1 retired tombstone | 2 transactional bool default | 3 isolation Option<IsolationLevel> default;skip=Option::is_none | 4 durability Option<RequestDurability> default;skip=Option::is_none | 5 index_visibility Option<IndexVisibility> default;skip=Option::is_none | 6 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 7 queries Queries | 8 return_all bool default | 9 return_only Option<Vec<OpAlias>> default;skip=Option::is_none | 10 limits BatchLimits value={"0":50,"1":10,"2":30,"3":10485760,"4":4,"5":1000,"6":10000,"7":1000000,"8":100000,"9":1000000} | 11 retired tombstone | 12 retired tombstone | 13 scopes Scopes optional;skip=Vec::is_empty;nonnil
+struct BatchResponse | 0 id RequestId | 1 results TMap<OpSlot,QueryResult> default | 2 execution_plan Vec<Vec<OpSlot>> | 3 edge_provenance TMap<OpSlot,TMap<OpSlot,EdgeKind>> default;skip=TMap::is_empty | 4 execution_time_us u64 | 5 transaction Option<TransactionInfo> default;skip=Option::is_none | 6 retired tombstone
+struct BindValidatorOp | 0 bind_validator String | 1 db String | 2 repo String value="main" | 3 table String | 4 ops Vec<WriteOp> | 5 priority u16
 struct BindingDestination | 0 db String | 1 repo String
 newtype BindingSlot | 0 0 u64
 struct BufferConfigDto | 0 max_bytes usize | 1 max_entries usize | 2 ttl_ms Option<u64> default;skip=Option::is_none
@@ -180,9 +184,9 @@ enum BufferConfigOpKind bare
 - 1 set unit
 - 2 alter unit
 struct BufferConfigPatch | 0 max_bytes Option<usize> default;skip=Option::is_none | 1 max_entries Option<usize> default;skip=Option::is_none | 2 ttl_ms Option<Option<u64>> default;skip=Option::is_none
-struct BufferConfigReceipt | 0 config Option<BufferConfigDto> default | 1 op_kind BufferConfigOpKind | 2 table String | 3 repo String
+struct BufferConfigReceipt | 0 config Option<Option<BufferConfigDto>> default;skip=Option::is_none | 1 op_kind BufferConfigOpKind | 2 table String | 3 repo String
 newtype ByteBuf | 0 0 Vec<u8>
-struct CallOp | 0 call String | 1 params Vec<FilterValue> default;skip=Vec::is_empty | 2 repo String default=default_repo
+struct CallOp | 0 call String | 1 params Vec<FilterValue> default;skip=Vec::is_empty | 2 repo String value="main"
 struct CancelBackupOp | 0 cancel_backup bool default;skip=is_false
 struct CancelBackupReceipt | 0 cancelled bool
 struct CancelExportOp | 0 cancel_export bool default;skip=is_false
@@ -201,7 +205,7 @@ enum ChangeOpKind
 - 1 Delete unit
 struct ChangePasswordSecrets | 0 client_proof_old Vec<u8> | 1 new_salt Vec<u8> | 2 new_stored_key Vec<u8> | 3 new_server_key Vec<u8> | 4 active_keys ActiveKeysChoice
 struct ChangesSinceEvent | 0 repo String | 1 commit_version u64 | 2 tx_id u64 | 3 actor Actor | 4 timestamp_ns u64 | 5 changes Vec<ChangesSinceRecordChange>
-struct ChangesSinceOp | 0 changes_since u64 | 1 repo String default=default_repo | 2 limit Option<u64> default;skip=Option::is_none | 3 incarnations bool default;skip=std::ops::Not::not
+struct ChangesSinceOp | 0 changes_since u64 | 1 repo String value="main" | 2 limit Option<u64> default;skip=Option::is_none | 3 incarnations bool default;skip=std::ops::Not::not
 struct ChangesSinceRecordChange | 0 table String | 1 key Vec<u8> | 2 op ChangeOpKind | 3 value Option<ByteSeq> required | 4 incarnation Option<[u8;16]> default;skip=Option::is_none
 struct ChangesSinceResponse | 0 changes_since u64 | 1 events Vec<ChangesSinceEvent> | 2 gap_at Option<u64> default | 3 visible_through Option<u64> default;skip=Option::is_none
 struct CheckFunctionOp | 0 check_function CheckFunctionSpec
@@ -222,36 +226,36 @@ struct CreateDbOp | 0 create_db String | 1 if_not_exists bool default;skip=is_fa
 struct CreateFunctionFolderOp | 0 create_function_folder Vec<String>
 struct CreateFunctionOp | 0 create_function String | 1 source Option<String> default;skip=Option::is_none | 2 wasm Option<String> default;skip=Option::is_none | 3 replace bool default | 4 visibility Option<String> default;skip=Option::is_none | 5 security Option<String> default;skip=Option::is_none | 6 secret_grants Vec<String> default;skip=Vec::is_empty | 7 net_grants Vec<String> default;skip=Vec::is_empty | 8 lang Option<String> default;skip=Option::is_none | 9 optimize Option<String> default;skip=Option::is_none | 10 hmac Option<String> default;skip=Option::is_none
 struct CreateGroupOp | 0 create_group String | 1 hmac Option<String> default;skip=Option::is_none
-struct CreateIndexOp check | 0 create_index String | 1 table String | 2 fields Vec<IdPath> | 3 unique bool default | 4 sorted bool default | 5 repo String default=default_repo | 6 index_type Option<String> default;skip=Option::is_none | 7 fts_tokenizer Option<String> default;skip=Option::is_none | 8 fts_language Option<String> default;skip=Option::is_none | 9 functional_op Option<String> default;skip=Option::is_none | 10 functional_args Option<Vec<LiteralDVal>> default;skip=Option::is_none;nonnil | 11 vector_dim Option<u32> default;skip=Option::is_none | 12 vector_metric Option<String> default;skip=Option::is_none | 13 vector_quantization Option<String> default;skip=Option::is_none | 14 include Vec<IdPath> default;skip=Vec::is_empty | 15 if_not_exists bool default;skip=is_false
+struct CreateIndexOp check | 0 create_index String | 1 table String | 2 fields Vec<IdPath> | 3 unique bool default | 4 sorted bool default | 5 repo String value="main" | 6 index_type Option<String> default;skip=Option::is_none | 7 fts_tokenizer Option<String> default;skip=Option::is_none | 8 fts_language Option<String> default;skip=Option::is_none | 9 functional_op Option<String> default;skip=Option::is_none | 10 functional_args Option<Vec<LiteralDVal>> default;skip=Option::is_none;nonnil | 11 vector_dim Option<u32> default;skip=Option::is_none | 12 vector_metric Option<String> default;skip=Option::is_none | 13 vector_quantization Option<String> default;skip=Option::is_none | 14 include Vec<IdPath> default;skip=Vec::is_empty | 15 if_not_exists bool default;skip=is_false
 struct CreatePublicationOp | 0 create_publication String | 1 scopes Vec<ReplScope>
 struct CreateReplicationProfileOp | 0 create_replication_profile String | 1 streams Vec<ReplStream>
 struct CreateRepoOp | 0 create_repo String | 1 engine Option<String> default;skip=Option::is_none | 2 path Option<String> default;skip=Option::is_none | 3 tables Vec<String> default;skip=Vec::is_empty | 4 if_not_exists bool default;skip=is_false | 5 durability Option<DurabilityOverride> default;skip=Option::is_none
 struct CreateSubscriptionOp | 0 create_subscription String | 1 upstream String | 2 publication String | 3 profile String | 4 paused bool default;skip=is_false
-struct CreateTableOp | 0 create_table String | 1 repo String default=default_repo | 2 if_not_exists bool default;skip=is_false | 3 retention Option<Retention> default;skip=Option::is_none | 4 schema Option<Vec<FieldRuleDto>> default;skip=Option::is_none
+struct CreateTableOp | 0 create_table String | 1 repo String value="main" | 2 if_not_exists bool default;skip=is_false | 3 retention Option<Retention> default;skip=Option::is_none | 4 schema Option<Vec<FieldRuleDto>> default;skip=Option::is_none
 struct CreateUserOp | 0 create_user String | 1 password SecretString | 2 roles Vec<String> default | 3 database Option<String> default;skip=Option::is_none | 4 hmac Option<String> default;skip=Option::is_none
 struct CreateValidatorOp | 0 create_validator String | 1 source Option<String> default;skip=Option::is_none | 2 wasm Option<String> default;skip=Option::is_none | 3 replace bool default | 4 hmac Option<String> default;skip=Option::is_none | 5 lang Option<String> default;skip=Option::is_none
 newtype CursorId | 0 0 u64
 rule DVal
 enum DbRequest tag=op
 - 0 ping unit
-- 1 wait_for_visibility struct | 0 query_version u32 default=default_query_version | 1 db String | 2 repo String | 3 version u64 | 4 visibility_wait VisibilityWait
-- 2 execute struct | 0 query_version u32 default=default_query_version | 1 db String | 2 batch BatchRequest
+- 1 wait_for_visibility struct | 0 query_version u32 value=0 | 1 db String | 2 repo String | 3 version u64 | 4 visibility_wait VisibilityWait
+- 2 execute struct | 0 query_version u32 value=0 | 1 db String | 2 batch BatchRequest
 - 3 create_scram_user struct | 0 name String | 1 password SecretString | 2 roles Vec<String> default | 3 hmac Option<String>
-- 4 tx_begin struct | 0 query_version u32 default=default_query_version | 1 db String | 2 repo String | 3 isolation Option<IsolationLevel> default;skip=Option::is_none
-- 5 tx_execute struct | 0 query_version u32 default=default_query_version | 1 db String | 2 tx_handle u64 | 3 batch BatchRequest
-- 6 tx_commit struct | 0 query_version u32 default=default_query_version | 1 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 2 db String | 3 tx_handle u64
+- 4 tx_begin struct | 0 query_version u32 value=0 | 1 db String | 2 repo String | 3 isolation Option<IsolationLevel> default;skip=Option::is_none
+- 5 tx_execute struct | 0 query_version u32 value=0 | 1 db String | 2 tx_handle u64 | 3 batch BatchRequest
+- 6 tx_commit struct | 0 query_version u32 value=0 | 1 visibility_wait Option<VisibilityWait> default;skip=Option::is_none | 2 db String | 3 tx_handle u64
 - 7 tx_rollback struct | 0 db String | 1 tx_handle u64
 - 8 repl newtype | 0 0 ReplRequest
 - 9 change_password_challenge struct | 0 client_nonce_cp Vec<u8>
 - 10 change_password_verify newtype | 0 0 ChangePasswordSecrets
 - 11 set_superuser struct | 0 user String | 1 on bool | 2 hmac Option<String>
 - 12 set_replicator struct | 0 user String | 1 on bool | 2 hmac Option<String>
-- 17 create_cursor struct | 0 query_version u32 default=default_query_version | 1 db String | 2 query ReadQuery | 3 page_size u32 | 4 scopes Scopes
+- 17 create_cursor struct | 0 query_version u32 value=0 | 1 db String | 2 query ReadQuery | 3 page_size u32 | 4 scopes Scopes
 - 18 fetch_next struct | 0 cursor_id CursorId | 1 page_size Option<u32> default
 - 19 cancel_cursor struct | 0 cursor_id CursorId
 - 20 get_ddl_op_status struct | 0 db String | 1 repo String | 2 table String | 3 op_id String
 - 21 status unit
-- 22 get_record struct | 0 db String | 1 repo String | 2 table String | 3 key Bin<16> | 4 scopes Scopes
+- 22 get_record struct | 0 db String | 1 repo String | 2 table String | 3 key RecordId | 4 scopes Scopes
 - 28 list_auth_keys struct | 0 for_user Option<String>
 - 29 begin_auth_key_enrollment struct | 0 for_user Option<String> | 1 algorithm AuthKeyAlgorithm | 2 public_key Vec<u8> | 3 label String
 - 30 add_auth_key struct | 0 for_user Option<String> | 1 challenge_id String | 2 public_key Vec<u8> | 3 signature Vec<u8>
@@ -263,7 +267,7 @@ enum DbRequest tag=op
 enum DbResponse tag=kind
 - 0 pong unit
 - 1 visibility_observed struct | 0 version u64 | 1 visibility VisibilityState
-- 2 as_of_visibility_timeout struct strict | 0 fault WireFault | 1 requested u64 | 2 visible_through u64 | 3 blocking_version u64
+- 2 as_of_visibility_timeout struct strict | 0 fault Box<WireFault> | 1 requested u64 | 2 visible_through u64 | 3 blocking_version u64
 - 3 batch struct | 0 response BatchResponse
 - 4 user_created struct | 0 name String | 1 user_id Vec<u8>
 - 5 superuser_set struct | 0 user String | 1 on bool
@@ -292,6 +296,9 @@ enum DbResponse tag=kind
 - 32 sessions_ended newtype | 0 0 SessionsEnded
 - 33 rest_session_opened struct | 0 handle Vec<u8> | 1 generation u64 | 2 generation_nonce Vec<u8> | 3 certificate_sha256 Vec<u8> | 4 expires_at_ns u64 | 5 query_version_min Option<u8> | 6 query_version_max Option<u8>
 - 34 rest_nonces_issued struct | 0 nonces Vec<u8> | 1 ttl_ms u32
+- 35 read_log newtype | 0 0 ReadLogReply
+- 36 read_audit newtype | 0 0 ReadAuditReply
+- 37 server_metrics newtype | 0 0 ServerMetricsReply
 enum DdlOpKind
 - 0 create_hash_index struct | 0 index_name String | 1 table_name String
 - 1 create_unique_hash_index struct | 0 index_name String | 1 table_name String
@@ -319,16 +326,16 @@ enum DeliverMode
 - 2 batch newtype | 0 0 SubBatchOp
 - 3 call newtype | 0 0 CallOp
 struct DescribeFunctionOp | 0 describe_function String
-struct DescribeFunctionReceipt | 0 name String | 1 lang String | 2 origin Option<String> default | 3 abi Option<u32> default | 4 hash Option<String> default | 5 size Option<u64> default | 6 optimize FunctionTierMode | 7 tier Option<DescribeFunctionTier> default | 8 state DescribeFunctionState | 9 lang_version Option<u32> default
+struct DescribeFunctionReceipt | 0 name String | 1 lang String | 2 origin Option<Option<String>> default;skip=Option::is_none | 3 abi Option<Option<u32>> default;skip=Option::is_none | 4 hash Option<Option<String>> default;skip=Option::is_none | 5 size Option<Option<u64>> default;skip=Option::is_none | 6 optimize FunctionTierMode | 7 tier Option<Option<DescribeFunctionTier>> default;skip=Option::is_none | 8 state DescribeFunctionState | 9 lang_version Option<Option<u32>> default;skip=Option::is_none
 enum DescribeFunctionState inline
 - 0 loaded struct
 - 1 unloadable struct | 1 reason String
 - 2 corrupt struct | 1 expected String | 2 actual String
 struct DescribeFunctionTier | 0 tier FunctionTierKind | 1 mode FunctionTierMode | 2 calls_observed u64 | 3 upgrade_state FunctionUpgradeState
-struct DescribeRepoOp | 0 describe_repo String | 1 repo String default=default_repo
-struct DescribeRepoReceipt | 0 describe_repo String | 1 repo String | 2 engine String | 3 path Option<String> default | 4 durability RepoDurability | 5 durability_override Option<RepoDurability> default | 6 lineage_id Option<String> default | 7 history_epoch Option<u64> default
-struct DescribeTableOp | 0 describe_table String | 1 repo String default=default_repo
-struct DescribeTableReceipt | 0 table String | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64 | 4 indexes Vec<SchemaIndexEntry> | 5 validators Vec<ValidatorBindingDto> | 6 retention Option<Retention> default | 7 buffer Option<BufferConfigDto> default | 8 owner Option<String> default | 9 group Option<String> default | 10 mode Option<u32> default
+struct DescribeRepoOp | 0 describe_repo String | 1 repo String value="main"
+struct DescribeRepoReceipt | 0 describe_repo String | 1 repo String | 2 engine String | 3 path Option<Option<String>> default;skip=Option::is_none | 4 durability RepoDurability | 5 durability_override Option<Option<RepoDurability>> default;skip=Option::is_none | 6 lineage_id Option<Option<String>> default;skip=Option::is_none | 7 history_epoch Option<Option<u64>> default;skip=Option::is_none
+struct DescribeTableOp | 0 describe_table String | 1 repo String value="main"
+struct DescribeTableReceipt | 0 table String | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64 | 4 indexes Vec<SchemaIndexEntry> | 5 validators Vec<ValidatorBindingDto> | 6 retention Option<Option<Retention>> default;skip=Option::is_none | 7 buffer Option<Option<BufferConfigDto>> default;skip=Option::is_none | 8 owner Option<Option<String>> default;skip=Option::is_none | 9 group Option<Option<String>> default;skip=Option::is_none | 10 mode Option<Option<u32>> default;skip=Option::is_none
 newtype DictionaryEntries check | 0 0 Vec<(FieldId,String)>
 enum DictionaryReceipt inline
 - 60 dump struct | 1 incarnation Bin<16> | 2 watermark u64 | 3 entries DictionaryEntries
@@ -339,12 +346,12 @@ enum DocumentStep bare
 struct DropDbOp | 0 drop_db String | 1 hmac Option<String> default;skip=Option::is_none | 2 cascade bool default;skip=is_false | 3 if_exists bool default;skip=is_false
 struct DropFunctionOp | 0 drop_function String | 1 if_exists bool default;skip=is_false | 2 hmac Option<String> default;skip=Option::is_none
 struct DropGroupOp | 0 drop_group GroupRef | 1 if_exists bool default;skip=is_false | 2 hmac Option<String> default;skip=Option::is_none
-struct DropIndexOp | 0 drop_index String | 1 table String | 2 repo String default=default_repo | 3 hmac Option<String> default;skip=Option::is_none | 4 if_exists bool default;skip=is_false | 5 request_id Option<RecordIdText> default;skip=Option::is_none
+struct DropIndexOp | 0 drop_index String | 1 table String | 2 repo String value="main" | 3 hmac Option<String> default;skip=Option::is_none | 4 if_exists bool default;skip=is_false | 5 request_id Option<RecordIdText> default;skip=Option::is_none
 struct DropPublicationOp | 0 drop_publication String | 1 hmac Option<String> default;skip=Option::is_none
 struct DropReplicationProfileOp | 0 drop_replication_profile String | 1 hmac Option<String> default;skip=Option::is_none
 struct DropRepoOp | 0 drop_repo String | 1 hmac Option<String> default;skip=Option::is_none | 2 cascade bool default;skip=is_false | 3 if_exists bool default;skip=is_false
 struct DropSubscriptionOp | 0 drop_subscription String | 1 hmac Option<String> default;skip=Option::is_none | 2 confirm_quarantine bool default;skip=is_false
-struct DropTableOp | 0 drop_table String | 1 repo String default=default_repo | 2 hmac Option<String> default;skip=Option::is_none | 3 if_exists bool default;skip=is_false | 4 cascade bool default;skip=is_false
+struct DropTableOp | 0 drop_table String | 1 repo String value="main" | 2 hmac Option<String> default;skip=Option::is_none | 3 if_exists bool default;skip=is_false | 4 cascade bool default;skip=is_false
 struct DropUserOp | 0 drop_user String | 1 hmac Option<String> default;skip=Option::is_none | 2 if_exists bool default;skip=is_false
 struct DropValidatorOp | 0 drop_validator String | 1 if_exists bool default;skip=is_false | 2 hmac Option<String> default;skip=Option::is_none
 struct DurabilityOverride | 0 wal_commit Option<WalCommitTier> default;skip=Option::is_none | 1 wal_retention_max_bytes Option<NonZeroText> default;skip=Option::is_none | 2 on_wal_retention_exceeded Option<RetentionOverflow> default;skip=Option::is_none | 3 replication_serve Option<ReplicationServe> default;skip=Option::is_none | 4 changelog_retention_max_age_secs Option<NonZeroText> default;skip=Option::is_none | 5 changelog_retention_max_bytes Option<NonZeroText> default;skip=Option::is_none
@@ -407,7 +414,7 @@ enum Filter tag=op
 - 21 not struct | 0 filter Box<Filter>
 - 22 field struct | 0 field FieldTarget | 1 value FilterValue
 - 23 value_compare struct | 0 left FilterValue | 1 cmp ValueCompareOp | 2 right FilterValue
-- 24 fts struct | 0 field FieldTarget | 1 query String | 2 mode String default=default_fts_mode | 3 limit Option<u32> default;skip=Option::is_none
+- 24 fts struct | 0 field FieldTarget | 1 query String | 2 mode String value="and" | 3 limit Option<u32> default;skip=Option::is_none
 - 25 vector_similarity struct | 0 field FieldTarget | 1 query Vec<f32> | 2 k u32 | 3 ef_search Option<u32> default;skip=Option::is_none | 4 oversample Option<f32> default;skip=Option::is_none
 - 26 computed struct | 0 expr_op String | 1 field FieldTarget | 2 expr_args Option<Vec<FilterValue>> default;skip=Option::is_none | 3 cmp String | 4 value FilterValue
 struct FilterExpr | 0 op FilterExprOp | 1 args Vec<FilterValue>
@@ -448,7 +455,7 @@ enum FilterValue untagged bare
 - 12 Param struct | 0 $param BindingSlot
 - 13 LiteralKey struct | 0 key FieldId
 - 14 Navigation struct | 0 steps Vec<DocumentStep>
-- 15 LiteralDocument struct | 0 value LiteralDVal
+- 15 LiteralDocument struct | 0 value Box<LiteralDVal>
 - 16 Reactive struct | 0 field ReactiveEventField
 enum FkAction
 - 0 no_action unit
@@ -459,7 +466,7 @@ enum FnCall untagged check
 - 0 Simple newtype | 0 0 String
 - 1 Complex struct | 0 name String | 1 args Vec<FilterValue> default;skip=Vec::is_empty
 struct ForEachOp | 0 over FilterValue | 1 bind_row BindingSlot | 2 for_each NestedBatch
-struct ForeignKeyDto | 0 ref_table String | 1 ref_field FieldName | 2 on_delete FkAction default;skip=FkAction::is_no_action | 3 on_update FkAction default;skip=FkAction::is_no_action
+struct ForeignKeyDto | 0 ref_table String | 1 ref_field FieldName | 2 on_delete FkAction value=0;skip=FkAction::is_no_action | 3 on_update FkAction value=0;skip=FkAction::is_no_action
 struct FunctionDirectoryEntry | 0 name String | 1 kind String
 enum FunctionTierKind bare
 - 0 fast unit
@@ -477,8 +484,8 @@ enum FunctionUpgradeState bare
 enum FunctionValidatorReceiptDto pair
 - 0 describe_function newtype | 0 0 DescribeFunctionReceipt
 - 1 list_validators newtype | 0 0 ListValidatorsReceipt
-struct GetBufferConfigOp | 0 get_buffer_config String | 1 repo String default=default_repo
-struct GetTableSchemaOp | 0 get_table_schema String | 1 repo String default=default_repo
+struct GetBufferConfigOp | 0 get_buffer_config String | 1 repo String value="main"
+struct GetTableSchemaOp | 0 get_table_schema String | 1 repo String value="main"
 struct GrantRoleOp | 0 grant_role String | 1 user String | 2 hmac Option<String> default;skip=Option::is_none
 struct GroupBy check | 0 fields Vec<IdPath> | 1 having Option<Filter> default;skip=Option::is_none | 2 output_slots OutputSlots
 enum GroupRef untagged
@@ -489,7 +496,7 @@ enum IndexVisibility
 - 0 sync unit
 - 1 async unit
 struct InsertConflict check | 0 target Vec<FieldName> | 1 action ConflictAction
-struct InsertOp | 0 insert_into TableRef | 1 values tombstone | 2 values Vec<InsertRow> skip=Vec::is_empty;optional | 3 select Option<InsertSelect> default;skip=Option::is_none | 4 on_conflict Option<InsertConflict> default;skip=Option::is_none
+struct InsertOp | 0 insert_into TableRef | 1 retired tombstone | 2 values Vec<InsertRow> skip=Vec::is_empty;optional | 3 select Option<InsertSelect> default;skip=Option::is_none | 4 on_conflict Option<InsertConflict> default;skip=Option::is_none
 rule InsertRow
 struct InsertSelect | 0 fields Option<Vec<ReturningField>> default;skip=Option::is_none
 rule InsertedRecord
@@ -511,8 +518,8 @@ struct ListJournalHoldsOp | 0 list_journal_holds String
 enum ListOp tag=list
 - 0 databases unit
 - 1 repos unit
-- 2 tables struct | 0 repo String default=default_repo
-- 3 indexes struct | 0 table String | 1 repo String default=default_repo
+- 2 tables struct | 0 repo String value="main"
+- 3 indexes struct | 0 table String | 1 repo String value="main"
 - 4 users unit
 - 5 functions struct | 0 folder Option<String> default;skip=Option::is_none
 - 6 validators unit
@@ -522,9 +529,34 @@ struct ListPublicationsReceipt | 0 publications Vec<PublicationCatalogueRow>
 struct ListShapeStatsReq | 0 repo String | 1 limit Option<u32> default;skip=Option::is_none
 struct ListSubscriptionsOp | 0 list_subscriptions bool default;skip=is_false
 struct ListSubscriptionsReceipt | 0 subscriptions Vec<SubscriptionCatalogueRow>
-struct ListValidatorsOp | 0 list_validators String | 1 db String | 2 repo String default=default_repo
+struct ListValidatorsOp | 0 list_validators String | 1 db String | 2 repo String value="main"
 struct ListValidatorsReceipt | 0 validators Vec<ValidatorBindingRow> | 1 table String
 rule LiteralDVal
+enum LogFileChange
+- 0 rotated unit
+- 1 unavailable unit
+enum LogLevel
+- 0 trace unit
+- 1 debug unit
+- 2 info unit
+- 3 warn unit
+- 4 error unit
+struct LogRecord | 0 seq Option<u64> default;skip=Option::is_none | 1 offset Option<u64> default;skip=Option::is_none | 2 time_ns Option<u64> default;skip=Option::is_none | 3 level LogLevel | 4 target String | 5 message String | 6 truncated bool
+enum LogSource
+- 0 ring unit
+- 1 file unit
+struct MetricBucket | 0 upper_bound Option<f64> default;skip=Option::is_none | 1 count u64
+enum MetricKind
+- 0 counter unit
+- 1 gauge unit
+- 2 histogram unit
+- 3 summary unit
+struct MetricLabel | 0 name String | 1 value String
+struct MetricQuantile | 0 quantile f64 | 1 value f64
+struct MetricSample | 0 name String | 1 labels Vec<MetricLabel> | 2 kind MetricKind | 3 value Option<MetricValue> default;skip=Option::is_none | 4 buckets Vec<MetricBucket> default;skip=Vec::is_empty | 5 sum Option<f64> default;skip=Option::is_none | 6 count Option<u64> default;skip=Option::is_none | 7 quantiles Vec<MetricQuantile> default;skip=Vec::is_empty
+enum MetricValue
+- 0 counter newtype | 0 0 u64
+- 1 gauge newtype | 0 0 f64
 enum NavStep bare
 - 0 Field newtype | 0 0 FieldId
 - 1 Index newtype | 0 0 u64
@@ -544,12 +576,13 @@ newtype OpAlias | 0 0 OpSlot
 newtype OpSlot | 0 0 u64
 struct OperatorStatus | 0 server_version String | 1 format_epoch u64 | 2 stamp_outcome StatusStampOutcome | 3 uptime_ms u64 | 4 role StatusRole | 5 node_id Option<String> | 6 replication Vec<StatusReplication> | 7 repositories Vec<StatusRepository>
 struct OrderBy | 0 items Vec<OrderByItem>
-struct OrderByItem | 0 field FieldTarget | 1 direction OrderDirection default;required | 2 nulls Option<NullsOrder> default;skip=Option::is_none;nonnil
+struct OrderByItem | 0 field FieldTarget | 1 direction OrderDirection value=0;required | 2 nulls Option<NullsOrder> default;skip=Option::is_none;nonnil
 enum OrderDirection bare
 - 0 asc unit
 - 1 desc unit
 newtype OutputSlot | 0 0 u64
 newtype OutputSlots | 0 0 Vec<OutputSlot>
+newtype PackedValue | 0 0 Vec<u8>
 enum Pagination tag=mode
 - 0 LimitOffset struct | 0 limit Option<u64> default;skip=Option::is_none | 1 offset u64 default
 - 1 Page struct | 0 page u64 | 1 page_size u64
@@ -567,8 +600,8 @@ enum PlanType
 - 7 MinMaxIndex unit
 - 8 FullScan unit
 struct PublicationCatalogueRow | 0 name String | 1 scopes Vec<PublicationScope>
-struct PublicationScope | 0 db String | 1 repo Option<String> default | 2 table Option<String> default
-struct PurgeHistoryOp | 0 purge_history String | 1 repo String default=default_repo | 2 scope PurgeScope | 3 hmac Option<String> default;skip=Option::is_none
+struct PublicationScope | 0 db String | 1 repo Option<Option<String>> default;skip=Option::is_none | 2 table Option<Option<String>> default;skip=Option::is_none
+struct PurgeHistoryOp | 0 purge_history String | 1 repo String value="main" | 2 scope PurgeScope | 3 hmac Option<String> default;skip=Option::is_none
 enum PurgeScope
 - 0 older_than struct | 0 timestamp u64
 - 1 older_than_age struct | 0 age_secs u64
@@ -580,7 +613,7 @@ enum PushKind bare
 - 3 Ready unit
 - 4 Closed unit
 newtype Queries check | 0 0 TMap<OpSlot,QueryEntry>
-struct QueryEntry | 0 op BatchOp | 1 return_result bool default=default_return_all | 2 after Vec<OpAlias> default;skip=Vec::is_empty | 3 when Option<Filter> default;skip=Option::is_none | 4 abort_on_skip bool default;skip=is_false
+struct QueryEntry | 0 op BatchOp | 1 return_result bool value=true | 2 after Vec<OpAlias> default;skip=Vec::is_empty | 3 when Option<Filter> default;skip=Option::is_none | 4 abort_on_skip bool default;skip=std::ops::Not::not
 enum QueryRecord lenient
 - 0 export_start newtype | 0 0 ExportStartReceipt
 - 1 export_status newtype | 0 0 ExportStatusReceipt
@@ -605,7 +638,7 @@ enum QueryRecord lenient
 - 25 describe_table newtype | 0 0 DescribeTableReceipt
 - 26 list_directory newtype | 0 0 ListDirectoryReceipt
 - 27 backup newtype | 0 0 BackupReceiptDto
-struct QueryResult | 0 receipt Option<TransactionInfo> default;skip=Option::is_none | 1 records Vec<QueryRecord> | 2 stats Option<QueryStats> default;skip=Option::is_none | 3 pagination Option<PaginationInfo> default;skip=Option::is_none | 4 value Option<QueryResultValue> default;skip=Option::is_none | 5 explain Option<ExplainPlan> default;skip=Option::is_none | 6 skipped bool default;skip=std::ops::Not::not | 7 versions Option<Vec<u64>> default;skip=Option::is_none | 8 corrupt_records Vec<CorruptRecordRef> default;skip=Vec::is_empty | 9 op_id Option<RecordIdText> default;skip=Option::is_none | 10 ddl_status Option<DdlOpState> default;skip=Option::is_none
+struct QueryResult | 0 receipt Option<TransactionInfo> default;skip=Option::is_none | 1 records Vec<QueryRecord> | 2 stats Option<QueryStats> default;skip=Option::is_none | 3 pagination Option<PaginationInfo> default;skip=Option::is_none | 4 value Option<Option<QueryResultValue>> default;skip=Option::is_none | 5 explain Option<ExplainPlan> default;skip=Option::is_none | 6 skipped bool default;skip=std::ops::Not::not | 7 versions Option<Vec<u64>> default;skip=Option::is_none | 8 corrupt_records Vec<CorruptRecordRef> default;skip=Vec::is_empty | 9 op_id Option<RecordIdText> default;skip=Option::is_none | 10 ddl_status Option<DdlOpState> default;skip=Option::is_none
 rule QueryResultValue
 struct QueryStats | 0 index_used Option<String> | 1 records_scanned u64 | 2 records_returned u64 | 3 execution_time_us u64
 rule QueryValue
@@ -615,19 +648,23 @@ enum ReactiveEventField bare
 - 1 op unit
 - 2 key unit
 - 3 commit_version unit
-struct ReadQuery check | 0 from TableRef | 1 select Select default=default_select | 2 where Option<Filter> default;skip=Option::is_none | 3 group_by Option<GroupBy> default;skip=Option::is_none | 4 order_by Option<OrderBy> default;skip=Option::is_none | 5 pagination Pagination default;skip=Pagination::is_none | 6 count_total bool default;skip=is_false | 7 temporal Temporal default;skip=Temporal::is_latest | 8 with_version bool default;skip=is_false | 9 explain bool default;skip=is_false
+struct ReadAuditReply | 0 records Vec<AuditRecord> | 1 continuation Option<String> default;skip=Option::is_none | 2 damaged_lines u64 | 3 too_long_lines u64 | 4 damaged_files Vec<String> | 5 unreadable_files Vec<String> | 6 bytes_read u64
+struct ReadAuditReq | 0 from_time_ns Option<u64> default;skip=Option::is_none | 1 through_time_ns Option<u64> default;skip=Option::is_none | 2 user Option<String> default;skip=Option::is_none | 3 event Option<String> default;skip=Option::is_none | 4 result Option<String> default;skip=Option::is_none | 5 limit Option<u32> default;skip=Option::is_none | 6 continuation Option<String> default;skip=Option::is_none
+struct ReadLogReply | 0 records Vec<LogRecord> | 1 continuation Option<String> default;skip=Option::is_none | 2 ring_id Option<u64> default;skip=Option::is_none | 3 lost u64 | 4 restarted bool | 5 file_change Option<LogFileChange> default;skip=Option::is_none | 6 damaged_lines u64 | 7 too_long_lines u64 | 8 bytes_read u64 | 9 truncated bool
+struct ReadLogReq | 0 source Option<LogSource> default;skip=Option::is_none | 1 min_level Option<LogLevel> default;skip=Option::is_none | 2 target_prefix Option<String> default;skip=Option::is_none | 3 substring Option<String> default;skip=Option::is_none | 4 from_time_ns Option<u64> default;skip=Option::is_none | 5 through_time_ns Option<u64> default;skip=Option::is_none | 6 limit Option<u32> default;skip=Option::is_none | 7 continuation Option<String> default;skip=Option::is_none
+struct ReadQuery check | 0 from TableRef | 1 select Select value={"0":[0],"1":false} | 2 where Option<Filter> default;skip=Option::is_none | 3 group_by Option<GroupBy> default;skip=Option::is_none | 4 order_by Option<OrderBy> default;skip=Option::is_none | 5 pagination Pagination value=3;skip=Pagination::is_none | 6 count_total bool default;skip=is_false | 7 temporal Temporal value=0;skip=Temporal::is_latest | 8 with_version bool default;skip=is_false | 9 explain bool default;skip=is_false
 newtype RecordId | 0 0 Bin<16>
 rule RecordIdText
 struct RefStep | 0 op OpSlot | 1 steps Vec<NavStep>
 struct RemoveGroupMemberOp | 0 remove_group_member GroupRef | 1 user u64 | 2 hmac Option<String> default;skip=Option::is_none
-struct RemoveSchemaRuleOp | 0 remove_schema_rule String | 1 repo String default=default_repo | 2 path IdPath
+struct RemoveSchemaRuleOp | 0 remove_schema_rule String | 1 repo String value="main" | 2 path IdPath
 struct RenameDbOp | 0 rename_db String | 1 to String
 struct RenameFunctionFolderOp | 0 rename_function_folder Vec<String> | 1 to Vec<String>
 struct RenameFunctionOp | 0 rename_function String | 1 to String
 struct RenameGroupOp | 0 rename_group GroupRef | 1 to String | 2 hmac Option<String> default;skip=Option::is_none
-struct RenameIndexOp | 0 rename_index String | 1 to String | 2 table String | 3 repo String default=default_repo | 4 if_exists bool default;skip=is_false | 5 request_id Option<RecordIdText> default;skip=Option::is_none
+struct RenameIndexOp | 0 rename_index String | 1 to String | 2 table String | 3 repo String value="main" | 4 if_exists bool default;skip=is_false | 5 request_id Option<RecordIdText> default;skip=Option::is_none
 struct RenameRepoOp | 0 rename_repo String | 1 to String
-struct RenameTableOp | 0 rename_table String | 1 to String | 2 repo String default=default_repo
+struct RenameTableOp | 0 rename_table String | 1 to String | 2 repo String value="main"
 struct RenameValidatorOp | 0 rename_validator String | 1 to String
 enum ReplDirection
 - 0 pull unit
@@ -645,7 +682,7 @@ enum ReplResponse tag=repl_kind
 - 1 pull struct | 0 leader_epoch u64 | 1 events Vec<u8> | 2 gap_at Option<u64> default;skip=Option::is_none | 3 current_version u64 | 4 repo_lineage_id Option<[u8;16]> default;skip=Option::is_none | 5 history_epoch Option<u64> default;skip=Option::is_none | 6 gap_first Option<u64> default;skip=Option::is_none | 7 gap_through Option<u64> default;skip=Option::is_none | 8 schema_digest Option<String> default;skip=Option::is_none
 - 2 error struct | 0 leader_epoch u64 | 1 fault_code WireFaultCode
 struct ReplScope | 0 db String | 1 repo Option<String> default;skip=Option::is_none | 2 table Option<String> default;skip=Option::is_none
-struct ReplStream | 0 scope ReplScope | 1 direction ReplDirection default | 2 mode ReplMode default
+struct ReplStream | 0 scope ReplScope | 1 direction ReplDirection value=0 | 2 mode ReplMode value=0
 struct ReplTableInfo | 0 table String | 1 incarnation [u8;16]
 enum ReplicatedChangeOp
 - 0 Put unit
@@ -657,7 +694,7 @@ enum ReplicationServe
 - 1 completed_reseed unit
 struct ReplicationStatusOp | 0 replication_status bool default;skip=is_false
 rule ReplyFault
-struct RepoDurability | 0 wal_commit Option<RepoWalCommit> default | 1 wal_retention_max_bytes Option<u64> default | 2 on_wal_retention_exceeded Option<RepoRetentionOverflow> default | 3 replication_serve Option<RepoReplicationServe> default | 4 changelog_retention_max_age_secs Option<u64> default | 5 changelog_retention_max_bytes Option<u64> default
+struct RepoDurability | 0 wal_commit Option<Option<RepoWalCommit>> default;skip=Option::is_none | 1 wal_retention_max_bytes Option<Option<u64>> default;skip=Option::is_none | 2 on_wal_retention_exceeded Option<Option<RepoRetentionOverflow>> default;skip=Option::is_none | 3 replication_serve Option<Option<RepoReplicationServe>> default;skip=Option::is_none | 4 changelog_retention_max_age_secs Option<Option<u64>> default;skip=Option::is_none | 5 changelog_retention_max_bytes Option<Option<u64>> default;skip=Option::is_none
 enum RepoReceiptDto pair
 - 0 describe_repo newtype | 0 0 DescribeRepoReceipt
 - 1 alter_repo newtype | 0 0 AlterRepoDurabilityReceipt
@@ -698,7 +735,7 @@ rule RowDVal
 rule RowMap
 rule RowScalar
 struct SchemaGetReceipt | 0 table String | 1 repo String | 2 schema Vec<FieldRuleDto> | 3 schema_version u64
-struct SchemaIndexEntry | 0 name String | 1 unique bool | 2 kind Option<String> default
+struct SchemaIndexEntry | 0 name String | 1 unique bool | 2 kind Option<String> default;skip=Option::is_none
 enum SchemaMigrationAdminOp tag=operation content=payload
 - 0 application_schema_status newtype | 0 0 SchemaMigrationStatusRequest
 - 1 application_schema_plan newtype | 0 0 SchemaMigrationPlanRequest
@@ -785,7 +822,7 @@ enum SchemaMigrationWarning
 - 2 recovery_requires_postcondition unit
 - 3 dependency_list_must_be_reviewed unit
 - 4 data_dml_not_admitted unit
-struct SchemaMutationReceipt | 0 table Option<String> default | 1 repo Option<String> default | 2 ok Option<bool> default | 3 schema_version u64 | 4 removed Option<bool> default
+struct SchemaMutationReceipt | 0 table Option<Option<String>> default;skip=Option::is_none | 1 repo Option<Option<String>> default;skip=Option::is_none | 2 ok Option<Option<bool>> default;skip=Option::is_none | 3 schema_version u64 | 4 removed Option<Option<bool>> default;skip=Option::is_none
 enum SchemaReceiptDto pair
 - 52 set_table_schema newtype | 0 0 SchemaMutationReceipt
 - 53 add_schema_rule newtype | 0 0 SchemaMutationReceipt
@@ -828,18 +865,20 @@ enum SelectItem tag=type bare
 - 4 aggregate_fn struct | 0 name String | 1 field AggregateField | 2 input Option<FilterValue> default;skip=Option::is_none;nonnil | 3 args Vec<FilterValue> default | 4 alias OutputSlot | 5 distinct bool default
 - 5 function struct | 0 name String | 1 args Vec<FilterValue> default | 2 alias OutputSlot
 - 6 expr struct | 0 expr SelectExpr | 1 alias OutputSlot
+struct ServerMetricsReply | 0 samples Vec<MetricSample> | 1 total u64 | 2 truncated bool
+struct ServerMetricsReq | 0 name_prefix Option<String> default;skip=Option::is_none | 1 limit Option<u32> default;skip=Option::is_none
 struct SessionsEnded | 0 count u32
-struct SetBufferConfigOp | 0 set_buffer_config String | 1 repo String default=default_repo | 2 config BufferConfigDto
+struct SetBufferConfigOp | 0 set_buffer_config String | 1 repo String value="main" | 2 config BufferConfigDto
 struct SetOp | 0 set TableRef | 1 key WriteDVal | 2 value WriteDVal
-struct SetRetentionOp | 0 set_retention String | 1 repo String default=default_repo | 2 retention Retention | 3 hmac Option<String> default;skip=Option::is_none
-struct SetTableSchemaOp | 0 set_table_schema String | 1 repo String default=default_repo | 2 schema Vec<FieldRuleDto> | 3 expected_version Option<u64> default;skip=Option::is_none
+struct SetRetentionOp | 0 set_retention String | 1 repo String value="main" | 2 retention Retention | 3 hmac Option<String> default;skip=Option::is_none
+struct SetTableSchemaOp | 0 set_table_schema String | 1 repo String value="main" | 2 schema Vec<FieldRuleDto> | 3 expected_version Option<u64> default;skip=Option::is_none
 struct ShapeStatsPage | 0 rows Vec<ShapeStatsRow> | 1 other ShapeStatsTotals | 2 tracked u32 | 3 truncated bool
 struct ShapeStatsRow | 0 shape_hex String | 1 executions u64 | 2 total_nanos u64 | 3 errors u64
 struct ShapeStatsTotals | 0 executions u64 | 1 total_nanos u64 | 2 errors u64
 struct StartBackupOp | 0 start_backup bool default;skip=is_false | 1 to String
 struct StartBackupReceipt | 0 backup_id String | 1 destination String
 struct StartExportOp | 0 start_export bool default;skip=is_false | 1 database String | 2 repo Option<String> default;skip=Option::is_none | 3 table Option<String> default;skip=Option::is_none | 4 schema_only bool default | 5 include_artifacts bool default
-struct StatusBackupReceipt | 0 backup_id String | 1 destination String | 2 dest_dir Option<String> default | 3 started_at_unix_ns String | 4 running bool | 5 cancel_requested bool | 6 stage String | 7 progress BackupProgress | 8 excluded_repos Vec<String> | 9 repos_in_snapshot u64 | 10 repos_created_during u64 | 11 last_error Option<String> default | 12 schedule Option<BackupSchedule> default
+struct StatusBackupReceipt | 0 backup_id String | 1 destination String | 2 dest_dir Option<Option<String>> default;skip=Option::is_none | 3 started_at_unix_ns String | 4 running bool | 5 cancel_requested bool | 6 stage String | 7 progress BackupProgress | 8 excluded_repos Vec<String> | 9 repos_in_snapshot u64 | 10 repos_created_during u64 | 11 last_error Option<Option<String>> default;skip=Option::is_none | 12 schedule Option<Option<BackupSchedule>> default;skip=Option::is_none
 struct StatusReplication | 0 db String | 1 repo String | 2 gap_versions_merged u64 | 3 age Option<u64> | 4 receipt_age_ns Option<u64>
 struct StatusRepository | 0 db String | 1 repo String | 2 effective DurabilityOverride | 3 stored Option<DurabilityOverride> | 4 wal StatusWal
 enum StatusRole
@@ -859,8 +898,8 @@ enum SubAction
 - 2 set_profile newtype | 0 0 String
 struct SubBatchOp check | 0 batch NestedBatch | 1 bind TMap<BindingSlot,FilterValue> default;skip=TMap::is_empty
 struct SubscribeGrant strict check | 0 subscription_grant bool | 1 sources_count u64 | 2 sub Option<u64> default;skip=Option::is_none;nonnil | 3 error Option<WireFault> default;skip=Option::is_none;nonnil
-struct SubscribeOp | 0 subscribe Vec<SubscriptionSource> | 1 deliver DeliverMode default | 2 initial bool default | 3 from_version Option<u64> default;skip=Option::is_none | 4 incarnations bool default;skip=std::ops::Not::not
-struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<SeedReceiptRow> default | 9 resync_from_receipt Option<SeedReceiptRow> default | 10 quarantined Option<bool> default | 11 last_terminal_reason Option<String> default | 12 status_message Option<String> default | 13 seed_resume_validated Option<bool> default
+struct SubscribeOp | 0 subscribe Vec<SubscriptionSource> | 1 deliver DeliverMode value=0 | 2 initial bool default | 3 from_version Option<u64> default;skip=Option::is_none | 4 incarnations bool default;skip=std::ops::Not::not
+struct SubscriptionCatalogueRow | 0 name String | 1 upstream String | 2 publication String | 3 profile String | 4 binding_version u64 | 5 binding_generation u64 | 6 binding_destinations Vec<BindingDestination> | 7 state String | 8 seed_receipt Option<Option<SeedReceiptRow>> default;skip=Option::is_none | 9 resync_from_receipt Option<Option<SeedReceiptRow>> default;skip=Option::is_none | 10 quarantined Option<Option<bool>> default;skip=Option::is_none | 11 last_terminal_reason Option<Option<String>> default;skip=Option::is_none | 12 status_message Option<Option<String>> default;skip=Option::is_none | 13 seed_resume_validated Option<Option<bool>> default;skip=Option::is_none
 enum SubscriptionData
 - 0 Records newtype | 0 0 SubscriptionRecord
 - 1 Keys newtype | 0 0 SubscriptionKeyRecord
@@ -875,13 +914,13 @@ struct SubscriptionRecord strict check | 0 table String | 1 op SubscriptionDataO
 enum SubscriptionResultValue strict
 - 9 Subscribe newtype | 0 0 SubscribeGrant
 - 10 Unsubscribe newtype | 0 0 UnsubscribeGrant
-struct SubscriptionSource | 0 table TableRef | 2 events EventMask optional | 4 filter Option<Filter> default;skip=Option::is_none;nonnil
+struct SubscriptionSource | 0 table TableRef | 1 retired tombstone | 2 events EventMask value=0 | 3 retired tombstone | 4 filter Option<Filter> default;skip=Option::is_none;nonnil
 rule TableRef
 enum Temporal tag=kind
 - 0 latest unit
 - 1 as_of struct | 0 at At
-- 2 history struct | 0 from Option<At> default;skip=Option::is_none | 1 to Option<At> default;skip=Option::is_none | 2 limit Option<u64> default;skip=Option::is_none | 3 order OrderDirection default
-struct TransactionInfo check | 0 tx_id u64 | 1 status TransactionStatus | 2 reason Option<WireFault> default;skip=Option::is_none | 3 abort_code Option<u64> default;skip=Option::is_none | 4 error Option<WireFault> default;skip=Option::is_none | 5 snapshot_version Option<u64> default;skip=Option::is_none | 6 commit_version Option<u64> default;skip=Option::is_none | 7 materialized bool default=default_materialized | 8 visibility Option<VisibilityState> skip=Option::is_none
+- 2 history struct | 0 from Option<At> default;skip=Option::is_none | 1 to Option<At> default;skip=Option::is_none | 2 limit Option<u64> default;skip=Option::is_none | 3 order OrderDirection value=0
+struct TransactionInfo check | 0 tx_id u64 | 1 status TransactionStatus | 2 reason Option<WireFault> default;skip=Option::is_none | 3 abort_code Option<u64> default;skip=Option::is_none | 4 error Option<WireFault> default;skip=Option::is_none | 5 snapshot_version Option<u64> default;skip=Option::is_none | 6 commit_version Option<u64> default;skip=Option::is_none | 7 materialized bool value=true | 8 visibility Option<VisibilityState> skip=Option::is_none
 enum TransactionStatus bare
 - 0 Committed unit
 - 1 Aborted unit
@@ -907,7 +946,7 @@ enum TypedReplyDto lenient
 - 25 describe_table newtype | 0 0 DescribeTableReceipt
 - 26 list_directory newtype | 0 0 ListDirectoryReceipt
 - 27 backup newtype | 0 0 BackupReceiptDto
-struct UnbindValidatorOp | 0 unbind_validator String | 1 db String | 2 repo String default=default_repo | 3 table String
+struct UnbindValidatorOp | 0 unbind_validator String | 1 db String | 2 repo String value="main" | 3 table String
 struct UnsubscribeGrant strict check | 0 unsubscribe_grant bool | 1 sub_id u64
 struct UnsubscribeOp | 0 unsubscribe u64
 struct UpdateOp | 0 update TableRef | 1 where Option<Filter> default;skip=Option::is_none | 2 set WriteDVal | 3 select Option<UpdateSelect> default;skip=Option::is_none | 4 expected_version Option<u64> default;skip=Option::is_none
@@ -915,8 +954,8 @@ enum UpdateReturnMode bare
 - 0 all unit
 - 1 changed unit
 - 2 unchanged unit
-struct UpdateSelect | 0 return_mode UpdateReturnMode default | 1 fields Option<Vec<ReturningField>> default;skip=Option::is_none
-struct UserDirectoryEntry | 0 name String | 1 principal64 u64 | 2 superuser bool | 3 database Option<String> default
+struct UpdateSelect | 0 return_mode UpdateReturnMode value=1 | 1 fields Option<Vec<ReturningField>> default;skip=Option::is_none
+struct UserDirectoryEntry | 0 name String | 1 principal64 u64 | 2 superuser bool | 3 database Option<Option<String>> default;skip=Option::is_none
 struct ValidatorBindingDto | 0 validator_id String | 1 priority u16
 struct ValidatorBindingRow | 0 validator_id String | 1 priority u16
 struct ValidatorDirectoryEntry | 0 id String | 1 name String | 2 kind String | 3 bound_in Vec<String>

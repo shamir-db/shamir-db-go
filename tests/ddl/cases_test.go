@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/tests/wire/vectors"
 )
 
 // request is a query.Request or an admin.Request.
@@ -27,8 +29,8 @@ type request interface{ Named() ([]byte, error) }
 // testCase is a request of the builders and the named form that it has to give.
 //
 // A name that named_vectors.json of the server repository has too stands for the same
-// request there, so that both can be compared by it; where the row has a tag, the builder
-// has the word `confirm`. The other names are marked `go:`.
+// request there, and TestRowsOfTheSharedVectors compares the bytes; where the row has a tag,
+// the builder has the word `confirm`. The other names are marked `go:`.
 type testCase struct {
 	name    string
 	request request
@@ -97,7 +99,7 @@ func allCases() []testCase {
 	var all []testCase
 	for _, cases := range [][]testCase{
 		catalogueCases(), listCases(), indexCases(), schemaCases(), codeCases(), historyCases(), otherRepoCases(),
-		accessCases(), replicationCases(), jobCases(), rootCases(), migrationCases(),
+		accessCases(), replicationCases(), jobCases(), observeCases(), rootCases(), migrationCases(),
 	} {
 		all = append(all, cases...)
 	}
@@ -192,6 +194,25 @@ func TestCases(t *testing.T) {
 				t.Errorf("no request of the wire: %v", err)
 			}
 		})
+	}
+}
+
+// The builders and the TypeScript client give the same bytes for the same request.
+func TestRowsOfTheSharedVectors(t *testing.T) {
+	rows, err := vectors.Read("../../testdata/contract/docs/guide-docs/client-server-protocol-spec/named_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = slices.DeleteFunc(rows, func(row vectors.Request) bool { return row.OfQuery })
+	cases := map[string]*named.Request{}
+	for _, c := range allCases() {
+		cases[c.name] = lower(t, c.request)
+	}
+	for _, wrong := range vectors.Compare(rows, cases, notBuilt, "add_schema_rule with the default null") {
+		t.Error(wrong)
+	}
+	if len(rows) < 164 {
+		t.Errorf("only %d rows were compared", len(rows))
 	}
 }
 

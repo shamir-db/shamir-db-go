@@ -101,6 +101,9 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	var s settings
 	form.Apply(&s, options)
 	b.first.Note(s.first.Err, step)
+	if call := readerOfServer(members); call != "" && (len(s.after) > 0 || s.when != nil) {
+		b.first.Note(form.Refuse("%s takes neither DependsOn nor When: the server answers it beside everything else", call), step)
+	}
 	members = slices.Clip(members)
 	add := func(name string, tree any) { members = append(members, value.Member{Name: name, Value: tree}) }
 	if s.silent {
@@ -119,6 +122,44 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	}
 	b.entries = append(slices.Clip(b.entries), form.Entry{Alias: alias, Members: form.Hide(members)})
 	return b
+}
+
+// readersOfServer are the operations that ask the server about itself, by the calls that make
+// them. Each is alone in a batch of its own, and the server refuses it anywhere else without a
+// word about the reason.
+var readersOfServer = map[string]string{"read_log": "ReadLog", "read_audit": "ReadAudit", "server_metrics": "ServerMetrics"}
+
+// readerOfServer is the call of such an operation, empty for any other one.
+func readerOfServer(members value.Object) string {
+	if len(members) == 0 {
+		return ""
+	}
+	return readersOfServer[members[0].Name]
+}
+
+func (b Batch) checkReaders() error {
+	for _, entry := range b.entries {
+		call := readerOfServer(entry.Members.Get())
+		switch step := form.Quote("operation", entry.Alias); {
+		case call == "":
+		case len(b.entries) > 1:
+			return form.In(form.Refuse("%s has to be the only operation of its batch", call), step)
+		case b.transactional:
+			return form.In(form.Refuse("%s is no part of a transaction", call), step)
+		}
+	}
+	return nil
+}
+
+// inside is the batch as a part of another operation, or of a transaction that is open.
+func (b Batch) inside() form.Part {
+	for _, entry := range b.entries {
+		if call := readerOfServer(entry.Members.Get()); call != "" {
+			reason := form.Refuse("%s stands in a batch of its own, not in a nested one, a loop, a subscription or a transaction", call)
+			b.first.Note(reason, form.Quote("operation", entry.Alias))
+		}
+	}
+	return b.body()
 }
 
 // Branch is one case of Batch.Switch: an operation and the condition for it.
@@ -388,6 +429,7 @@ func (b Batch) body() form.Part {
 	o.Fail(b.first.Err)
 	o.Fail(form.CheckOrder(b.entries))
 	o.Fail(form.CheckCompared(b.entries))
+	o.Fail(b.checkReaders())
 	if b.indexes != "" && !b.transactional {
 		o.Fail(form.In(form.Refuse("only a transaction has it: add Transactional or Isolation"), "IndexVisibility"))
 	}
@@ -436,7 +478,7 @@ type SubBatchOp struct {
 }
 
 // SubBatch runs a batch as one operation of another one.
-func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: form.Hide(body.body())} }
+func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: form.Hide(body.inside())} }
 
 // Bind gives a value to the batch inside, where Param(name) is that value.
 func (op SubBatchOp) Bind(name string, bound any) SubBatchOp {
@@ -482,7 +524,7 @@ type ForEachOp struct {
 // Result("open").Column(Field("number")).
 // In the batch the item is Param(row).
 func ForEach(list any, row string, body Batch) ForEachOp {
-	part, inside := form.Value(list, form.Operand), body.body()
+	part, inside := form.Value(list, form.Operand), body.inside()
 	op := ForEachOp{list: form.Hide(part.Tree), row: row, body: form.Hide(inside.Tree)}
 	op.first.Note(part.Err, "list")
 	op.first.Note(form.Name(form.AliasOf(row), "the item"), "row")

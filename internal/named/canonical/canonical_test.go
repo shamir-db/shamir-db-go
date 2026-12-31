@@ -171,6 +171,7 @@ func TestRefusals(t *testing.T) {
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "compare": {"other": ["b"], "op": "<"}}}`:      errNever,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$fn": "datetime/now"}}}`:          errDynamic,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": [1, [null]]}}`:                      errNull,
+		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "nullable": true, "default": null}}`:           errNull,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$ref": ["b"]}}}`:                  errDynamic,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": {"$u64": "18446744073709551615"}}}`: errNoLiteral,
 		`{"add_schema_rule": "t", "rule": {"path": ["a"], "type": "any", "default": ` + deep + `}}`:                     errDepth,

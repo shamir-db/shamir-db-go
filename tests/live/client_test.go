@@ -320,7 +320,11 @@ func TestTwoUsersWithDifferentRights(t *testing.T) {
 
 	// The journal of the repository, its history and its tables are for a superuser, whatever the
 	// rights say. A subscription reads the journal too, under the rights of the table.
-	for _, op := range []query.Operation{ddl.DescribeRepo("main"), ddl.CreateTable("more"), ddl.DropTable("secrets").Confirm()} {
+	// What the server tells about itself is for a superuser too.
+	for _, op := range []query.Operation{
+		ddl.DescribeRepo("main"), ddl.CreateTable("more"), ddl.DropTable("secrets").Confirm(),
+		admin.ReadLog(), admin.ReadLog().Source(admin.LogFile), admin.ReadAudit(), admin.ServerMetrics(),
+	} {
 		_, err := bob.Run(patient(t), db, op)
 		wantRefusal(t, fmt.Sprintf("%v of somebody who is no superuser", op), err, shamir.ErrPermissionDenied, shamir.NotApplied)
 	}

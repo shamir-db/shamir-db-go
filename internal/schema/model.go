@@ -23,12 +23,11 @@
 // type stands. `check`, code compares the members after the table has read them.
 // `rule`, code reads the type; a table beside it only gives the numbers.
 //
-// Facts, joined by `;`: `default`, `default=NAME`, `value=JSON`, what a left-out
-// member stands for: the zero of its type, what a function of the server gives, or this
-// value of the wire, with the numbers of members as keys; `skip=NAME`, the value that is
-// never written; `optional`, the member may be missing on the wire; `required`, it may
-// not, although it has a default; `nonnil`, it is left out and never nil. The type
-// `tombstone` is a retired member.
+// Facts, joined by `;`: `default` and `value=JSON`, what a left-out member stands for: the
+// zero of its type, or this value of the wire, with the numbers of members as keys;
+// `skip=NAME`, the value that is never written; `optional`, the member may be missing on the
+// wire; `required`, it may not, although it has a default; `nonnil`, it is left out and never
+// nil. The type `tombstone` is a retired member.
 package schema
 
 //go:generate go run ./gen

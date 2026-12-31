@@ -65,7 +65,7 @@ enum Mode tag=mode bare
 - 5 off struct strict | 0 why Vec<Row>
 newtype RecordId | 0 0 [u8;16]
 newtype RecordIdText | 0 0 String
-struct Row | 0 number u32 | 1 note tombstone | 2 key RecordIdText | 7 more Mode
+struct Row | 0 number u32 | 1 note tombstone | 2 key RecordId | 7 more Mode
 `
 	if got != want {
 		t.Fatalf("got\n%s\nwant\n%s", got, want)
@@ -156,11 +156,9 @@ func TestHandWrittenTypesNeedADecision(t *testing.T) {
 
 func TestDictionariesThatAreRefused(t *testing.T) {
 	for name, change := range map[string][2]string{
-		"an unknown adapter":      {"crate::wire::record_id_string", "some_new_wire"},
-		"an adapter out of place": {"crate::RecordId", "String"},
-		"a reserved number":       {`"reserved": [3]`, `"reserved": [5]`},
-		"a number twice":          {`"id": 5`, `"id": 0`},
-		"no types":                {`"types"`, `"other"`},
+		"a reserved number": {`"reserved": [3]`, `"reserved": [5]`},
+		"a number twice":    {`"id": 5`, `"id": 0`},
+		"no types":          {`"types"`, `"other"`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			changed := strings.Replace(small, change[0], change[1], 1)

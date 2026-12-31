@@ -567,6 +567,13 @@
 ---
 {68: {0: [{0: "users", 2: 2}], 1: 0, 2: false}}
 
+=== operation [main] | subscribe to all events, which nobody has to say
+{
+    "subscribe": [{"table": "users"}]
+}
+---
+{68: {0: [{0: "users", 2: 0}], 1: 0, 2: false}}
+
 === operation [main] | subscribe with a reaction
 {
     "subscribe": [

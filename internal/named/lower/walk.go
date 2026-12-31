@@ -41,8 +41,8 @@ type Names interface {
 }
 
 // NeverIssued is the id that no dictionary gives: a name nobody has written, in a read.
-// Further such names of a repository count down from it; the server keeps the upper half
-// of the ids for them.
+// Further such names of a repository count down from it in the order of the names, as in the
+// other clients; the server keeps the upper half of the ids for them.
 const NeverIssued = math.MaxUint64
 
 const (
@@ -368,7 +368,9 @@ func (w *walk) value(ref *schema.Ref, node any, at *tree.Place, in scope) (any, 
 	case schema.OpNamed:
 		return w.named(ref.Type, node, at, in)
 	case schema.OpOption:
-		if node == nil {
+		// An operand that is `null` is the value null: only the member that is left out says
+		// that there is none.
+		if node == nil && !ref.Item().Is("FilterValue") {
 			return nil, nil
 		}
 		return w.value(ref.Item(), node, at, in)

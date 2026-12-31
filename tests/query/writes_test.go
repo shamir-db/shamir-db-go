@@ -108,6 +108,7 @@ func storedCases() []testCase {
 		{"integers beyond i64", []any{uint64(1 << 63), uint64(math.MaxUint64)}, `[{"$u64": "9223372036854775808"}, {"$u64": "18446744073709551615"}]`},
 		{"a small bigint", big.NewInt(5), `5`},
 		{"floats", []any{1.25, -0.1, 1e-7, 5e-324, 123_456.789}, `[1.25, -0.1, 1e-7, 5e-324, 123456.789]`},
+		{"floats given as such", []any{5.0, math.Copysign(0, -1), 1e300}, `[{"$f64": "5"}, {"$f64": "-0"}, {"$f64": "1e+300"}]`},
 		{
 			"texts",
 			[]any{"", "Ада \"Ada\" \\ \n \x00 \U0001f600", strings.Repeat("x", 300)},
@@ -128,13 +129,11 @@ func storedCases() []testCase {
 			"maps that look like tags",
 			[]any{
 				map[string]any{"$i64": "no tag"}, map[string]any{"$i64": "no tag", "id": 1},
-				map[string]any{"$ref": "no field"}, map[string]any{"$i64": map[string]any{"$i64": nil}},
+				map[string]any{"$i64": map[string]any{"$i64": nil}},
 			},
-			`[
-				{"$map": {"$i64": "no tag"}}, {"$i64": "no tag", "id": 1},
-				{"$map": {"$ref": "no field"}}, {"$map": {"$i64": {"$map": {"$i64": null}}}}
-			]`,
+			`[{"$map": {"$i64": "no tag"}}, {"$i64": "no tag", "id": 1}, {"$map": {"$i64": {"$map": {"$i64": null}}}}]`,
 		},
+		{"a map with the key $ref", map[string]any{"$ref": "no field"}, `{"$map": {"$ref": "no field"}}`},
 		{
 			"go: computed values",
 			map[string]any{

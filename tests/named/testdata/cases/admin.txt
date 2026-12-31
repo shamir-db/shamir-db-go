@@ -394,6 +394,72 @@
 ---
 {90: 9}
 
+=== operation [] | read_log
+{
+    "read_log": true,
+    "source": "file",
+    "min_level": "warn",
+    "target_prefix": "shamir_server",
+    "substring": "refused",
+    "from_time_ns": {"$i64": "1700000000000000000"},
+    "through_time_ns": {"$i64": "1700000060000000000"},
+    "limit": 50,
+    "continuation": "page-2"
+}
+---
+{
+  95: {
+    0: 1,
+    1: 3,
+    2: "shamir_server",
+    3: "refused",
+    4: 1700000000000000000,
+    5: 1700000060000000000,
+    6: 50,
+    7: "page-2"
+  }
+}
+
+=== operation [] | read_log of the newest lines
+{
+    "read_log": true
+}
+---
+{95: {}}
+
+=== operation [] | read_audit
+{
+    "read_audit": true,
+    "from_time_ns": {"$i64": "1700000000000000000"},
+    "through_time_ns": {"$i64": "1700000060000000000"},
+    "user": "alice",
+    "event": "restore",
+    "result": "ok",
+    "limit": 50,
+    "continuation": "page-2"
+}
+---
+{
+  96: {
+    0: 1700000000000000000,
+    1: 1700000060000000000,
+    2: "alice",
+    3: "restore",
+    4: "ok",
+    5: 50,
+    6: "page-2"
+  }
+}
+
+=== operation [] | server_metrics
+{
+    "server_metrics": true,
+    "name_prefix": "shamir_",
+    "limit": 50
+}
+---
+{97: {0: "shamir_", 1: 50}}
+
 === operation [main] | list_shape_stats
 {
     "list_shape_stats": true,

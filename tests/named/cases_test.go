@@ -37,8 +37,8 @@ const (
 // table.
 //
 // A `vector` is a whole request whose bytes are the shared numeric vector of this name.
-// The rows of the other kinds have no shared bytes yet: their trees were computed from
-// the tables and read by a person, and they are the rows for named_vectors.json.
+// The trees of the other rows were computed from the tables and read by a person: they show
+// what the bytes of named_vectors.json do not say, which member has which number.
 //
 // In a tree `{1: x}` has numbers as keys and `{#5: x}` fields, `h'00ff'` are bytes,
 // `bin(x)` is a value packed in bytes and `ext1(x)` one packed in an extension.

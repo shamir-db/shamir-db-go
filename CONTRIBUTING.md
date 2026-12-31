@@ -203,10 +203,11 @@ it decides after each question to the journal what comes next, and trusts no ans
 `Apply` alone. Package `migration` only builds, and a test there keeps the client out of all
 packages that do.
 
-`tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json`,
-read from the contract copy when that has the file and from `testdata` until then. Another
-answer of the server needs a row there, and a type in package `receipt` with a field for
-each of its members. The tests of `tests/transport/client`, and those of the account, of the
+`tests/wire/replies` compares the replies with the `reply` rows of `named_vectors.json` in the
+contract copy. Another answer of the server needs a row there, and a type in package `receipt`
+with a field for each of its members. An administrative reply that is only a list of values gets
+its names from `adminReplies` in `internal/ids/naming/words.go`, which is compared with
+`admin_reply_members.json`. The tests of `tests/transport/client`, and those of the account, of the
 waiting and of the migrations beside their code, run the client against a server within the
 test (`tests/transport/peer`): `peer.Tree` reads a request and `peer.Numeric` writes a reply by
 the names of the wire tables. What only a real server can show is in `tests/live`.
@@ -237,10 +238,12 @@ computed of, and belongs together with `canonical/` and `security/hmac.rs` of th
 migrations.
 
 A case of `tests/query` and of `tests/ddl` has the name that the same request has in
-`named_vectors.json` of the server, or begins with `go:`. A test walks the wire tables and
-names every operation, variant and member of the package's scope that no case uses. A
-case that only shows a form which the server refuses is marked with the reason. `notBuilt`
-has the rows of `named_vectors.json` that the builders cannot make, with the reason.
+`named_vectors.json` of the server, or begins with `go:`. `TestRowsOfTheSharedVectors` in both
+compares the bytes of each case with those of its row, by `tests/wire/vectors`, and wants a case
+for every row that is not in `notBuilt`, which has the rows that the builders cannot make, with
+the reason. Another test walks the wire tables and names every operation, variant and member of
+the package's scope that no case uses. A case that only shows a form which the server refuses is
+marked with the reason.
 
 ## Compared with the TypeScript client
 
@@ -264,6 +267,7 @@ clears up an unknown outcome. Everything else is a request for `Client.Do`, or a
 | `operatorStatus`, `repl` | `Do(admin.StatusRequest())`, `Do(admin.ReplHelloRequest(...))`, `Do(admin.ReplPullRequest(...))` |
 | `listActivity`, `listShapeStats`, `resetShapeStats` | `admin.ListActivity`, `ListShapeStats`, `ResetShapeStats` |
 | `cancelRequest`, `cancelTx`, `cancelCursorAdmin` | `admin.CancelRequest`, `CancelTx`, `CancelCursor` |
+| `readLog`, `readAudit`, `serverMetrics` | `admin.ReadLog`, `ReadAudit`, `ServerMetrics`, and `FollowLog` |
 | `listJournalHolds`, `cancelJournalHold` | `admin.ListJournalHolds`, `CancelJournalHold` |
 | `startBackup`, `backupStatus`, `cancelBackup` | `admin.StartBackup`, `BackupStatus`, `CancelBackup`, and `WaitBackup` |
 | `startExport`, `exportStatus`, `cancelExport` | `admin.StartExport`, `ExportStatus`, `CancelExport`, and `WaitExport` |
@@ -289,7 +293,6 @@ What Go does not have, and why:
 | `trustedPin` | the store of the program has it, and after a login it is `Session().Pin` |
 | `kdfUpgradeRequired` | it asks for a change of the password when the administrator has raised `kdf_defaults`, but such a change keeps the parameters of the account, so it would not help |
 | `openRestSession` | a Go program has the connection itself; the REST session is for what has only HTTP |
-| `readLog`, `readAudit`, `serverMetrics` | the contract copy of this repository is older than these operations: they come with the next one |
 
 The server has no request with which an administrator gives an account another password, and
 none that makes a user without sending the password (`AUTH_PROTOCOL.md` 1.2 and 12.1).
