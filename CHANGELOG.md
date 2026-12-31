@@ -80,10 +80,16 @@
   for an insert, a slice of them, by the same rules as `Decode`. Structs stand in a map of a record
   too. The option `omitzero` leaves out the zero value of a field, and `nullzero` writes it as null.
   The `_id` that a record has from reading is left out of a change, and refused in a new record.
+  The key of an upsert is no struct.
+- The changes of an update can be a row of another operation, `query.Result("a").First()`.
 
 ### Changed
-- `query.Record` and `query.Change` are constraints that every type meets, because Go has none for a
-  struct with tags. What is no record is refused with the request, no longer by the compiler.
+- `query.Record` is a constraint that every type meets, because Go has none for a struct with tags.
+  `query.Update`, `UpdateAll` and `Upsert` have no type parameters any more and take any value, so
+  `query.Change` is gone. What is no record is refused with the request, no longer by the compiler.
+- A place in a request that repeats itself without end, such as that of a map in itself, is cut.
+- A value that is reached by several pointers counts as often as it is written, so a few of them
+  can not keep the program at work: beyond the 2,097,152 values of a request it is refused.
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.

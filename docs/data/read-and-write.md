@@ -192,14 +192,37 @@ fmt.Println(changed.Rows[0].Fields)
 map[age:41 email:bo@example.com name:Bob]
 ```
 
-The struct sets all of its fields, also those that nobody has changed, and an empty one becomes
-empty. So it is for a record that was read into it before; a single field is set with a map. The
-`_id` that the struct has from reading is left out and chooses nothing: that is what the condition
-is for. A field of the record that the struct does not have stays as it was. An object inside is
-replaced as a whole, so its struct needs a `rest` when it may have more fields.
+The `_id` that the struct has from reading is left out and chooses nothing: that is what the
+condition is for. A field of the record that the struct does not have stays as it was.
 
-When somebody else changes the record between the two requests, that change is overwritten. Both
-belong into a [transaction](transactions.md#two-at-the-same-time) then.
+**The struct sets all of its fields**, also those that nobody has changed. A map sets only what it
+has, so it is the better way to change a few fields. Before a struct is written back, know this:
+
+- **Read the record whole**, without `Select`. A field that the read has not given is zero in the
+  struct, and is written as zero, or as null for a pointer. The same happens to a field that the
+  record itself does not have. Only the option `omitzero` keeps it missing; see
+  [Values and types](values.md#records-and-structs).
+- **An object inside is replaced as a whole.** Its struct needs a `rest` when the stored one may have
+  more fields.
+- **A field gets the kind of its Go type**, and some types read more kinds than their own:
+
+  | Stored | Type of the field | Written back |
+  |---|---|---|
+  | integer 20 | `value.Decimal` | the text "20", which is no number for a comparison or a sum |
+  | text "123" | `big.Int` | the integer 123 |
+  | integer 5 | `float64` | the float 5, which a rule with `ddl.Int` refuses |
+  | float 0.1 | `float32` | the float 0.10000000149011612 |
+  | list of integers | a slice of a type based on `uint8` | bytes |
+
+- **Somebody else may be faster.** What another program changes between the two requests is
+  overwritten, in every field of the struct. A transaction prevents that only with
+  `shamir.TxIsolation(query.Serializable)`: in the default one
+  [the last writer wins](transactions.md#two-at-the-same-time). Without a transaction,
+  `WithVersion` and `ExpectedVersion`
+  [refuse the late change](transactions.md#without-a-transaction-only-what-i-have-seen).
+
+The changes may also be a row that another operation of the same [batch](batches.md) has read,
+`query.Result("source").First()`: it sets all fields of that row, and the read has no `Select`.
 
 ### Change or add
 
@@ -214,7 +237,9 @@ if err != nil {
 }
 ```
 
-The key is written into the new record too, because it is not added by itself. Two upserts of
+The record may be a struct, the key is a map: all of its fields have to be equal, so a struct with
+an empty field would find nothing and add a second record. The key is written into the new record
+too, because it is not added by itself. Two upserts of
 the same new key at the same moment add two records unless a unique index forbids it, so make
 one: [Tables, indexes and migrations](../server/schema.md).
 

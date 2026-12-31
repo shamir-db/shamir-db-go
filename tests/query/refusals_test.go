@@ -69,6 +69,7 @@ const (
 	noPlain     = "the text of the decimal is no plain number: it has digits and a fraction behind a point, no exponent and no `+`"
 	noReturn    = "only Insert gives the record id back; here the server would leave it out: read it before"
 	noID        = "the record id is given by the server and cannot be written or used as a key"
+	noKey       = `a struct is no key, because a record is found only when all of its fields are equal: give a map of the fields that find it, such as map[string]any{"email": user.Email}`
 	readID      = noID + ": clear the field. Only the changes of an Update and the record of an Upsert may have one that was read, and leave it out"
 	noRecord    = " is no record: give a map[string]any, a value.Object, or a struct whose fields have the tag shamir"
 	noWord      = "the server takes no new record with a field of this name, which is a word of its expressions"
@@ -114,8 +115,8 @@ func TestRefusedValues(t *testing.T) {
 		{"json.Number of a word", inserted(json.Number("true")), body, "the json.Number does not fit into 64 bits"},
 		{"json.Number that is too large", inserted(json.Number("1e999")), body, "the json.Number does not fit into 64 bits"},
 		{"mistake deep inside", inserted([]any{1, map[string]any{"at": struct{}{}}}), body + `: item 1: "at"`, noForm},
-		{"value deeper than any request", filtered(age.Eq(deep)), compared + strings.Repeat(": item 0", 257), "values are nested deeper than 256 levels"},
-		{"map that contains itself", inserted(own), body + strings.Repeat(`: "own"`, 256), "values are nested deeper than 256 levels"},
+		{"value deeper than any request", filtered(age.Eq(deep)), compared + strings.Repeat(": item 0", 4) + ": ...", "values are nested deeper than 256 levels"},
+		{"map that contains itself", inserted(own), body + strings.Repeat(`: "own"`, 5) + ": ...", "values are nested deeper than 256 levels"},
 		{"field of the record beside a function", inserted(age), body, noCopy},
 		{"field of the record in an operator that is stored", inserted(query.Apply(query.OpAdd, age, 1)), body, noCopy},
 		{"field of the record in a list of a function", inserted(query.Fn("a/f", []any{age})), body, noCopy},
@@ -507,6 +508,12 @@ type (
 		Work func()  `shamir:"work"`
 		Next *broken `shamir:"next"`
 	}
+	// labelled has the method of the expression too.
+	labelled struct {
+		query.Expr `shamir:"x"`
+		Name       string `shamir:"name"`
+	}
+	object value.Object
 	// one is a struct with one field of a type.
 	one[T any] struct {
 		X T `shamir:"x"`
@@ -520,7 +527,10 @@ func (b badText) MarshalText() ([]byte, error) { return nil, errors.New("no text
 
 // What Decode could not read again is refused before it is sent, whatever its value is.
 func TestRefusedTypesOfStructs(t *testing.T) {
-	const x = `operation "a": record 0: "x"`
+	const (
+		x                = `operation "a": record 0: "x"`
+		embedsExpression = "the struct query_test.labelled embeds an expression and would be nothing but that, without its other fields: give it a name in place of embedding it"
+	)
 	row := func(record any) query.Request { return in(query.Insert("users", record)) }
 	check(t, []refused{
 		{"function", row(one[func()]{}), x, "Decode reads nothing into a func(), so it is not written"},
@@ -549,6 +559,11 @@ func TestRefusedTypesOfStructs(t *testing.T) {
 		{"fields beside the text of an embedded value", row(one[stamped]{}), x,
 			"the struct query_test.stamped embeds a time.Time and is read from a text like that, without its other fields: give it a name in place of embedding it"},
 		{"embedded pointer to a text", row(one[pointed]{}), x, "the struct query_test.pointed embeds a *time.Time, which may be nil: embed the type itself"},
+		{"embedded expression as a record", row(labelled{Expr: query.Param("p")}), `operation "a": record 0`, embedsExpression},
+		{"embedded expression as changes", in(query.UpdateAll("users", &labelled{Expr: query.Param("p")})), `operation "a": changes`, embedsExpression},
+		{"embedded expression in a map", inserted(&labelled{Expr: query.Param("p")}), `operation "a": record 0: "body"`, embedsExpression},
+		{"embedded expression in a field", row(one[labelled]{}), x, embedsExpression},
+		{"field based on an object", row(one[object]{}), x, "Decode reads no query_test.object: give the field a map[string]any or a struct"},
 		{"embedded pointer", row(pointed{}), `operation "a": record 0`, "the struct query_test.pointed embeds a pointer: embed the struct itself, or give the field a tag"},
 	})
 }
@@ -568,6 +583,10 @@ func TestRefusedValuesOfStructs(t *testing.T) {
 		{"decimal that was never set", row(one[value.Decimal]{}), x, noPlain},
 		{"integer beyond 64 bits", row(one[big.Int]{X: *power(64)}), x, "an integer beyond 64 bits has no form on the wire"},
 		{"time beyond the year 9999", row(one[time.Time]{X: time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC)}), x, "the MarshalText of the time.Time has failed"},
+		{"time with seconds in its offset", row(one[time.Time]{X: time.Unix(0, 0).In(time.FixedZone("MMT", -2670))}), x,
+			"the offset of the time has seconds, which its text would drop: give its UTC()"},
+		{"the same in a type around it", row(one[struct{ time.Time }]{X: struct{ time.Time }{time.Unix(0, 0).In(time.FixedZone("", 30))}}), x,
+			"the offset of the time has seconds, which its text would drop: give its UTC()"},
 		{"text that is not made", row(one[badText]{}), x, "the MarshalText of the query_test.badText has failed"},
 		{"field of the record as an expression", row(one[any]{X: name}), x, noCopy},
 		{"parameter that is not there", row(one[any]{X: []any{query.Param("p")}}), x + `: item 0: Param "p"`, `there is no binding "p" here`},
@@ -579,18 +598,20 @@ func TestRefusedValuesOfStructs(t *testing.T) {
 			Rest map[string]any `shamir:",rest"`
 		}{map[string]any{"_id": 1}})), `operation "a": changes: "_id"`, noID},
 		{"insert with an id that was read", in(query.Insert("users", member{}, member{ID: recordID})), `operation "a": record 1: "_id"`, readID},
-		{"upsert by an id that was read", in(query.Upsert("users", &member{ID: recordID}, member{})), `operation "a": key: "_id"`, readID},
+		{"upsert by a struct", in(query.Upsert("users", &member{ID: recordID, Name: "Ada"}, member{})), `operation "a": key`, noKey},
+		{"upsert by a struct that is no record", in(query.Upsert("users", time.Time{}, member{})), `operation "a": key`, noKey},
 		{"insert with a word of the server", row(struct {
 			Word int `shamir:"$fn"`
 		}{}), `operation "a": record 0: "$fn"`, noWord},
-		{"struct that contains itself", row(circle), `operation "a": record 0` + strings.Repeat(`: "next"`, 129), "values are nested deeper than 256 levels"},
+		{"struct that contains itself", row(circle), `operation "a": record 0` + strings.Repeat(`: "next"`, 6) + ": ...", "values are nested deeper than 256 levels"},
 		{"pointer to itself", row(itself), `operation "a": record 0`, "nil is no record"},
 		{"nil as a record", in(query.Insert("users", (*node)(nil))), `operation "a": record 0`, "nil is no record"},
 		{"nil among records", in(query.Insert("users", []*node{{}, nil})), `operation "a": record 1`, "nil is no record"},
-		{"nothing as changes", in(query.UpdateAll[any]("users", nil)), `operation "a": changes`, "nil is no record"},
+		{"nothing as changes", in(query.UpdateAll("users", nil)), `operation "a": changes`, "nil is no record"},
 		{"no struct in a slice", in(query.Insert("users", []node{})), `operation "a": Insert`, "there is no record to insert"},
 		{"number as a record", row(5), `operation "a": record 0`, "a int" + noRecord},
 		{"bytes as a record", row([]byte{1}), `operation "a": record 0`, "a uint8" + noRecord},
+		{"record of a type based on an object", row(object{{Name: "a", Value: 1}}), `operation "a": record 0`, "a query_test.object" + noRecord},
 		{"slices in a slice", row([][]node{{}}), `operation "a": record 0`, "a []query_test.node" + noRecord},
 		{"map of another type as a record", row(map[string]string{}), `operation "a": record 0`, "a map[string]string" + noRecord},
 		{"slice as changes", in(query.UpdateAll("users", []node{{}})), `operation "a": changes`, "a []query_test.node" + noRecord},
@@ -598,6 +619,30 @@ func TestRefusedValuesOfStructs(t *testing.T) {
 		{"expression as a new record", row(query.Param("p")), `operation "a": record 0`,
 			"an expression is no new record: give a map or a struct, which may have expressions in it"},
 	})
+}
+
+// Forty levels of which each one leads twice to the next are few pointers and more values than
+// any request may have. The walk ends long before it has seen them all.
+func TestSharedPointersAreCounted(t *testing.T) {
+	type fork struct {
+		Left  *fork `shamir:"left"`
+		Right *fork `shamir:"right"`
+	}
+	road, list, object := &fork{}, []any{}, map[string]any{}
+	for range 40 {
+		road = &fork{Left: road, Right: road}
+		list = []any{list, list}
+		object = map[string]any{"left": object, "right": object}
+	}
+	for name, request := range map[string]query.Request{
+		"structs": in(query.Insert("users", road)), "lists": filtered(age.Eq(list)), "maps": inserted(object),
+	} {
+		_, err := request.Named()
+		var mistake *query.Error
+		if !errors.As(err, &mistake) || mistake.Reason != "a request holds at most 2097152 values" {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
 }
 
 // A value may be a secret, so no mistake shows it.

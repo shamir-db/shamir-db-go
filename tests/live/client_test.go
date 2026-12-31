@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/big"
+	"net/netip"
 	"reflect"
 	"slices"
 	"strings"
@@ -197,6 +198,7 @@ type (
 		Share    float32              `shamir:"share"`
 		Balance  value.Decimal        `shamir:"balance"`
 		Huge     big.Int              `shamir:"huge"`
+		Host     netip.Addr           `shamir:"host"`
 		Friend   *value.RecordID      `shamir:"friend"`
 		Key      []byte               `shamir:"key"`
 		Digest   [2]byte              `shamir:"digest"`
@@ -222,9 +224,10 @@ func TestStructsAreRecords(t *testing.T) {
 			stages: stages{Visited: []visit{{City: "Paris", Days: &days, At: at}, {}}, Next: &stages{Next: &stages{}}},
 			Name:   "Ada", Nick: "a", Phone: "1", Active: true, Age: &age, Small: math.MinInt8, Most: math.MaxUint64, Wait: -time.Second,
 			Class: "first", Score: 5, Share: 0.1, Balance: "12.50", Huge: *big.NewInt(math.MinInt64), Friend: &friend, Key: []byte{0, 255},
-			Digest: [2]byte{1, 2}, Digits: [2]digit{3, 4}, Classes: []class{"a", ""}, Pair: [2]float64{0.5, 1},
+			Host: netip.MustParseAddr("10.0.0.1"), Digest: [2]byte{1, 2}, Digits: [2]digit{3, 4}, Classes: []class{"a", ""},
+			Pair:   [2]float64{math.Copysign(0, -1), 1},
 			Counts: map[class]int64{"$i64": 1, "b": 2}, Moments: map[string]time.Time{"end": at}, List: value.List{int64(1), "b", nil},
-			Anything: map[string]any{"list": []any{int64(1), 1.5, []byte{1}, map[string]any{"$map": true}}},
+			Anything: map[string]any{"list": []any{int64(1), 1.5, uint64(math.MaxUint64), []byte{1}, map[string]any{"$map": true}}},
 			Rest:     map[string]any{"more": []any{}, "none": nil},
 		},
 		{Name: "Bo", Balance: "0", Rest: map[string]any{}},
@@ -244,8 +247,23 @@ func TestStructsAreRecords(t *testing.T) {
 			t.Errorf("record %d:\ngot  %+v\nwant %+v", i, read[i], want)
 		}
 	}
+	// Zero and minus zero are equal, so it takes another look.
+	if pair := read[0].Pair; !math.Signbit(pair[0]) {
+		t.Errorf("minus zero became %v", pair[0])
+	}
 	_, err := client.Run(patient(t), db, query.Insert("travellers", read[0]))
 	wantRefusal(t, "a record that was read as a new one", err, shamir.ErrInvalid, shamir.NotApplied)
+
+	// What was read whole, and nobody has changed, is written back without a change.
+	before := mustRun(t, client, db, byName("travellers")).Rows
+	for _, same := range read {
+		mustRun(t, client, db, query.Update("travellers", same, isNamed(same.Name)))
+	}
+	if after := mustRun(t, client, db, byName("travellers")).Rows; !reflect.DeepEqual(after, before) {
+		t.Errorf("after the write-back\ngot  %+v\nwant %+v", after, before)
+	} else if pair := after[0].Fields["pair"].([]any); !math.Signbit(pair[0].(float64)) {
+		t.Errorf("after the write-back minus zero is %v", pair[0])
+	}
 
 	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
 		found, err := tx.Run(ctx, query.From("travellers").Where(isNamed("Ada")))
@@ -259,9 +277,7 @@ func TestStructsAreRecords(t *testing.T) {
 		ada.Age, ada.Nick, ada.Phone, ada.Visited = nil, "", "", nil
 		_, err = tx.Execute(ctx, query.NewBatch().
 			Add("changed", query.Update("travellers", &ada, isNamed("Ada"))).
-			Add("added", query.Upsert("travellers", struct {
-				Name string `shamir:"name"`
-			}{"Eve"}, traveller{Name: "Eve", Balance: "1"})))
+			Add("added", query.Upsert("travellers", map[string]any{"name": "Eve"}, traveller{Name: "Eve", Balance: "1"})))
 		return err
 	})
 	if err != nil {
@@ -281,6 +297,56 @@ func TestStructsAreRecords(t *testing.T) {
 		if got, isThere := rows[2*i].Fields[name]; isThere {
 			t.Errorf("%v has the field %s, %v", rows[2*i].Fields["name"], name, got)
 		}
+	}
+}
+
+// A struct sets all of its fields, those that the read has not asked for too: the guide warns of
+// that. The fields that it does not have stay.
+func TestWriteBackOfAPart(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada", "age": 37, "town": "Paris"}))
+	part := fetch[user](t, client, db, query.From("users").Select(query.Field("name")))
+	if part.Name != "Ada" || part.Age != nil {
+		t.Fatalf("the part is %+v", part)
+	}
+	mustRun(t, client, db, query.Update("users", part, isNamed("Ada")))
+	rows := mustRun(t, client, db, query.From("users")).Rows
+	if want := map[string]any{"name": "Ada", "age": nil, "town": "Paris"}; len(rows) != 1 || !reflect.DeepEqual(rows[0].Fields, want) {
+		t.Errorf("got %+v, want %v", rows, want)
+	}
+}
+
+// A row of another operation sets its fields in one round trip. It has them only when it was read
+// whole, and a list of rows is no record.
+func TestUpdateToARowOfAResult(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, query.Insert("users",
+		map[string]any{"name": "Ada", "age": 37, "home": map[string]any{"city": "Paris"}, "most": uint64(math.MaxUint64)},
+		map[string]any{"name": "Kim", "age": 12, "nick": "k"}))
+	copied := func(source query.Query, changes any) error {
+		_, err := client.Execute(patient(t), db, query.NewBatch().
+			Add("source", source).
+			Add("copy", query.Update("users", changes, isNamed("Kim"))))
+		return err
+	}
+	source := query.From("users").Where(isNamed("Ada"))
+	for name, err := range map[string]error{
+		"all rows as the changes":             copied(source, query.Result("source")),
+		"a row of chosen columns as the same": copied(source.Select(query.Field("age")), query.Result("source").First()),
+	} {
+		if !errors.Is(err, shamir.ErrValidation) {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+	if err := copied(source, query.Result("source").First()); err != nil {
+		t.Fatal(err)
+	}
+	rows := mustRun(t, client, db, query.From("users").Where(query.Field("nick").Eq("k"))).Rows
+	want := map[string]any{"name": "Ada", "age": int64(37), "home": map[string]any{"city": "Paris"}, "most": uint64(math.MaxUint64), "nick": "k"}
+	if len(rows) != 1 || !reflect.DeepEqual(rows[0].Fields, want) {
+		t.Errorf("got %+v, want %v", rows, want)
 	}
 }
 

@@ -69,12 +69,25 @@ over unless there is a `rest`, and a field that the record does not have stays z
 that has to tell the difference takes a pointer.
 
 **What is empty is written too.** A pointer, a slice and a map that are nil are stored as null, an
-empty text as an empty text, and a slice without items as an empty list. `omitzero` is the option of
-`encoding/json` with this name: a new record does not have the field then, and an update leaves the
-stored one as it was. So an update can not empty a field with this option. `omitempty` is refused.
+empty text as an empty text, and a slice without items as an empty list. An id or a time that was
+never set is written like any other: a `value.RecordID` as `1111111111111111`, a `time.Time` as
+`0001-01-01T00:00:00Z`. Such a field wants `nullzero` or `omitzero`, or to be a pointer. A
+`value.Decimal` that was never set is no number and is refused.
+
+`omitzero` is the option of `encoding/json` with this name: a new record does not have the field
+then, and an update leaves the stored one as it was. So an update can not empty a field with this
+option. `omitempty` is refused. A type with a method `IsZero` decides itself what is zero, for
+`omitzero` and for `nullzero`: what it calls zero is left out, or becomes null.
 
 A [rule of the table](../server/schema.md) takes null only when it is `Nullable`, and it gives its
-`Default` only to a field that is not there. The fields of such rules want `omitzero`.
+`Default` only to a field that is not there. `omitzero` leaves the field out, but a zero that means
+something goes the same way: with `Default(true)`, a `bool` that the program has set to false would
+be stored as true. A pointer with `omitzero` tells the two apart: nil is left out, and false is
+written.
+
+In a map, and in a field of the type `any`, nil means something else: a nil `[]string` or `[]byte`
+is an empty list or empty bytes there, and a nil `map[string]any` an empty object. Slices and maps
+of structs are null in both.
 
 **The id belongs to the server.** An update and an upsert leave out the `_id` that a struct has from
 reading, so a record can be [read, changed and written back](read-and-write.md#read-change-write-back).
@@ -168,6 +181,9 @@ A field of a struct may also have a type that is based on one of these, such as
 `type Level string`, and any type that has `MarshalText` and `UnmarshalText`. In a map they are
 converted first.
 
+A few values can be read and not written: a `big.Int` beyond 64 bits, which another program has
+stored as a text, and a `value.Decimal` with an exponent or a `+`. They are refused, not changed.
+
 A rule of the table that asks for `ddl.Float` takes no integer: write `float64(n)`.
 
 **Money and other decimals.** The server has no decimal type. A `value.Decimal` keeps its digits
@@ -177,9 +193,10 @@ outside becomes a decimal by `value.ParseDecimal`, which refuses what is none.
 
 **Times.** A `time.Time` in a struct is stored as a text, `2026-03-01T09:30:00Z`; in a map
 `t.Format(time.RFC3339Nano)` gives the same. The offset of its place stays in the text, so call
-`t.UTC()` where all of them should look alike. For comparisons in a query an integer is better,
-`t.UnixMilli()` in a field of the type `int64`: the function `query.Fn("datetime/now")` counts in
-milliseconds too.
+`t.UTC()` where all of them should look alike; an offset with seconds, as old local times have it,
+is refused. Such texts are for reading, not for ranges or an order, not even in UTC: as a text
+`09:30:00.5Z` comes before `09:30:00Z`. Where times are compared, store an integer, `t.UnixMilli()`
+in a field of the type `int64`: the function `query.Fn("datetime/now")` counts in milliseconds too.
 
 ## When a value does not fit
 

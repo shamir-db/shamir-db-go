@@ -1,5 +1,5 @@
 // Package layout finds the fields of a record in a Go struct, by the tag `shamir`. Decode reads
-// structs by it, and the builders of package query write them by it.
+// structs by it, and package writing writes them by it.
 package layout
 
 import (
@@ -18,6 +18,8 @@ type Layout struct {
 	Rest []int
 	// Err says why no record belongs to the type. Fields and Rest do not count then.
 	Err error
+	// Untagged is the reason that no field has a tag, nor needs one: the type is no record.
+	Untagged bool
 	// Embedded is an embedded type that is read from a text, or a pointer to one, nil when there is
 	// none. It lends its methods to the struct, which then is read from a text too where it is a
 	// value of a field.
@@ -55,14 +57,13 @@ func Of(typ reflect.Type) *Layout {
 		return known.(*Layout)
 	}
 	l := &Layout{names: map[string]struct{}{}}
-	if l.Err = l.read(typ, nil); l.Err == nil && l.isEmpty() {
+	if l.Err = l.read(typ, nil); l.Err == nil && len(l.Fields) == 0 && l.Rest == nil {
+		l.Untagged = true
 		l.Err = fmt.Errorf("the struct %s has no field with a tag, so no field of a record belongs to it", typ)
 	}
 	known, _ := layouts.LoadOrStore(typ, l)
 	return known.(*Layout)
 }
-
-func (l *Layout) isEmpty() bool { return len(l.Fields) == 0 && l.Rest == nil }
 
 // ReadsText reports whether a value of the type is read from a text by its own method.
 func ReadsText(typ reflect.Type) bool {
@@ -129,7 +130,7 @@ func (l *Layout) embed(typ reflect.Type, tagged bool) {
 	}
 	l.Embedded = typ
 	// A type can not embed itself but by a pointer, so this comes to an end.
-	if !tagged && typ.Kind() == reflect.Struct && Of(typ).isEmpty() {
+	if !tagged && typ.Kind() == reflect.Struct && Of(typ).Untagged {
 		l.Lost = true
 	}
 }

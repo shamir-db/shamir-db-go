@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -231,15 +232,44 @@ func structCases() []testCase {
 		operation("go: insert two slices of pointers", query.Insert("users", []*member{&bob}, []*member{&unknown, &bob}),
 			inserts(bobWant+`, `+eveWant+`, `+bobWant)),
 		operation("go: insert a slice of maps", query.Insert("users", []map[string]any{{"a": 1}, {}}), inserts(`{"a": 1}, {}`)),
+		operation("go: insert the slice behind a pointer", query.Insert("users", &[]member{bob, unknown}), inserts(bobWant+`, `+eveWant)),
 		operation("go: insert records of several types", query.Insert[any]("users", bob, map[string]any{"a": 1}, []any{ada, &unknown}),
 			inserts(bobWant+`, {"a": 1}, `+adaWant+`, `+eveWant)),
 		// The id that was read stays behind.
 		operation("go: update to a struct", query.UpdateAll("users", member{ID: recordID, Name: "Bob"}), `{"update": "users", "set": `+bobWant+`}`),
-		queries("go: upsert a struct by a struct", query.NewBatch().Add("all", query.SubBatch(query.NewBatch().Add("a",
-			query.Upsert("users", struct {
-				Name string `shamir:"name"`
-			}{"Eve"}, &eve))).Bind("p", 1)),
+		queries("go: upsert a struct", query.NewBatch().Add("all", query.SubBatch(query.NewBatch().Add("a",
+			query.Upsert("users", map[string]any{"name": "Eve"}, &eve))).Bind("p", 1)),
 			`{"all": {"batch": {"id": 1, "queries": {"a": {"set": "users", "key": {"name": "Eve"}, "value": `+restWant+`}}}, "bind": {"p": 1}}}`),
+		// Its type could not be written, and does not have to be.
+		operation("go: a struct with an id of a type of its own", query.Insert("users", struct {
+			ID   halfText `shamir:"_id"`
+			Name string   `shamir:"name"`
+		}{Name: "Ada"}), inserts(`{"name": "Ada"}`)),
+		operation("go: a struct around an expression", query.UpdateAll("users", struct{ query.Expr }{query.Literal(map[string]any{"a": 1})}),
+			`{"update": "users", "set": {"a": 1}}`),
+		operation("go: nil in a map and in a struct", query.UpdateAll("users", map[string]any{
+			"bytes": []byte(nil), "list": []string(nil), "object": map[string]any(nil), "structs": []town(nil),
+			"struct": struct {
+				Any    any            `shamir:"any"`
+				Bytes  []byte         `shamir:"bytes"`
+				List   []string       `shamir:"list"`
+				Object map[string]any `shamir:"object"`
+			}{Any: []string(nil)},
+		}), `{"update": "users", "set": {
+			"bytes": {"$bin": ""}, "list": [], "object": {},
+			"struct": {"any": [], "bytes": null, "list": null, "object": null},
+			"structs": null
+		}}`),
+		queries("go: update to a row and to a result", query.NewBatch().
+			Add("row", users).
+			Add("call", query.Call("people.newest")).
+			Add("a", query.UpdateAll("users", query.Result("row").First())).
+			Add("b", query.UpdateAll("users", query.Result("call"))), `{
+				"row": {"from": "users"},
+				"call": {"call": "people.newest", "repo": "main"},
+				"a": {"update": "users", "set": {"$query": "row", "path": "[0]"}},
+				"b": {"update": "users", "set": {"$query": "call"}}
+			}`),
 		operation("go: structs inside of a map", query.UpdateAll("users", map[string]any{
 			"one": town{City: "Bonn"}, "pointer": &town{City: "Rome"}, "none": (*town)(nil),
 			"list": []town{{City: "Bonn"}}, "map": map[string]*town{"b": nil, "a": {City: "Rome"}}, "deep": []any{[1][]town{{{City: "Bonn"}}}},
@@ -362,7 +392,7 @@ func TestAStructIsWrittenLikeAMap(t *testing.T) {
 		"insert of a pointer":    {query.Insert("users", &given), query.Insert("users", want)},
 		"insert of a slice":      {query.Insert("users", []everything{given, given}), query.Insert("users", want, want)},
 		"update":                 {query.UpdateAll("users", given), query.UpdateAll("users", want)},
-		"upsert":                 {query.Upsert("users", town{City: "Bonn"}, given), query.Upsert("users", map[string]any{"city": "Bonn", "zip": nil}, want)},
+		"upsert":                 {query.Upsert("users", ada, given), query.Upsert("users", ada, want)},
 		"a struct without data":  {query.Insert("users", everything{Balance: "0"}), query.Insert("users", none)},
 		"a struct inside of any": {query.Insert("users", map[string]any{"in": []any{&given}}), query.Insert("users", map[string]any{"in": []any{want}})},
 	} {
@@ -372,5 +402,34 @@ func TestAStructIsWrittenLikeAMap(t *testing.T) {
 		} else if !bytes.Equal(encode(t, lower(t, structs)), encode(t, lower(t, maps))) {
 			t.Errorf("%s: the same text has other bytes", name)
 		}
+	}
+}
+
+// Decode reads more kinds than the types of the fields have, and what it has not found is zero.
+// A write-back gives each field the kind of its Go type. The guide warns of all this.
+func TestWhatAWriteBackChanges(t *testing.T) {
+	type kinds struct {
+		Price  value.Decimal `shamir:"price"`
+		Count  big.Int       `shamir:"count"`
+		Share  float64       `shamir:"share"`
+		Small  float32       `shamir:"small"`
+		Bits   []flag        `shamir:"bits"`
+		Age    int           `shamir:"age"`
+		Height *int          `shamir:"height"`
+		Since  time.Time     `shamir:"since,nullzero"`
+		Nick   string        `shamir:"nick,omitzero"`
+	}
+	read, err := shamir.Decode[kinds](shamir.Row{ID: recordID, Fields: map[string]any{
+		"price": int64(20), "count": "123", "share": int64(5), "small": 0.1, "bits": []any{int64(1), int64(2)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]any{
+		"price": value.Decimal("20"), "count": 123, "share": 5.0, "small": float64(float32(0.1)), "bits": []byte{1, 2},
+		"age": 0, "height": nil, "since": nil,
+	}
+	if got, want := namedText(t, in(query.UpdateAll("users", read))), namedText(t, in(query.UpdateAll("users", want))); got != want {
+		t.Errorf("\ngot  %s\nwant %s", got, want)
 	}
 }

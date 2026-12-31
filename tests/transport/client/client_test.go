@@ -906,6 +906,7 @@ func FuzzStruct(f *testing.F) {
 	client, _ := start(f, d)
 	f.Add("Ada", int64(37), 2.5, []byte{0, 255}, true)
 	f.Add("", int64(math.MinInt64), math.Copysign(0, -1), []byte(nil), false)
+	f.Add("0", int64(0), math.Copysign(0, -1), []byte{}, true)
 	f.Add("\xff", int64(math.MaxInt64), 1e300, []byte{}, true)
 	f.Fuzz(func(t *testing.T, text string, number int64, float float64, data []byte, flag bool) {
 		short := int16(number)
@@ -924,7 +925,17 @@ func FuzzStruct(f *testing.F) {
 			return
 		}
 		if err != nil || !reflect.DeepEqual(got, given) {
-			t.Errorf("got  %+v, %v\nwant %+v", got, err, given)
+			t.Fatalf("got  %+v, %v\nwant %+v", got, err, given)
+		}
+		// Zero and minus zero are equal, and not the same.
+		floats := map[string][2]float64{"float": {got.Float, float}, "single": {float64(got.Single), float64(given.Single)}}
+		if data != nil {
+			floats["float in an any"] = [2]float64{got.Any.([]any)[2].(float64), float}
+		}
+		for name, pair := range floats {
+			if math.Float64bits(pair[0]) != math.Float64bits(pair[1]) {
+				t.Errorf("the %s %v became %v", name, pair[1], pair[0])
+			}
 		}
 	})
 }

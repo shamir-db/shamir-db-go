@@ -88,12 +88,19 @@
 // an empty text as an empty text. Only an option behind the name changes that:
 //
 //	omitzero    the zero value is left out: a new record does not have the field, and an update
-//	            keeps the stored one. It is the omitzero of encoding/json, with the method IsZero
+//	            keeps the stored one. It is the omitzero of encoding/json
 //	nullzero    the zero value is written as null, and null is read as the zero value
 //
-// A rule of the table takes null only when it is Nullable, and gives its Default only to a field
-// that is not there, which is what omitzero is for. There is no omitempty: it would leave out an
+// Both ask the method IsZero of a type that has one. There is no omitempty: it would leave out an
 // empty slice too, which would be nil when it is read again.
+//
+// An id or a time that was never set is written as it is, `1111111111111111` and the year 1, unless
+// it has an option or is a pointer. A rule of the table takes null only when it is Nullable, and
+// gives its Default only to a field that is not there. omitzero leaves the field out; where zero
+// means something too, take a pointer with omitzero, or the Default replaces what was set.
+//
+// In a map[string]any and in a field of the type any a nil slice of the list above is an empty
+// list, nil bytes are empty bytes, and a nil map is an empty object.
 //
 // The members of the rest are written beside the fields. The field `_id` of the record itself is
 // never written, see Insert and Update; one of a struct inside of it is a field like others.
@@ -101,9 +108,10 @@
 // A field may have every type that Decode reads: booleans, numbers, texts, bytes, big.Int,
 // value.Decimal, value.RecordID, types that are based on one of the simple ones, pointers, slices,
 // arrays and maps of all these, other structs with tags, and types with UnmarshalText, which are
-// written by their MarshalText. So a time.Time is a text, `2026-03-01T09:30:00Z`. A type that
-// Decode can not read is refused, whatever its value is. An expression stands in a field of the
-// type any, or in the rest.
+// written by their MarshalText. So a time.Time is a text, `2026-03-01T09:30:00Z`, which is for
+// reading and not for ranges; an offset with seconds is refused, because the text has none. A type
+// that Decode can not read is refused, whatever its value is. An expression stands in a field of
+// the type any, or in the rest.
 //
 // In a map[string]any such a struct stands for a map: map[string]any{"home": home}. Pointers to
 // structs, and slices and maps of them, are values there too.
