@@ -240,6 +240,10 @@ func structCases() []testCase {
 		queries("go: upsert a struct", query.NewBatch().Add("all", query.SubBatch(query.NewBatch().Add("a",
 			query.Upsert("users", map[string]any{"name": "Eve"}, &eve))).Bind("p", 1)),
 			`{"all": {"batch": {"id": 1, "queries": {"a": {"set": "users", "key": {"name": "Eve"}, "value": `+restWant+`}}}, "bind": {"p": 1}}}`),
+		// The offset has seconds, which only the text of a time.Time would lose.
+		operation("go: a day in a type of its own", query.UpdateAll("users", struct {
+			Born day `shamir:"born"`
+		}{day{time.Date(1930, time.May, 10, 0, 0, 0, 0, time.FixedZone("AMT", 1172))}}), `{"update": "users", "set": {"born": "1930-05-10"}}`),
 		// Its type could not be written, and does not have to be.
 		operation("go: a struct with an id of a type of its own", query.Insert("users", struct {
 			ID   halfText `shamir:"_id"`
@@ -313,6 +317,16 @@ func structCases() []testCase {
 			Empty   []int      `shamir:"empty,omitzero"`
 		}{Local: time.Time{}.Local(), Pointer: new(time.Time), Empty: []int{}}), `{"update": "users", "set": {"empty": [], "null": null}}`),
 	}
+}
+
+// day is written without a time and an offset.
+type day struct{ time.Time }
+
+func (d day) MarshalText() ([]byte, error) { return []byte(d.Format(time.DateOnly)), nil }
+
+func (d *day) UnmarshalText(text []byte) (err error) {
+	d.Time, err = time.Parse(time.DateOnly, string(text))
+	return err
 }
 
 type level string
@@ -414,6 +428,8 @@ func TestWhatAWriteBackChanges(t *testing.T) {
 		Share  float64       `shamir:"share"`
 		Small  float32       `shamir:"small"`
 		Bits   []flag        `shamir:"bits"`
+		Bytes  []byte        `shamir:"bytes"`
+		Moment time.Time     `shamir:"moment"`
 		Age    int           `shamir:"age"`
 		Height *int          `shamir:"height"`
 		Since  time.Time     `shamir:"since,nullzero"`
@@ -421,12 +437,14 @@ func TestWhatAWriteBackChanges(t *testing.T) {
 	}
 	read, err := shamir.Decode[kinds](shamir.Row{ID: recordID, Fields: map[string]any{
 		"price": int64(20), "count": "123", "share": int64(5), "small": 0.1, "bits": []any{int64(1), int64(2)},
+		"bytes": []any{int64(3)}, "moment": "2026-03-01T09:30:00.500Z",
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := map[string]any{
 		"price": value.Decimal("20"), "count": 123, "share": 5.0, "small": float64(float32(0.1)), "bits": []byte{1, 2},
+		"bytes": []byte{3}, "moment": "2026-03-01T09:30:00.5Z",
 		"age": 0, "height": nil, "since": nil,
 	}
 	if got, want := namedText(t, in(query.UpdateAll("users", read))), namedText(t, in(query.UpdateAll("users", want))); got != want {

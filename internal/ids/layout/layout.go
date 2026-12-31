@@ -18,6 +18,8 @@ type Layout struct {
 	Rest []int
 	// Err says why no record belongs to the type. Fields and Rest do not count then.
 	Err error
+	// Unnamed is the reason that a field has no tag. It may be a type that nobody can change.
+	Unnamed bool
 	// Untagged is the reason that no field has a tag, nor needs one: the type is no record.
 	Untagged bool
 	// Embedded is an embedded type that is read from a text, or a pointer to one, nil when there is
@@ -108,6 +110,7 @@ func (l *Layout) read(typ reflect.Type, above []int) error {
 			return fmt.Errorf("the tag of %s.%s has %w", typ, field.Name, err)
 		}
 		if name == "" {
+			l.Unnamed = true
 			return fmt.Errorf("the field %s.%s has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`", typ, field.Name)
 		}
 		if l.Has(name) {

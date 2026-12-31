@@ -48,6 +48,10 @@ func record(w *form.Walk, v reflect.Value, use Use) (any, error) {
 	}
 	of := wholeOf(v.Type())
 	switch {
+	case of.isOther && use == Key:
+		return nil, form.Refuse("a %s is no key: give a map[string]any or a value.Object of the fields that find the record", v.Type())
+	case of.isOther:
+		return nil, form.Refuse("a %s is no record: give a map[string]any, a value.Object, or a struct whose fields have the tag shamir", v.Type())
 	case of.isStruct && use == Key:
 		return nil, form.Refuse("a struct is no key, because a record is found only when all of its fields are equal: " +
 			"give a map of the fields that find it, such as map[string]any{\"email\": user.Email}")
@@ -134,9 +138,10 @@ func isObject(typ reflect.Type) bool { return typ.ConvertibleTo(objectType) }
 type whole struct {
 	write writer
 	// id is the place of the field for the record id, nil when there is none.
-	id                     []int
-	isExpression, isStruct bool
-	err                    error
+	id []int
+	// isOther: the type is no record.
+	isExpression, isStruct, isOther bool
+	err                             error
 }
 
 // wholes has the whole of each type.
@@ -157,7 +162,7 @@ func wholeOf(typ reflect.Type) *whole {
 		s, w.err = planner{}.structure(typ, true)
 		w.id, w.write = s.id, s.write
 	default:
-		w.err = form.Refuse("a %s is no record: give a map[string]any, a value.Object, or a struct whose fields have the tag shamir", typ)
+		w.isOther = true
 	}
 	known, _ := wholes.LoadOrStore(typ, w)
 	return known.(*whole)

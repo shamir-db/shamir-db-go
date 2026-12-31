@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -71,6 +72,7 @@ const (
 	noID        = "the record id is given by the server and cannot be written or used as a key"
 	noKey       = `a struct is no key, because a record is found only when all of its fields are equal: give a map of the fields that find it, such as map[string]any{"email": user.Email}`
 	readID      = noID + ": clear the field. Only the changes of an Update and the record of an Upsert may have one that was read, and leave it out"
+	noKeyType   = " is no key: give a map[string]any or a value.Object of the fields that find the record"
 	noRecord    = " is no record: give a map[string]any, a value.Object, or a struct whose fields have the tag shamir"
 	noWord      = "the server takes no new record with a field of this name, which is a word of its expressions"
 	noRows      = "a result and a row of it are equal to no value: compare a Column, a Field of a row, or the Count"
@@ -99,6 +101,8 @@ func TestRefusedValues(t *testing.T) {
 		{"filter as a value", filtered(age.Eq(name.IsNull())), compared, "a value of the Go type query.Filter has no form in a request"},
 		{"slice of another type", inserted([]int32{1}), body, "a value of the Go type []int32 has no form in a request: make a list of it with query.List"},
 		{"map of another type", inserted(document{}), body, "a value of the Go type query_test.document has no form in a request: convert it to map[string]any"},
+		{"value of a type based on an object", inserted(object{{Name: "a"}}), body,
+			"a value of the Go type query_test.object has no form in a request: convert it to value.Object"},
 		{"nil expression", filtered(age.Eq(nilExpr)), compared, "a nil *query.Expr is no value"},
 		{"nil field", filtered(age.Eq(nilField)), compared, "a nil *query.FieldPath is no value"},
 		{"map in a filter", filtered(age.Eq(map[string]any{})), compared, noMap},
@@ -548,7 +552,7 @@ func TestRefusedTypesOfStructs(t *testing.T) {
 		{"type that contains itself", row(&broken{}), `operation "a": record 0: "work"`, "Decode reads nothing into a func(), so it is not written"},
 		{"struct in a map", inserted(broken{}), `operation "a": record 0: "body": "work"`, "Decode reads nothing into a func(), so it is not written"},
 		{"field without a tag", row(untagged{}), `operation "a": record 0`,
-			"the field query_test.untagged.Name has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`"},
+			"the field query_test.untagged.Name has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`, or give a map, such as the Fields of a Row"},
 		{"field without a tag in a list of a map", inserted([]*untagged{}), `operation "a": record 0: "body"`,
 			"the field query_test.untagged.Name has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`"},
 		{"option of another package", row(one[lazy]{}), x, `the tag of query_test.lazy.Name has the option "omitempty": write omitzero, which leaves out the zero value`},
@@ -615,31 +619,53 @@ func TestRefusedValuesOfStructs(t *testing.T) {
 		{"slices in a slice", row([][]node{{}}), `operation "a": record 0`, "a []query_test.node" + noRecord},
 		{"map of another type as a record", row(map[string]string{}), `operation "a": record 0`, "a map[string]string" + noRecord},
 		{"slice as changes", in(query.UpdateAll("users", []node{{}})), `operation "a": changes`, "a []query_test.node" + noRecord},
-		{"slice as a key", in(query.Upsert("users", []node{{}}, ada)), `operation "a": key`, "a []query_test.node" + noRecord},
+		{"slice as a key", in(query.Upsert("users", []node{{}}, ada)), `operation "a": key`, "a []query_test.node" + noKeyType},
+		{"number as a key", in(query.Upsert("users", 5, ada)), `operation "a": key`, "a int" + noKeyType},
+		{"map of another type as a key", in(query.Upsert("users", map[string]string{"email": "x"}, ada)), `operation "a": key`, "a map[string]string" + noKeyType},
+		{"row of a reply as changes", in(query.UpdateAll("users", shamir.Row{})), `operation "a": changes`,
+			"the field shamir.Row.ID has no name: give it a tag such as `shamir:\"name\"`, or `shamir:\"-\"`, or give a map, such as the Fields of a Row"},
 		{"expression as a new record", row(query.Param("p")), `operation "a": record 0`,
 			"an expression is no new record: give a map or a struct, which may have expressions in it"},
 	})
 }
 
 // Forty levels of which each one leads twice to the next are few pointers and more values than
-// any request may have. The walk ends long before it has seen them all.
-func TestSharedPointersAreCounted(t *testing.T) {
+// any request may have. The walk ends long before it has seen them all, and copies no more bytes
+// than a request may have.
+func TestSharedValuesAreCounted(t *testing.T) {
 	type fork struct {
 		Left  *fork `shamir:"left"`
 		Right *fork `shamir:"right"`
 	}
+	const tooMany, tooLarge = "a request holds at most 2097152 values", "a request takes at most 16777216 bytes"
 	road, list, object := &fork{}, []any{}, map[string]any{}
+	expression, filter := query.Fn("a/f"), age.Eq(1)
 	for range 40 {
+		expression, filter = query.Fn("a/f", expression, expression), query.And(filter, filter)
 		road = &fork{Left: road, Right: road}
 		list = []any{list, list}
 		object = map[string]any{"left": object, "right": object}
 	}
-	for name, request := range map[string]query.Request{
-		"structs": in(query.Insert("users", road)), "lists": filtered(age.Eq(list)), "maps": inserted(object),
+	data := make([]byte, 1<<20)
+	files, structs := make([]any, 17), make([]one[[]byte], 17)
+	for i := range files {
+		files[i], structs[i].X = data, data
+	}
+	for name, row := range map[string]struct {
+		request query.Request
+		reason  string
+	}{
+		"structs":          {in(query.Insert("users", road)), tooMany},
+		"lists":            {filtered(age.Eq(list)), tooMany},
+		"maps":             {inserted(object), tooMany},
+		"expressions":      {inserted(expression), tooMany},
+		"filters":          {filtered(filter), tooMany},
+		"bytes":            {inserted(files), tooLarge},
+		"bytes in structs": {in(query.Insert("users", structs)), tooLarge},
 	} {
-		_, err := request.Named()
+		_, err := row.request.Named()
 		var mistake *query.Error
-		if !errors.As(err, &mistake) || mistake.Reason != "a request holds at most 2097152 values" {
+		if !errors.As(err, &mistake) || mistake.Reason != row.reason {
 			t.Errorf("%s: got %v", name, err)
 		}
 	}

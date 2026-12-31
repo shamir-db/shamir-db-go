@@ -88,8 +88,9 @@
   `query.Update`, `UpdateAll` and `Upsert` have no type parameters any more and take any value, so
   `query.Change` is gone. What is no record is refused with the request, no longer by the compiler.
 - A place in a request that repeats itself without end, such as that of a map in itself, is cut.
-- A value that is reached by several pointers counts as often as it is written, so a few of them
-  can not keep the program at work: beyond the 2,097,152 values of a request it is refused.
+- A value, an expression or a filter that is reached in several ways counts as often as it is
+  written, so a few pointers can not keep the program at work or fill its memory: more than the
+  2,097,152 values or the 16 MiB of a request are refused while the request is made.
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/layout"
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
@@ -161,6 +162,7 @@ func addressable(v reflect.Value) reflect.Value {
 // zoned is a time.Time, or a type that embeds one.
 type zoned interface {
 	Zone() (name string, offset int)
+	Format(layout string) string
 }
 
 // textOf writes a type that Decode reads from a text.
@@ -179,15 +181,17 @@ func textOf(typ reflect.Type) (writer, error) {
 	}
 	return func(_ *form.Walk, v reflect.Value, _ int) (any, error) {
 		own := addressable(v).Addr().Interface().(encoding.TextMarshaler)
-		if moment, isTime := own.(zoned); isTime {
-			if _, offset := moment.Zone(); offset%60 != 0 {
-				return nil, form.Refuse("the offset of the time has seconds, which its text would drop: give its UTC()")
-			}
-		}
 		text, err := own.MarshalText()
 		if err != nil {
 			// The error may show the value.
 			return nil, form.Refuse("the MarshalText of the %s has failed", typ)
+		}
+		if moment, isTime := own.(zoned); isTime {
+			// A type may have another text, without an offset.
+			_, offset := moment.Zone()
+			if offset%60 != 0 && string(text) == moment.Format(time.RFC3339Nano) {
+				return nil, form.Refuse("the offset of the time has seconds, which its text would drop: give its UTC()")
+			}
 		}
 		return string(text), form.Text(string(text))
 	}, nil
@@ -196,9 +200,12 @@ func textOf(typ reflect.Type) (writer, error) {
 func (made planner) list(typ reflect.Type, p *plan) (writer, error) {
 	isNil := func(v reflect.Value) bool { return v.Kind() == reflect.Slice && v.IsNil() }
 	if inner := typ.Elem(); inner.Kind() == reflect.Uint8 && !layout.ReadsText(inner) {
-		return func(_ *form.Walk, v reflect.Value, _ int) (any, error) {
+		return func(w *form.Walk, v reflect.Value, _ int) (any, error) {
 			if isNil(v) {
 				return nil, nil
+			}
+			if err := w.Weigh(v.Len()); err != nil {
+				return nil, err
 			}
 			return append([]byte{}, addressable(v).Bytes()...), nil
 		}, nil
@@ -278,6 +285,8 @@ type member struct {
 func (made planner) structure(typ reflect.Type, isWhole bool) (structure, error) {
 	s := structure{layout: layout.Of(typ)}
 	switch {
+	case s.layout.Unnamed && isWhole:
+		return s, form.Refuse("%v, or give a map, such as the Fields of a Row", s.layout.Err)
 	case s.layout.Err != nil:
 		return s, s.layout.Err
 	case s.layout.Lost:

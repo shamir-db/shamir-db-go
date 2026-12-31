@@ -166,8 +166,8 @@ type UpdateOp struct {
 // batch, or calculate and write with ExpectedVersion.
 //
 // The changes are a Record, or an expression that gives one: Param in a loop over records, or a
-// row of a Result, which sets all of its fields and has to be read without Select. A whole Result
-// is one record only when it is that of a Call.
+// row of a Result, which sets all of its fields. That row has to be read without Select, and when
+// there is none the update fails. A whole Result is one record only when it is that of a Call.
 //
 // A struct sets all of its fields, empty ones too unless they have the option omitzero. So it is
 // for a record that was read whole into this type, without Select: what the read has not given is
@@ -249,9 +249,9 @@ type UpsertOp struct {
 // adds a new record when there is none. The key is not added to the new record by itself.
 // Without a unique index on the key two of these at once may add two records.
 //
-// The key is a map, a value.Object or an expression that gives one. It is no struct: all of its
-// fields have to be equal, so the empty ones of a struct would find nothing, and each call would
-// add another record. For the record, and for fields in both, the same holds as for the changes
+// The key is a map, a value.Object or an expression that gives one, with at least one field and
+// without lists and objects in it. It is no struct: all of its fields have to be equal, so the
+// empty ones of a struct would find nothing, and each call would add another record. For the record, and for fields in both, the same holds as for the changes
 // of Update.
 func Upsert(name string, key, record any) UpsertOp {
 	var op UpsertOp

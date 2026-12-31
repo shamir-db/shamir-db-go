@@ -64,11 +64,11 @@ func Value(given any, place Place) Part {
 type Others func(w *Walk, given any, depth int) (node any, isKnown bool, err error)
 
 // Walk copies Go values into trees and counts what it has made: a few pointers to the same value
-// may stand for more values than any request has.
+// may stand for more values, and more bytes, than any request has.
 type Walk struct {
-	place  Place
-	others Others
-	made   int
+	place       Place
+	others      Others
+	made, bytes int
 }
 
 // WalkRecords begins a walk through the values of records that are written.
@@ -88,6 +88,53 @@ func (w *Walk) Count(items int) error {
 		return errTooMany
 	}
 	return nil
+}
+
+// Weigh adds up the bytes that are about to be copied.
+func (w *Walk) Weigh(bytes int) error {
+	if w.bytes += bytes; w.bytes > tree.MaxBytes {
+		return errTooLarge
+	}
+	return nil
+}
+
+// countMade counts what stands in a tree already. Nobody looks deeper than maxDepth.
+func (w *Walk) countMade(node any, depth int) error {
+	if depth > maxDepth {
+		return nil
+	}
+	switch node := node.(type) {
+	case []any:
+		if err := w.Count(len(node)); err != nil {
+			return err
+		}
+		for _, item := range node {
+			if err := w.countMade(item, depth+1); err != nil {
+				return err
+			}
+		}
+	case value.Object:
+		if err := w.Count(len(node)); err != nil {
+			return err
+		}
+		for _, member := range node {
+			if err := w.countMade(member.Value, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Bounded refuses a part with more values than a request has. One that has the same part inside
+// twice, and so on, takes little memory, and whoever walks through it would not come to an end.
+func Bounded(part Part) Part {
+	if part.Err == nil {
+		if err := new(Walk).countMade(part.Tree, 0); err != nil {
+			return Part{Err: err}
+		}
+	}
+	return part
 }
 
 // IdentityName is the name under which replies carry the record id.
@@ -183,6 +230,9 @@ func (w *Walk) Value(given any, depth int) (any, error) {
 	case string:
 		return given, Text(given)
 	case []byte:
+		if err := w.Weigh(len(given)); err != nil {
+			return nil, err
+		}
 		return append([]byte{}, given...), nil
 	case big.Int:
 		return integer(&given), nil
@@ -233,7 +283,7 @@ func (w *Walk) Value(given any, depth int) (any, error) {
 		}
 	}
 	if expression, isExpression := given.(Expression); isExpression {
-		return w.place.expression(expression)
+		return w.expression(expression)
 	}
 	return nil, unknown(given)
 }
@@ -244,7 +294,9 @@ var ErrNoSet = Refuse("a request carries no sets: give a list")
 var (
 	errNoMap   = Refuse("a map is no value here: only a record that is written holds maps")
 	errTooMany = Refuse("a request holds at most %d values", tree.MaxValues)
-	errTooDeep = &Mistake{Reason: fmt.Sprintf("values are nested deeper than %d levels", maxDepth), isEndless: true}
+	// The text of the request, or its frame, takes more than the bytes themselves.
+	errTooLarge = Refuse("a request takes at most %d bytes", tree.MaxBytes)
+	errTooDeep  = &Mistake{Reason: fmt.Sprintf("values are nested deeper than %d levels", maxDepth), isEndless: true}
 )
 
 // SortedMembers gives the entries of a map in the order of their names.
@@ -263,10 +315,12 @@ func ByName(a, b value.Member) int { return strings.Compare(a.Name, b.Name) }
 // unknown refuses a Go type and says what to do with one that is close.
 func unknown(given any) error {
 	hint := ""
-	switch reflect.TypeOf(given).Kind() {
-	case reflect.Slice, reflect.Array:
+	switch typ := reflect.TypeOf(given); {
+	case typ.ConvertibleTo(reflect.TypeFor[value.Object]()):
+		hint = ": convert it to value.Object"
+	case typ.Kind() == reflect.Slice || typ.Kind() == reflect.Array:
 		hint = ": make a list of it with query.List"
-	case reflect.Map:
+	case typ.Kind() == reflect.Map:
 		hint = ": convert it to map[string]any"
 	}
 	return Refuse("a value of the Go type %T has no form in a request%s", given, hint)
@@ -310,7 +364,7 @@ func (w *Walk) Fill(members value.Object, depth int) error {
 	return nil
 }
 
-func (place Place) expression(given Expression) (any, error) {
+func (w *Walk) expression(given Expression) (any, error) {
 	if IsNil(given) {
 		return nil, Refuse("a nil %T is no value", given)
 	}
@@ -320,10 +374,13 @@ func (place Place) expression(given Expression) (any, error) {
 		return nil, part.Err
 	case kind == 0:
 		return nil, Refuse("the expression is empty: a variable of the Go type %T was never set", given)
-	case kind == Constant:
-	case place == Data:
+	case kind != Constant && w.place == Data:
 		return nil, Refuse("only data may stand here, not an expression")
-	case place == Stored && copiesField(part.Tree, false, 0):
+	}
+	if err := w.countMade(part.Tree, 0); err != nil {
+		return nil, err
+	}
+	if kind != Constant && w.place == Stored && copiesField(part.Tree, false, 0) {
 		return nil, Refuse("a record that is written cannot copy a field: only the arguments of Fn read fields, and they read the new values, not the stored record. Read that record first and take the old value from its Result")
 	}
 	return part.Tree, nil

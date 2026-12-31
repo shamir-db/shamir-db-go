@@ -199,9 +199,9 @@ condition is for. A field of the record that the struct does not have stays as i
 has, so it is the better way to change a few fields. Before a struct is written back, know this:
 
 - **Read the record whole**, without `Select`. A field that the read has not given is zero in the
-  struct, and is written as zero, or as null for a pointer. The same happens to a field that the
-  record itself does not have. Only the option `omitzero` keeps it missing; see
-  [Values and types](values.md#records-and-structs).
+  struct, and is written as zero; or as null for a pointer, a slice, a map and a field with the
+  option `nullzero`. The same happens to a field that the record itself does not have. Only the
+  option `omitzero` keeps it missing; see [Values and types](values.md#records-and-structs).
 - **An object inside is replaced as a whole.** Its struct needs a `rest` when the stored one may have
   more fields.
 - **A field gets the kind of its Go type**, and some types read more kinds than their own:
@@ -212,8 +212,11 @@ has, so it is the better way to change a few fields. Before a struct is written 
   | text "123" | `big.Int` | the integer 123 |
   | integer 5 | `float64` | the float 5, which a rule with `ddl.Int` refuses |
   | float 0.1 | `float32` | the float 0.10000000149011612 |
-  | list of integers | a slice of a type based on `uint8` | bytes |
+  | list of integers | `[]byte`, or a slice of a type based on `uint8` | bytes |
+  | text "2026-03-01T09:30:00.000Z" | `time.Time` | the same moment as the text "2026-03-01T09:30:00Z" |
 
+  The last one holds for every type with a text of its own: it writes its own spelling, and a
+  condition that compares with the old text does not find the record any more.
 - **Somebody else may be faster.** What another program changes between the two requests is
   overwritten, in every field of the struct. A transaction prevents that only with
   `shamir.TxIsolation(query.Serializable)`: in the default one
@@ -222,7 +225,8 @@ has, so it is the better way to change a few fields. Before a struct is written 
   [refuse the late change](transactions.md#without-a-transaction-only-what-i-have-seen).
 
 The changes may also be a row that another operation of the same [batch](batches.md) has read,
-`query.Result("source").First()`: it sets all fields of that row, and the read has no `Select`.
+`query.Result("source").First()`: it sets all fields of that row. The read has no `Select`, and when
+it finds no row the update fails.
 
 ### Change or add
 
@@ -237,9 +241,10 @@ if err != nil {
 }
 ```
 
-The record may be a struct, the key is a map: all of its fields have to be equal, so a struct with
-an empty field would find nothing and add a second record. The key is written into the new record
-too, because it is not added by itself. Two upserts of
+The record may be a struct, the key is a map of at least one field: all of them have to be equal, so
+a struct with an empty field would find nothing and add a second record. Its values are simple ones,
+no lists and no objects. The key is written into the new record too, because it is not added by
+itself. Two upserts of
 the same new key at the same moment add two records unless a unique index forbids it, so make
 one: [Tables, indexes and migrations](../server/schema.md).
 

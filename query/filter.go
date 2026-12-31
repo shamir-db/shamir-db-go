@@ -112,6 +112,7 @@ type Filter struct {
 }
 
 func filterOf(part form.Part) Filter {
+	part = form.Bounded(part)
 	members, _ := part.Tree.(value.Object)
 	return Filter{members: members, err: part.Err}
 }
