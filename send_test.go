@@ -148,6 +148,16 @@ func TestErrorsOfTheLayersBelow(t *testing.T) {
 	}
 }
 
+func TestANameRefusalAfterAPauseIsNotRateLimited(t *testing.T) {
+	writes := outcome.Of(parse(t, `{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {"a": {"call": "f", "params": []}}}}`))
+	refusal := fault.New(fault.Refused, "access_denied", "", "the user may not register names")
+	failure := failed(&dictionary.Error{Repo: "main", Names: []string{"secret"}, Refused: "access_denied", Err: refusal}, writes, NotApplied)
+	holdCanceledNameFailure(failure)
+	if failure.Code != ErrAccessDenied || errors.Is(failure, ErrRateLimited) || failure.Retryable {
+		t.Errorf("a refused name after a pause: %+v", failure)
+	}
+}
+
 // All that the server has said of a refusal stands in the error.
 func TestDetailsOfARefusal(t *testing.T) {
 	number := func(n uint64) *uint64 { return &n }

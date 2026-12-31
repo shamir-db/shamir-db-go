@@ -267,21 +267,38 @@ const waitsForNames = "dictionary.(*question).wait"
 
 // wantWaiting waits until so many goroutines are in a function: only then a test knows that
 // they wait there.
-func wantWaiting(t *testing.T, function string, count int) {
+func wantWaiting(t *testing.T, function string, count int, onlySelect ...bool) {
 	t.Helper()
+	selectOnly := len(onlySelect) > 0 && onlySelect[0]
 	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
-		waiting := 0
-		for stack := range strings.SplitSeq(stacks(), "\n\n") {
-			if strings.Contains(stack, function+"(") {
-				waiting++
-			}
-		}
+		waiting := countWaiting(stacks(), function, selectOnly)
 		switch {
 		case waiting == count:
 			return
 		case time.Now().After(end):
 			t.Fatalf("%d goroutines are in %s, want %d", waiting, function, count)
 		}
+	}
+}
+
+func countWaiting(stacks, function string, onlySelect bool) int {
+	waiting := 0
+	for stack := range strings.SplitSeq(stacks, "\n\n") {
+		header, _, _ := strings.Cut(stack, "\n")
+		if onlySelect && !strings.Contains(header, "[select") {
+			continue
+		}
+		if strings.Contains(stack, function+"(") {
+			waiting++
+		}
+	}
+	return waiting
+}
+
+func TestCountWaitingOnlySelects(t *testing.T) {
+	stack := "goroutine 1 [select]:\nlink.(*Link).do()\n\ngoroutine 2 [runnable]:\nlink.(*Link).do()"
+	if got := countWaiting(stack, "link.(*Link).do", true); got != 1 {
+		t.Errorf("selecting goroutines = %d, want 1", got)
 	}
 }
 
@@ -510,6 +527,7 @@ func TestRefusalsAroundATransaction(t *testing.T) {
 	}
 	const noRoom, failure = "rate_limited", "internal_error"
 	for name, test := range map[string]struct {
+		prior  bool
 		kind   uint64
 		answer func(l *ledger, a *asked) error
 		// code is that of a refusal that its caller still hears.
@@ -531,6 +549,10 @@ func TestRefusalsAroundATransaction(t *testing.T) {
 			}
 			return a.Refuse(a.id, failure)
 		}, want: "begin refused, begin refused, begin 2, rollback 2"},
+		"still open after a loss": {prior: true, kind: requestBegin, answer: func(_ *ledger, a *asked) error {
+			return a.reply(refusal(faultTxOpen))
+		}, want: "begin refused, begin 2, rollback 2"},
+		"no room after a loss":          {prior: true, kind: requestBegin, answer: refused(noRoom), want: "begin refused, begin 2, rollback 2"},
 		"an opening that fails at once": {kind: requestBegin, answer: refused(failure), code: failure, want: "begin 1, rollback 1"},
 		"a commit without room":         {kind: requestCommit, answer: refused(noRoom), want: "rollback 1, begin 2, rollback 2"},
 		"a commit that fails":           {kind: requestCommit, answer: refused(failure), want: "rollback 1, begin 2, rollback 2"},
@@ -551,7 +573,16 @@ func TestRefusalsAroundATransaction(t *testing.T) {
 			l := playTransactions(d)
 			reached := make(chan struct{}, 1)
 			var waiting *asked
+			prior := test.prior
 			d.answer = func(a *asked) error {
+				if prior && a.kind == requestBegin {
+					prior = false
+					l.mu.Lock()
+					l.last, l.open = 1, 1
+					l.occupied = func() { l.open = 0 }
+					l.mu.Unlock()
+					return a.Refuse(a.id, failure)
+				}
 				switch {
 				case a.kind == test.kind && waiting == nil:
 					waiting = a
@@ -567,6 +598,10 @@ func TestRefusalsAroundATransaction(t *testing.T) {
 				return l.answer(a)
 			}
 			client, _ := start(t, d)
+			if test.prior {
+				_, err := client.Begin(patient(t), "app")
+				wantError(t, name, err, failure, shamir.NotApplied)
+			}
 			var tx *shamir.Tx
 			if test.kind != requestBegin {
 				tx = mustBegin(t, client)

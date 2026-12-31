@@ -614,6 +614,7 @@ func TestTheReasonAfterAPause(t *testing.T) {
 	defer cancelFirst()
 	end := peer.Soon(t, "a pause", pauses)
 	cancelBefore, before := ask(2)
+	wantWaiting(t, "link.(*Link).do", 2, true)
 	close(end)
 	peer.Soon(t, "the first one once more", reached)
 	cancelAfter, after := ask(3)

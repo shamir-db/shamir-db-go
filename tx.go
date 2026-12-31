@@ -263,6 +263,7 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 		}
 		c.transactions.ended(lost)
 	}
+	left := c.transactions.isLeft(s.session)
 	var answered atomic.Bool
 	reply, err := c.exchange.DoLate(ctx, s.link, body, func(reply []byte, err error) {
 		// Nobody waits for the transaction any more.
@@ -271,11 +272,11 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 			// The server has failed over it, and may have opened one whose number nobody knows.
 			return
 		}
-		if err == nil {
-			c.dropLate(s, tx.db, reply)
+		opened := err == nil && c.dropLate(s, tx.db, reply)
+		if opened || !left {
+			answered.Store(true)
+			c.transactions.heard(s.session)
 		}
-		answered.Store(true)
-		c.transactions.heard(s.session)
 	})
 	o.underWay = isUnderWay(err)
 	if isUnclear(err) {
@@ -289,10 +290,11 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 }
 
 // dropLate rolls back a transaction that the server has opened when nobody waited for it any more.
-func (c *Client) dropLate(s sent, db string, reply []byte) {
+// It says whether the reply has opened one.
+func (c *Client) dropLate(s sent, db string, reply []byte) bool {
 	opened, err := s.late(reply)
-	if err != nil || opened.Refusal != nil {
-		return
+	if err != nil || opened.Refusal != nil || opened.Kind != "tx_opened" {
+		return false
 	}
 	unwanted := &Tx{db: db, id: unsigned(opened.Get("tx_handle")), link: s.link, session: s.session}
 	var failure *Error
@@ -300,6 +302,7 @@ func (c *Client) dropLate(s sent, db string, reply []byte) {
 		// The session may have it still, and the next one begins with its end.
 		c.transactions.abandon(unwanted)
 	}
+	return true
 }
 
 // opened: the server has opened the transaction.

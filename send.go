@@ -232,8 +232,7 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	if err != nil {
 		failure := failed(err, effects, NotApplied)
 		if ctx.Err() != nil && l.Refused(rested) != nil {
-			// The question for the names waits as every other request does.
-			failure.held()
+			holdCanceledNameFailure(failure)
 		}
 		return got, failure
 	}
@@ -294,6 +293,12 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	}
 	c.keepCursor(cursor, got)
 	return got, nil
+}
+
+func holdCanceledNameFailure(failure *Error) {
+	if failure.Code == ErrCanceled {
+		failure.held()
+	}
 }
 
 // name reads the reply to a request and gives it its names. By then the request has run, and
