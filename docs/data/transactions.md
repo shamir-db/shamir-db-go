@@ -185,6 +185,20 @@ fmt.Println(len(after.Rows), "orders after the rollback")
 4 orders after the rollback
 ```
 
+## Errors from a transaction
+
+`Decode` reports `NotApplied` immediately for a result from an open transaction: its work is not
+committed yet. This applies to a missing record and a value that does not fit, and to a `Row`
+copied out of `Result.Rows`. The result keeps its transaction provenance after `Rollback`, so
+manual `Begin` works the same way. If the callback returns an `Applied` `*Error` for another
+reason, `Transact` compares conflicts first, rolls back, then returns a copy marked `NotApplied`;
+the callback's original error is unchanged. An administrative operation is the exception because
+it takes effect at once and is not rolled back. A call canceled while the client is resolving field
+names is also `NotApplied` through `Transact`.
+
+For `Client.Begin`, the result or row can be decoded after an explicit rollback. A conflict is
+checked before rollback and remains the only reason `TxRepeats` starts the callback again.
+
 ## What to know
 
 - A read in a transaction uses no index: `query.Snapshot` and `query.Serializable` look at every

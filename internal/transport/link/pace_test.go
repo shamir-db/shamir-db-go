@@ -6,6 +6,27 @@ import (
 	"time"
 )
 
+func TestLastReadAndAcceptedRetainMonotonicTimes(t *testing.T) {
+	read, accepted := time.Now(), time.Now()
+	l := &Link{}
+	l.setLastRead(read)
+	l.setLastAccepted(accepted)
+
+	for name, pair := range map[string][2]time.Time{
+		"last read":     {l.LastRead(), read},
+		"last accepted": {l.LastAccepted(), accepted},
+	} {
+		got, want := pair[0], pair[1]
+		if got != want {
+			t.Errorf("%s = %v, want the original timestamp %v", name, got, want)
+		}
+		wallOnly := time.Unix(0, want.UnixNano()).In(want.Location())
+		if got == wallOnly {
+			t.Errorf("%s lost its monotonic clock", name)
+		}
+	}
+}
+
 func TestPace(t *testing.T) {
 	const ms = time.Millisecond
 	first := errors.New("the first refusal")

@@ -387,7 +387,7 @@ func TestMoreRequestsThanTheServerTakes(t *testing.T) {
 		t.Errorf("%d requests were carried out, want %d", got, callers*each)
 	}
 	if refused.Load() == 0 {
-		t.Log("the machine is too slow to send more than the server takes")
+		t.Error("no request was refused; the test did not exercise a full server")
 	}
 }
 

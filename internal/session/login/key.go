@@ -158,7 +158,7 @@ func (k *keyLogin) onGrant(_ context.Context, in []byte) ([]byte, error) {
 		return nil, fault.New(fault.Protocol, fault.CodeMismatch, step, "the grant is not of this login")
 	}
 	if !crypto.VerifyStrict(g.ServerKey, ReceiptTranscript(k.hash, g.Session), g.Receipt) {
-		return nil, identity.Refuse(fault.CodeSignature, step, "the server did not sign the session", g.ServerKey)
+		return nil, identity.Proved(fault.CodeSignature, step, "the server did not sign the session", g.ServerKey)
 	}
 	k.accept()
 	version, err := agreeOnVersion(step, g.Session.QueryVersions)

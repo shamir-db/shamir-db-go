@@ -43,13 +43,17 @@ the server answers: true
 | Field of `shamir.Limits` | Bounds | Without it |
 |---|---|---|
 | `Connect` | the opening of a connection | 10 seconds |
-| `Login` | the whole way to a session | 30 seconds |
+| `Login` | opening the connection and the exchange before writing the password proof | 30 seconds |
 | `Request` | a request whose context has no deadline | 35 seconds |
 | `Write` | the writing of one request | 30 seconds |
 | `Quiet` | how long the server may say nothing before it is asked for a sign of life | a minute |
 | `Answer` | how long that sign may take | 20 seconds |
 | `Requests` | the requests at work at once, one of them for the client itself | 32 |
 | `Retries` | the repetitions of what certainly did not run | 0 |
+
+A separate 45-second deadline starts before writing the password proof and covers that write and
+the server's response. This is not the `Answer` limit, which bounds replies to pings; the extra
+time lets the server finish a delayed refusal without making the client send the password again.
 
 The same holds while the server is away: a request ends with its context, or after 35 seconds,
 see [When the connection breaks](goroutines.md#when-the-connection-breaks). A program that would
@@ -114,5 +118,5 @@ Requests beyond those of a second [wait a moment](goroutines.md#many-at-once) by
 
 The login of a 17th session ends the one that has asked for nothing for the longest time, when
 that is a minute or more: mostly one whose program has gone without `Client.Close`. A client that
-lives asks for a sign of life every minute. So with 16 of them at work the login is mostly
-refused, and with `ErrLoginRefused`, as for a wrong password.
+lives asks for a sign of life every minute. If all 16 are in use, the password login gets retryable
+`ErrLoginFull`; try it again later without changing the password.

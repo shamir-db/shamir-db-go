@@ -363,8 +363,10 @@ func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error) 
 	tx.succeeded(effects)
 	reply := replyOf(got.reply, lowered, got.scope)
 	if reply.Results == nil {
-		return nil, &Error{Code: ErrProtocol, Message: "the reply is a " + reply.Kind + " and no batch", Outcome: Applied}
+		return nil, tx.protocolError("the reply is a "+reply.Kind+" and no batch", effects.Administers())
 	}
+	reply.Results.administers = effects.Administers()
+	reply.Results.attachToTransaction()
 	return reply.Results, nil
 }
 
@@ -376,10 +378,30 @@ func (tx *Tx) Run(ctx context.Context, op query.Operation) (*Result, error) {
 	}
 	result := results.Get(alone)
 	if result == nil {
-		return nil, &Error{Code: ErrProtocol, Message: "the server has left out the result of the operation", Outcome: Applied}
+		return nil, tx.protocolError("the server has left out the result of the operation", results.administers)
 	}
 	return result, nil
 }
+
+func (tx *Tx) protocolError(message string, administers bool) *Error {
+	failure := &Error{Code: ErrProtocol, Message: message, Outcome: NotApplied}
+	if administers {
+		failure.Outcome = Applied
+		failure.Err = &immediateEffectError{}
+	}
+	return failure
+}
+
+type immediateEffectError struct{ err error }
+
+func (e *immediateEffectError) Error() string {
+	if e.err != nil {
+		return e.err.Error()
+	}
+	return "an administrative operation took effect immediately"
+}
+
+func (e *immediateEffectError) Unwrap() error { return e.err }
 
 // ofTheWhole are members of a batch that the server refuses or ignores in an open transaction,
 // and what stands in their place.
@@ -670,14 +692,14 @@ func (tx *Tx) reason() string {
 
 // judge says of a proven conflict that all may be done again, and never that the same request
 // of a transaction may be that is not open any more.
-func (tx *Tx) judge(failure *Error) {
+func (tx *Tx) judge(failure *Error, administers bool) {
 	if tx.state != txOpen {
 		failure.Retryable = false
 	}
 	if failure.Fault == nil || failure.Outcome != NotApplied || !slices.Contains(conflicts, failure.Code) {
 		return
 	}
-	if tx.administers {
+	if administers {
 		failure.Message += "; the administrative operations of the transaction are in effect all the same"
 		return
 	}
@@ -764,11 +786,18 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	tx.done()
-	if effects.Administers() && failure.Outcome != NotApplied {
+	requestAdministers := effects.Administers() && failure.Outcome != NotApplied
+	if requestAdministers {
 		tx.administers = true
+		if failure.Outcome == Applied {
+			failure.Err = &immediateEffectError{err: failure.Err}
+		}
 	}
 	isRefusal := failure.Fault != nil
 	isUnknown := !isRefusal && failure.Outcome == OutcomeUnknown
+	if !effects.Administers() && failure.Outcome == Applied {
+		failure.Outcome = NotApplied
+	}
 	if isUnknown && !effects.Administers() {
 		// The transaction is never committed then.
 		failure.Outcome = NotApplied
@@ -827,7 +856,12 @@ func (c *Client) transact(ctx context.Context, db string, fn func(ctx context.Co
 		return nil, false, err
 	}
 	// Also when fn panics. After a commit it does nothing.
-	defer func() { _ = tx.Rollback(ctx) }()
+	defer func() {
+		_ = tx.Rollback(ctx)
+		if err != nil {
+			err = tx.afterRollback(err)
+		}
+	}()
 	if err = fn(ctx, tx); err == nil {
 		done, err = tx.Commit(ctx)
 	}
@@ -838,4 +872,26 @@ func (c *Client) transact(ctx context.Context, db string, fn func(ctx context.Co
 		tx.mu.Unlock()
 	}
 	return done, again, err
+}
+
+// afterRollback reports a failure after the transaction is over. It copies rather than changes
+// an Applied error: the callback may keep its original error for its own use.
+func (tx *Tx) afterRollback(err error) error {
+	var failure *Error
+	if !errors.As(err, &failure) || failure.Outcome != Applied {
+		return err
+	}
+	var immediate *immediateEffectError
+	if errors.As(err, &immediate) {
+		return err
+	}
+	tx.mu.Lock()
+	left := tx.left
+	tx.mu.Unlock()
+	if left != NotApplied {
+		return err
+	}
+	copy := *failure
+	copy.Outcome, copy.Err = NotApplied, err
+	return &copy
 }

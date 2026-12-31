@@ -21,7 +21,7 @@ type Kind uint8
 const (
 	// TLS is TCP with TLS 1.3.
 	TLS Kind = iota + 1
-	// Plain is TCP without TLS, on loopback only.
+	// Plain is TCP without TLS, only on literal loopback addresses.
 	Plain
 	// WebSocket is the native WebSocket endpoint, always over TLS 1.3: the
 	// server has no WebSocket without it.
@@ -65,8 +65,11 @@ func New(kind Kind, host string, port uint16) (Endpoint, error) {
 		return Endpoint{}, err
 	}
 	// What a name stands for is seen only when it is dialled.
-	if ip, err := netip.ParseAddr(host); kind == Plain && err == nil && !ip.Unmap().IsLoopback() {
-		return Endpoint{}, bad("TCP without TLS is for loopback addresses only")
+	if kind == Plain {
+		ip, err := netip.ParseAddr(host)
+		if err != nil || !ip.Unmap().IsLoopback() {
+			return Endpoint{}, bad("TCP without TLS is for literal loopback addresses only")
+		}
 	}
 	return Endpoint{kind: kind, host: host, port: port}, nil
 }

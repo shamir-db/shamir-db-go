@@ -43,14 +43,43 @@ const (
 	ErrProtocol Code = "protocol_violation"
 	// ErrDecode: a result does not fit the Go type it is decoded into.
 	ErrDecode Code = "decode_failed"
-	// ErrLoginRefused: a wrong password or key, or an account that is locked. The server
-	// says so by closing the connection. Without TLS a server that breaks off at this moment
-	// looks the same.
+	// ErrLoginRefused: a proof was judged wrong, or the account is locked. A silent close
+	// before judgment is ErrLoginSilent; a close after acceptance is ErrLoginFull.
 	ErrLoginRefused Code = "login_refused"
+	// ErrLoginSilent: the server closed before judging credentials, so the login may be retried.
+	ErrLoginSilent Code = "login_silent"
+	// ErrLoginFull: credentials were accepted, but no session place was available.
+	ErrLoginFull Code = "login_full"
 	// ErrInvalidPassword: the new password is too weak. It needs 12 characters at least and
 	// 1024 at most, and is neither only white space nor one character repeated. The server
 	// never sees it, so only the client can tell.
 	ErrInvalidPassword Code = "invalid_password"
+	// ErrInvalidUsername: the account name is invalid before login.
+	ErrInvalidUsername Code = "invalid_username"
+	// ErrEnvironment: the local clock or pin store failed.
+	ErrEnvironment Code = "environment"
+	// ErrSigner: the login-key signer failed.
+	ErrSigner Code = "signer_failed"
+	// ErrWrongState: a session-layer step was called out of order.
+	ErrWrongState Code = "wrong_state"
+	// ErrConnectionClosed and ErrConnectionEnded are low-level connection causes; public
+	// request errors normally use ErrConnection.
+	ErrConnectionClosed         Code = "connection_closed"
+	ErrConnectionEnded          Code = "connection_ended"
+	ErrIO                       Code = "io_failed"
+	ErrTruncatedFrame           Code = "truncated_frame"
+	ErrFrameTooLarge            Code = "frame_too_large"
+	ErrInvalidLayout            Code = "invalid_layout"
+	ErrKDFParamsRejected        Code = "kdf_params_rejected"
+	ErrChallengeExpired         Code = "challenge_expired"
+	ErrSessionMismatch          Code = "session_mismatch"
+	ErrQueryVersionIncompatible Code = "query_version_incompatible"
+	ErrSequenceExhausted        Code = "sequence_exhausted"
+	ErrPrimaryLoginRequired     Code = "primary_login_required"
+	ErrReconnectRefused         Code = "reconnect_refused"
+	ErrReconnectInProgress      Code = "reconnect_in_progress"
+	ErrIdentitySignature        Code = "identity_sig_invalid"
+	ErrServerAuthentication     Code = "server_authentication_failed"
 	// ErrUnknownServer: there is no pin of the server yet. ErrPinRotated: the server has
 	// another key than that of the pin, which has signed the change; TrustRotation follows
 	// it. ErrPinMismatch: it is another server, or somebody in its place. Error.ServerPin has
@@ -118,11 +147,11 @@ const (
 	// ErrResultTooLarge: the results are larger than query.MaxResultSize. What the batch has
 	// written may be in effect. A Cursor reads more.
 	ErrResultTooLarge Code = "result_too_large"
-	// ErrServerBusy: too much is at work. The same succeeds later.
+	// ErrServerBusy: the server has too much to do at once; try again later.
+	ErrServerBusy Code = "server_busy"
 	// ErrRateLimited: the session has sent more requests than the server takes in a second. The
 	// client waits a moment and sends such a request again until its context ends, so this is
 	// never the Code of an error: errors.Is finds it behind that of what has ended the waiting.
-	ErrServerBusy  Code = "server_busy"
 	ErrRateLimited Code = "rate_limited"
 	// ErrCursorNotFound: the cursor was read to its end or closed, or its session is over.
 	// ErrCursorExpired: nobody has asked it for a page for too long; or the place where
@@ -208,7 +237,7 @@ type Error struct {
 	Fault *Fault
 	// Transaction is what became of a transaction that was not committed.
 	Transaction *Transaction
-	// ServerPin is the pin that a server has shown which was not accepted.
+	// ServerPin is set only when the server has proved the key it showed.
 	ServerPin *Pin
 	// NotBefore is set when a password was sent and the connection broke before an answer:
 	// the client sends it once more, but not before this moment, because the server counts
@@ -425,7 +454,20 @@ func failed(err error, effects outcome.Effects, left Outcome) *Error {
 	}
 	var form *named.Error
 	var cause *fault.Error
+	var opening *link.OpenError
 	var password *keeper.RefusedError
+	if errors.As(err, &opening) && errors.Is(err, fault.ErrLoginRefused) &&
+		(opening.Stage == link.StageSilent || opening.Stage == link.StageAccepted) {
+		// These stages are distinct: no credentials were judged at StageSilent, while
+		// StageAccepted means the credentials were accepted but admission failed.
+		if opening.Stage == link.StageSilent {
+			e.Code, e.Message, e.Retryable = ErrLoginSilent, "the server closed before judging the login; try again later", true
+		} else {
+			e.Code, e.Message, e.Retryable = ErrLoginFull, "credentials were accepted but no session place was available; try again later", true
+		}
+		e.Err = nil
+		return e
+	}
 	if errors.As(err, &password) {
 		defer func() {
 			// Until then every call gives the same answer without a connection.
@@ -468,7 +510,7 @@ func (e *Error) take(cause *fault.Error) {
 		e.Code = ErrConnection
 		e.Retryable = e.Outcome == NotApplied
 	case fault.Protocol:
-		if cause.Code != fault.CodeQueryVersion {
+		if cause.Code != fault.CodeQueryVersion && cause.Code != fault.CodeExpired {
 			e.Code = ErrProtocol
 		}
 	case fault.Refused:
@@ -483,6 +525,9 @@ func (e *Error) take(cause *fault.Error) {
 		if cause.Err != nil {
 			e.Message += ": " + cause.Err.Error()
 		}
+	}
+	if cause.Code == fault.CodeExpired {
+		e.Message += "; if the local clock is more than 15 seconds ahead of the server, correct it and try again"
 	}
 	if cause.Server != nil {
 		pin := Pin(cause.Server.PresentedPin)

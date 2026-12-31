@@ -317,6 +317,20 @@ func TestCheckPin(t *testing.T) {
 			t.Errorf("%s: %+v", c.name, rotation)
 		}
 	}
+	for _, test := range []struct {
+		name string
+		make func() *fault.Error
+		pin  bool
+	}{
+		{"signature is not proof", func() *fault.Error { return Refuse(fault.CodeSignature, "test", "bad signature", current) }, false},
+		{"proved mismatch", func() *fault.Error { return Proved(fault.CodePinMismatch, "test", "wrong pin", current) }, true},
+		{"accepted rotation pending", func() *fault.Error { return Pending("test", current, &fault.Rotation{NewPin: currentPin}) }, true},
+	} {
+		err := test.make()
+		if (err.Server != nil) != test.pin || (err.Server != nil && err.Server.PresentedPin != [32]byte(currentPin)) {
+			t.Errorf("%s: server pin is %+v", test.name, err.Server)
+		}
+	}
 	changed := *good
 	changed.UntilNS++
 	if _, err := CheckPin("test", current, &changed, Trust{Pin: &pin}, now); !errors.Is(err, fault.ErrPinMismatch) {

@@ -29,7 +29,7 @@ func TestParse(t *testing.T) {
 		{"shamir+tcp://alice@db.example.com?pin=" + inHex, TLS, "db.example.com:7331", "alice", true, false, "shamir+tcp://db.example.com:7331"},
 		{"shamir+tcp://DB.Example.com:1?pin=" + inBase64 + "%3D", TLS, "db.example.com:1", "", true, false, "shamir+tcp://db.example.com:1"},
 		{"shamir+tcp://127.0.0.1:7334?plain=1", Plain, "127.0.0.1:7334", "", false, false, ""},
-		{"shamir+tcp://localhost:7334?plain=1", Plain, "localhost:7334", "", false, false, ""},
+		{"shamir+tcp://[::1]:7334?plain=1", Plain, "[::1]:7334", "", false, false, ""},
 		{"shamir+tcp://10.0.0.5:7331?plain=0&accept_new_host=1", TLS, "10.0.0.5:7331", "", false, true, "shamir+tcp://10.0.0.5:7331"},
 		{"shamir+ws://db", WebSocket, "db:7332", "", false, false, "shamir+ws://db:7332"},
 		{"shamir+ws://[2001:DB8:0:0::1]:7332/", WebSocket, "[2001:db8::1]:7332", "", false, false, "shamir+ws://[2001:db8::1]:7332"},
@@ -84,6 +84,8 @@ func TestParseRefuses(t *testing.T) {
 		"an empty port":           "shamir+tcp://db:",
 		"plain without a port":    "shamir+tcp://127.0.0.1?plain=1",
 		"plain on a network":      "shamir+tcp://10.0.0.5:7331?plain=1",
+		"plain on a host name":    "shamir+tcp://localhost:7331?plain=1",
+		"plain on a DNS name":     "shamir+tcp://db.example.com:7331?plain=1",
 		"plain WebSocket":         "shamir+ws://127.0.0.1:7332?plain=1",
 		"plain QUIC":              "shamir+quic://127.0.0.1:7331?plain=1",
 		"plain of another value":  "shamir+tcp://127.0.0.1:7331?plain=yes",
@@ -162,6 +164,9 @@ func TestNew(t *testing.T) {
 	}
 	if _, err := New(0, "db", 1); !errors.Is(err, fault.ErrLocal) {
 		t.Errorf("no kind: %v", err)
+	}
+	if _, err := New(Plain, "localhost", 1); !errors.Is(err, fault.ErrLocal) {
+		t.Errorf("a plain endpoint by a name: %v", err)
 	}
 	mapped, err := New(Plain, "::ffff:127.0.0.1", 1)
 	if err != nil || mapped.Authority() != "[::ffff:127.0.0.1]:1" {

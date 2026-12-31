@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -63,27 +64,125 @@ func TestPinFile(t *testing.T) {
 
 // memory is a store of the caller.
 type memory struct {
-	mu   sync.Mutex
-	pins map[string]shamir.Pin
+	mu    sync.Mutex
+	pins  map[string]shamir.Pin
+	reads int
 }
 
 func (m *memory) Pin(_ context.Context, server string) (*shamir.Pin, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.reads++
 	if pin, known := m.pins[server]; known {
 		return &pin, nil
 	}
 	return nil, nil
 }
 
-func (m *memory) Save(_ context.Context, server string, previous *shamir.Pin, pin shamir.Pin) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if stored, known := m.pins[server]; known != (previous != nil) || known && stored != *previous {
+func (s *memory) Save(_ context.Context, server string, previous *shamir.Pin, pin shamir.Pin) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if stored, known := s.pins[server]; known != (previous != nil) || known && stored != *previous {
 		return shamir.ErrPinChanged
 	}
-	m.pins[server] = pin
+	s.pins[server] = pin
 	return nil
+}
+
+type transientPinError struct {
+	mu    sync.Mutex
+	calls int
+	err   error
+}
+
+func (s *transientPinError) Pin(context.Context, string) (*shamir.Pin, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.calls == 1 {
+		return nil, s.err
+	}
+	return nil, nil
+}
+
+func (s *transientPinError) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func (*transientPinError) Save(context.Context, string, *shamir.Pin, shamir.Pin) error { return nil }
+
+func TestInitialPinStoreError(t *testing.T) {
+	server, addr := serve(t, newDatabase())
+	store := &transientPinError{err: errors.New("temporary pin store failure")}
+	_, err := shamir.Open(patient(t), addr, shamir.Password(peer.Account, peer.Password),
+		shamir.WithPins(store), shamir.WithPin(shamir.Pin(server.Pin())))
+	failure := wantError(t, "an initial pin-store error", err, shamir.Code("environment"), shamir.NotApplied)
+	if !errors.Is(err, store.err) || store.count() != 1 || len(server.Events()) != 0 {
+		t.Errorf("the error was retried or the server was contacted: %v, calls %d, events %q", failure, store.count(), server.Events())
+	}
+}
+
+func TestPinIsBoundAcrossLinks(t *testing.T) {
+	d := newDatabase()
+	server, addr := serve(t, d)
+	store := &memory{pins: map[string]shamir.Pin{}}
+	pin := shamir.Pin(server.Pin())
+	client, err := shamir.Open(patient(t), addr, shamir.Password(peer.Account, peer.Password),
+		shamir.WithPins(store), shamir.WithPin(pin), shamir.TrustRotation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(patient(t)) })
+
+	forceFullLogin := func() error {
+		d.swap(func(a *asked) error {
+			d.swap(nil)
+			server.ForgetSession()
+			return errors.Join(a.Refuse(a.id, "session_expired"), errCut)
+		})
+		_, err := client.Execute(patient(t), "app", inBatch["write"])
+		wantError(t, "the peer ends the session", err, shamir.ErrSessionExpired, shamir.NotApplied)
+		return client.Ping(patient(t))
+	}
+
+	server.Rotate(t)
+	if err := forceFullLogin(); err != nil {
+		t.Fatalf("following a verified rotation on a full login: %v", err)
+	}
+	name := ""
+	for candidate := range store.pins {
+		name = candidate
+	}
+	rotated := shamir.Pin(server.Pin())
+	store.mu.Lock()
+	stored := store.pins[name]
+	store.mu.Unlock()
+	if stored != rotated {
+		t.Errorf("the pin after the followed rotation is %v", stored)
+	}
+	if got := server.Events(); len(slices.DeleteFunc(got, func(event string) bool { return event != "password" })) != 2 {
+		t.Errorf("the peer did not force a second full login: %q", got)
+	}
+
+	server.ReplaceKey(t)
+	store.mu.Lock()
+	store.pins[name] = shamir.Pin(server.Pin())
+	store.mu.Unlock()
+	store.mu.Lock()
+	reads := store.reads
+	store.mu.Unlock()
+	wantError(t, "a store change beyond the pin supplied to Open", forceFullLogin(), shamir.ErrPinMismatch, shamir.NotApplied)
+	store.mu.Lock()
+	readDelta := store.reads - reads
+	store.mu.Unlock()
+	if readDelta != 1 {
+		t.Errorf("the link-open pin mismatch was retried: store read %d times", readDelta)
+	}
+	if got := server.Events(); len(slices.DeleteFunc(got, func(event string) bool { return event != "password" })) != 2 {
+		t.Errorf("the peer did not force a full login after the pin-store change: %q", got)
+	}
 }
 
 func TestPinsOfTheCaller(t *testing.T) {

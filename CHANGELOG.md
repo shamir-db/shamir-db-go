@@ -41,6 +41,10 @@
 - Transactions of several requests: `Client.Begin` with `Tx.Execute`, `Run`, `Commit` and
   `Rollback`, and `shamir.Transact`, which can do all of it again after a proven conflict
   (`TxRepeats`). `Error.Restart` marks such a conflict.
+- Transaction outcomes are preserved through decode and callback errors; login codes distinguish
+  refused, silent and full logins, challenge errors note clock skew, plain connections require
+  literal loopback IP addresses, and confirmed operations use the session of the link that sends
+  them.
 - `Client.Cursor` with an iterator over the rows, and `shamir.Rows` for rows of a type.
 - `Client.ChangesSince`, an iterator over the commits in the journal of a repository, with the
   position to go on from. A journal that does not go back so far is `ErrJournalGap`, and
@@ -133,6 +137,7 @@
   the batch has run.
 
 ### Fixed
+- `WithPin` stays bound to the expected key across links; a changed pin store is an identity mismatch, not an environment error or retry. Pins do not stop a live relay on plain connections.
 - When the server refuses the opening of a transaction, its commit or its rollback after the caller
   has gone, or fails over it, the next `Client.Begin` goes on. It waited in vain for the end of a
   transaction that nobody had, after an opening until the connection ended.

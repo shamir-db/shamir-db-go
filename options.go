@@ -4,11 +4,13 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
+	"sync"
 	"time"
 
 	username "github.com/shamir-db/shamir-db-go/internal/session/account"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
+	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/internal/transport/channel"
@@ -17,6 +19,8 @@ import (
 )
 
 // Credentials prove who the user is: Password or Key. The zero value is none.
+// A value made with Password retains its password for future logins. Each Client keeps its own
+// copy until Close or SetCredentials.
 type Credentials struct {
 	account string
 	// make gives credentials of its own to each client, and how to wipe them.
@@ -94,8 +98,10 @@ func isSameAccount(one, other string) bool {
 	return one == other || err == nil && also == nil && first == second
 }
 
-// Pin is SHA-256 of the public key of a server. The login proves that the server has that
-// key, on this very connection.
+// Pin is SHA-256 of the public key of a server. A login proves possession of that key; with TLS,
+// the proof is bound to the TLS connection. A pin does not encrypt plain=1: a live relay can read
+// or change traffic. On a shared host use TLS, or a local socket in a directory only the server's
+// user can write.
 type Pin [32]byte
 
 // String is the pin in hexadecimal.
@@ -151,8 +157,10 @@ func (asked) Save(context.Context, string, *identity.Pin, identity.Pin) error {
 
 // Limits are the deadlines and numbers of a client. Zero is the default of each.
 type Limits struct {
-	// Connect bounds the opening of a connection, 10 seconds by default, and Login the
-	// whole way to a session, 30 seconds by default.
+	// Connect bounds opening the connection, 10 seconds by default. Login bounds the login
+	// before writing the password proof, 30 seconds by default. A separate 45-second deadline
+	// starts before that write and covers it and the server's response. Answer below is only for
+	// ping replies.
 	Connect, Login time.Duration
 	// Request bounds a request whose context has no deadline, 35 seconds by default: 5
 	// seconds more than the server gives a batch that says nothing. A batch that asks for
@@ -232,11 +240,15 @@ func WithLimits(limits Limits) Option {
 	}
 }
 
-// WithPin expects the server with this pin. It can stand in the address too: ?pin=...
+// WithPin sets the expected pin of the server. Every connection must prove that key, or its
+// verified rotation when TrustRotation is set. It can stand in the address too: ?pin=...
+// A pin authenticates the server but does not encrypt plain=1: a live relay can read or change
+// traffic. On a shared host use TLS, or a local socket in a directory only the server's user can
+// write.
 //
-// Beside WithPinFile or WithPins it is the pin of the first login: a store without a pin of
-// this server gets it when the login has proven it. Another pin in the store is
-// ErrPinMismatch, and nothing is changed there.
+// Beside WithPinFile or WithPins it is the expected pin when the store has none. The store gets
+// the pin the login proves: this one, or its verified rotation with TrustRotation. Another pin
+// in the store is ErrPinMismatch, and nothing is changed there.
 func WithPin(pin Pin) Option {
 	return func(o *options) {
 		o.pin = &pin
@@ -289,7 +301,8 @@ func TrustNewServer() Option { return func(o *options) { o.acceptNew = true } }
 
 // TrustRotation follows a change of the key of the server that its old key has signed, and
 // saves the new pin where WithPinFile or WithPins keep it; without one of them it is
-// forgotten when the program ends, and with one a WithPin of the old key has to go then.
+// forgotten when the program ends. After a persistent store follows a rotation, remove the old
+// WithPin for later starts.
 // Whoever has stolen the old key can sign such a change too. Without this option such a
 // change is ErrPinRotated.
 func TrustRotation() Option { return func(o *options) { o.acceptRotation = true } }
@@ -328,10 +341,57 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 	}
 	trust.First = pin
 	server := target.Endpoint.Authority()
-	// A store that fails is told by the login, which asks it again.
-	if stored, err := trust.Pins.Pin(ctx, server); err == nil && stored != nil && !stored.Equal(*pin) {
+	if stored, err := trust.Pins.Pin(ctx, server); err != nil {
+		return trust, fault.Wrap(fault.Local, fault.CodeEnvironment, "pin", "the pin of the server can not be read", err)
+	} else if stored != nil && !stored.Equal(*pin) {
 		return trust, &Error{Code: ErrPinMismatch, Message: fmt.Sprintf("the store has the pin %s of the server %s, and the program expects %s: "+
 			"when the server has changed its key, leave out the older one", stored, server, pin), Outcome: NotApplied}
 	}
+	trust.Pins = &pinBoundStore{store: trust.Pins, pin: *pin, rotation: trust.AcceptRotation}
 	return trust, nil
+}
+
+type pinBoundStore struct {
+	mu       sync.Mutex
+	store    identity.Store
+	pin      identity.Pin
+	saved    bool
+	rotation bool
+}
+
+func (s *pinBoundStore) Pin(ctx context.Context, server string) (*identity.Pin, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	stored, err := s.store.Pin(ctx, server)
+	if err != nil {
+		return nil, err
+	}
+	if stored == nil {
+		if s.saved {
+			pin := s.pin
+			return &pin, nil
+		}
+		return nil, nil
+	}
+	if !stored.Equal(s.pin) {
+		return nil, fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin")
+	}
+	copy := *stored
+	return &copy, nil
+}
+
+func (s *pinBoundStore) Save(ctx context.Context, server string, previous *identity.Pin, pin identity.Pin) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !pin.Equal(s.pin) && !s.rotation {
+		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server no longer matches WithPin or its verified rotation")
+	}
+	if previous != nil && !previous.Equal(s.pin) {
+		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin")
+	}
+	if err := s.store.Save(ctx, server, previous, pin); err != nil {
+		return err
+	}
+	s.pin, s.saved = pin, true
+	return nil
 }

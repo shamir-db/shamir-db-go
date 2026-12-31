@@ -3,7 +3,9 @@ package live_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 
@@ -133,6 +135,297 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 		t.Errorf("the cursor has given %d rows", rows)
 	}
 	wantRefusal(t, "the cursor", last, shamir.ErrCanceled, shamir.NotApplied)
+}
+
+// Two hundred concurrent operations run in every relay-cut wave. Request bytes are gated on a
+// live relay connection before each cut. Writes that succeeded are stored once; a write refused
+// as NotApplied is absent when read from the server.
+func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
+	own := startOwn(t)
+	setup := openOwn(t, own, "local")
+	db := newDatabase(t, setup, "users")
+	if err := setup.Close(patient(t)); err != nil {
+		t.Fatal(err)
+	}
+
+	baseline := clientGoroutineStacks()
+	t.Cleanup(func() { wantNoClientGoroutines(t, baseline) })
+	relay := newRelay(t, own.Endpoints()["local"])
+	client, err := shamir.Open(patient(t), relay.endpoint.String(), shamir.Password(superuser, adminPassword),
+		shamir.WithPins(&pinMemory{}), shamir.TrustNewServer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), patience)
+		defer cancel()
+		if err := client.Close(ctx); err != nil {
+			t.Errorf("cleanup Close: %v", err)
+		}
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*patience)
+	defer cancel()
+	const controlMarker = "control-write"
+	if _, err := client.Run(ctx, db, query.Insert("users", map[string]any{"name": controlMarker})); err != nil {
+		t.Fatalf("write before relay cuts: %v", err)
+	}
+	const transactionMarker = "control-transaction"
+	tx, err := client.Begin(ctx, db)
+	if err != nil {
+		t.Fatalf("begin before relay cuts: %v", err)
+	}
+	if _, err := tx.Run(ctx, query.Insert("users", map[string]any{"name": transactionMarker})); err != nil {
+		t.Fatalf("transaction write before relay cuts: %v", err)
+	}
+	if _, err := tx.Commit(ctx); err != nil {
+		t.Fatalf("commit before relay cuts: %v", err)
+	}
+	cursor, err := client.Cursor(ctx, db, query.From("users"), shamir.PageSize(1))
+	if err != nil {
+		t.Fatalf("cursor before relay cuts: %v", err)
+	}
+	cursorRead := false
+	for _, err := range cursor.Rows(ctx) {
+		if err != nil {
+			t.Fatalf("read before relay cuts: %v", err)
+		}
+		cursorRead = true
+		break
+	}
+	if !cursorRead {
+		t.Fatal("cursor before relay cuts returned no row")
+	}
+	subscription, err := client.Subscribe(ctx, db, query.Subscribe(query.Watch("users")))
+	if err != nil {
+		t.Fatalf("subscribe before relay cuts: %v", err)
+	}
+	if err := subscription.Close(ctx); err != nil {
+		t.Fatalf("close subscription before relay cuts: %v", err)
+	}
+
+	const callers, cuts = 200, 5
+	type outcome struct {
+		kind   int
+		marker string
+		err    error
+	}
+	results := make(chan outcome, callers*cuts)
+	ready := make(chan struct{}, callers)
+	waveStart := make([]chan struct{}, cuts)
+	for wave := range waveStart {
+		waveStart[wave] = make(chan struct{})
+	}
+	var work sync.WaitGroup
+	for i := range callers {
+		i := i
+		work.Go(func() {
+			ready <- struct{}{}
+			for wave := range cuts {
+				select {
+				case <-waveStart[wave]:
+				case <-ctx.Done():
+					return
+				}
+				kind := i % 4
+				marker := ""
+				var err error
+				switch kind {
+				case 0:
+					marker = fmt.Sprintf("write-%d-%d", wave, i)
+					_, err = client.Run(ctx, db, query.Insert("users", map[string]any{"name": marker}))
+				case 1:
+					marker = fmt.Sprintf("transaction-%d-%d", wave, i)
+					var tx *shamir.Tx
+					tx, err = client.Begin(ctx, db)
+					if err == nil {
+						if _, err = tx.Run(ctx, query.Insert("users", map[string]any{"name": marker})); err == nil {
+							_, err = tx.Commit(ctx)
+						} else {
+							_ = tx.Rollback(ctx)
+						}
+					}
+				case 2:
+					cursor, openErr := client.Cursor(ctx, db, query.From("users"), shamir.PageSize(1))
+					err = openErr
+					if cursor != nil {
+						for _, rowErr := range cursor.Rows(ctx) {
+							err = errors.Join(err, rowErr)
+							break
+						}
+						err = errors.Join(err, cursor.Close(ctx))
+					}
+				case 3:
+					subscription, subErr := client.Subscribe(ctx, db, query.Subscribe(query.Watch("users")))
+					err = subErr
+					if subscription != nil {
+						err = errors.Join(err, subscription.Close(ctx))
+					}
+				}
+				results <- outcome{kind: kind, marker: marker, err: err}
+			}
+		})
+	}
+	t.Cleanup(func() { waitForGroup(t, "stress operations", &work, patience) })
+	for range callers {
+		select {
+		case <-ready:
+		case <-ctx.Done():
+			t.Fatalf("only %d of %d stress workers started before deadline: %v", len(ready), callers, ctx.Err())
+		}
+	}
+
+	for wave := range cuts {
+		hit, release := relay.holdTraffic()
+		close(waveStart[wave])
+		select {
+		case <-hit:
+		case <-ctx.Done():
+			release()
+			t.Fatalf("no workload request reached the relay gate for cut %d: %v", wave+1, ctx.Err())
+		}
+		if cut := relay.cut(); cut == 0 {
+			release()
+			t.Fatalf("relay cut %d found no connected workload link", wave+1)
+		}
+		release()
+		if err := pingUntilConnected(ctx, client); err != nil {
+			t.Fatalf("client did not recover after relay cut %d: %v", wave+1, err)
+		}
+	}
+
+	got := make([]outcome, 0, callers*cuts)
+	for range callers * cuts {
+		select {
+		case result := <-results:
+			got = append(got, result)
+		case <-ctx.Done():
+			t.Fatalf("received %d of %d operation outcomes before deadline: %v", len(got), callers*cuts, ctx.Err())
+		}
+	}
+	if len(got) != callers*cuts {
+		t.Fatalf("got %d operation outcomes, want %d", len(got), callers*cuts)
+	}
+	if !waitForGroup(t, "stress operations", &work, patience) {
+		t.Fatal("stress operations did not finish")
+	}
+	var kinds [4]int
+	for _, result := range got {
+		kinds[result.kind]++
+	}
+	for kind, count := range kinds {
+		if count != callers*cuts/len(kinds) {
+			t.Errorf("operation kind %d ran %d times, want %d", kind, count, callers*cuts/len(kinds))
+		}
+	}
+
+	if err := pingUntilConnected(ctx, client); err != nil {
+		t.Fatalf("the client did not recover after the last cut: %v", err)
+	}
+	if err := client.Close(ctx); err != nil {
+		t.Errorf("Close: %v", err)
+	}
+
+	verify := openOwn(t, own, "local")
+	verifyCtx, verifyCancel := context.WithTimeout(context.Background(), patience)
+	rowsResult, err := verify.Run(verifyCtx, db, query.From("users"))
+	verifyCancel()
+	if err != nil {
+		t.Fatalf("read persisted rows: %v", err)
+	}
+	if len(rowsResult.Corrupt) != 0 || len(rowsResult.Unread) != 0 || rowsResult.Page != nil && rowsResult.Page.HasNext {
+		t.Fatalf("persistence verification was incomplete: %d corrupt records, unread %q, page %v", len(rowsResult.Corrupt), rowsResult.Unread, rowsResult.Page)
+	}
+	rows := rowsResult.Rows
+	verifyCloseCtx, verifyCloseCancel := context.WithTimeout(context.Background(), patience)
+	if err := verify.Close(verifyCloseCtx); err != nil {
+		t.Errorf("the verifier closes: %v", err)
+	}
+	verifyCloseCancel()
+	controlWrites, controlTransactions := 0, 0
+	for _, row := range rows {
+		name, ok := row.Fields["name"].(string)
+		if !ok {
+			continue
+		}
+		switch name {
+		case controlMarker:
+			controlWrites++
+		case transactionMarker:
+			controlTransactions++
+		}
+	}
+	if controlWrites != 1 {
+		t.Errorf("control write before cuts is stored %d times, want once", controlWrites)
+	}
+	if controlTransactions != 1 {
+		t.Errorf("control transaction before cuts is stored %d times, want once", controlTransactions)
+	}
+	_ = relay.listener.Close()
+	relay.cut()
+	waitForRelayDrain(t, relay)
+	waitForGroup(t, "relay", &relay.work, patience)
+	counts := make(map[string]int, len(rows))
+	for _, row := range rows {
+		if name, ok := row.Fields["name"].(string); ok {
+			counts[name]++
+		}
+	}
+	for _, result := range got {
+		if result.marker == "" {
+			continue
+		}
+		count := counts[result.marker]
+		if result.err == nil {
+			if count != 1 {
+				t.Errorf("successful write %q is stored %d times, want once", result.marker, count)
+			}
+			continue
+		}
+		var failure *shamir.Error
+		if !errors.As(result.err, &failure) {
+			if count > 1 {
+				t.Errorf("write %q with unknown error is stored %d times", result.marker, count)
+			}
+			continue
+		}
+		switch failure.Outcome {
+		case shamir.NotApplied:
+			if count != 0 {
+				t.Errorf("NotApplied write %q is stored %d times, want absent", result.marker, count)
+			}
+		case shamir.Applied:
+			if count != 1 {
+				t.Errorf("Applied write %q is stored %d times, want once", result.marker, count)
+			}
+		default:
+			if count > 1 {
+				t.Errorf("write %q with unknown outcome is stored %d times", result.marker, count)
+			}
+		}
+	}
+	wantNoClientGoroutines(t, baseline)
+}
+
+func pingUntilConnected(ctx context.Context, client *shamir.Client) error {
+	var last error
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if err := client.Ping(ctx); err == nil {
+			return nil
+		} else {
+			last = err
+			if !errors.Is(err, shamir.ErrConnection) {
+				return err
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("ping recovery ended after %v: %w", last, ctx.Err())
+		case <-ticker.C:
+		}
+	}
 }
 
 // A server that is started again has the same repositories and versions, and other dictionaries

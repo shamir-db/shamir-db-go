@@ -9,6 +9,7 @@ import (
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/dictionary"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
+	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -43,8 +44,9 @@ type Results struct {
 	// Transaction is what became of a transactional batch.
 	Transaction *Transaction
 	// Unread is that of the Reply.
-	Unread []string
-	order  []*Result
+	Unread      []string
+	order       []*Result
+	administers bool
 }
 
 // Get gives the result of an operation, or nil when there is none: the operation has left it
@@ -102,6 +104,8 @@ type Result struct {
 	Unnumbered bool
 	// Transaction is the commit of a write that belongs to no transaction.
 	Transaction *Transaction
+	inTx        bool
+	immediate   bool
 	// Stats says what the operation has cost, Explain how the query was run, where it asks
 	// for that.
 	Stats   *Stats
@@ -121,6 +125,8 @@ type Result struct {
 
 // Row is one record, or one row of what Select asks for. Decode makes a value of a type of it.
 type Row struct {
+	inTx      bool
+	immediate bool
 	// ID is the id of the record. It is zero for a row that is no stored record, such as a
 	// group. It is no field, and no filter finds a record by it: query.GetRecordRequest reads
 	// one, and to change or delete one ask for a field of its own.
@@ -206,7 +212,7 @@ func text(v any) string {
 // written with.
 func replyOf(named *naming.Reply, request *named.Request, scope *dictionary.Scope) *Reply {
 	reply := &Reply{Kind: named.Kind, Members: named.Members, Unread: named.Passed}
-	r := reading{scope: scope, unread: named.Passed}
+	r := reading{scope: scope, unread: named.Passed, inTx: request != nil && request.Op() == "tx_execute"}
 	switch named.Kind {
 	case "batch", "tx_batch":
 		reply.Results = r.batch(named.Members["response"], request.Operations())
@@ -232,6 +238,7 @@ func microseconds(v any) time.Duration {
 type reading struct {
 	scope  *dictionary.Scope
 	unread []string
+	inTx   bool
 }
 
 // batch reads the results of a whole batch.
@@ -259,6 +266,10 @@ func (common reading) results(v any, operations []named.Operation) *Results {
 
 func (common reading) result(alias string, members map[string]any, op *named.Operation) *Result {
 	r := &Result{Alias: alias, Skipped: members["skipped"] == true, OperationID: text(members["op_id"]), Unread: common.unread}
+	if common.inTx && op != nil {
+		r.immediate = outcome.AdministersOperation(*op)
+		r.inTx = !r.immediate
+	}
 	r.Unnumbered = op != nil && op.History && common.scope.Lacks(op.Repo, named.HistoryNames...)
 	records, _ := members["records"].([]naming.Record)
 	r.returned = op != nil && op.Name == "call" && len(records) == 0
@@ -330,7 +341,9 @@ func (r *Result) take(records []naming.Record, op *named.Operation) {
 		case record.Fields == nil:
 			plain = append(plain, record.Value)
 		case isData:
-			r.Rows = append(r.Rows, rowOf(record))
+			row := rowOf(record)
+			row.inTx, row.immediate = r.inTx, r.immediate
+			r.Rows = append(r.Rows, row)
 		case r.Receipt == nil:
 			r.Receipt = record.Fields
 		default:

@@ -55,8 +55,10 @@ The address that `shamir.Open` takes says the way too:
 | `shamir+tcp://db.example.com:7331` | TCP with TLS |
 | `shamir+ws://db.example.com:7332` | WebSocket with TLS |
 | `shamir+quic://db.example.com:7331` | QUIC, over UDP; needs the option `quic.Transport()` |
-| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, only on the same host |
-| `/run/shamir.sock` or `\\.\pipe\shamir` | a Unix socket, or a named pipe of Windows |
+| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, only on literal loopback IP addresses |
+| `/run/shamir.sock` or `\\.\pipe\shamir` | a Unix socket, or a named pipe on Windows |
+
+`plain=1` has no encryption: a live relay can read or change traffic. On a shared host, use TLS or a local socket in a directory only the server's user can write.
 
 An account may stand in it, `shamir+tcp://alice@db.example.com:7331`, and so may the
 [pin of the server](server/users.md#the-pin-of-the-server). All ways can do the same.

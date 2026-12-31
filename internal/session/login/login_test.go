@@ -18,6 +18,23 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 )
 
+func TestExpiredChallenge(t *testing.T) {
+	p := fuzzPassword()
+	p.await(p.onActivation, frame.MaxBeforeLogin, nil)
+	challenge := frame.ActivationChallenge{
+		Challenge: [32]byte{1}, ExpiresAtNS: uint64(testClock().UnixNano() - 1), SessionID: p.sessionID,
+	}
+	in, err := msgpack.Encode([]any{uint64(0x20), challenge.Challenge[:], challenge.ExpiresAtNS, challenge.SessionID[:]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := p.Next(context.Background(), in)
+	var got *fault.Error
+	if out != nil || !errors.As(err, &got) || got.Code != fault.CodeExpired || got.Kind != fault.Protocol {
+		t.Fatalf("an expired challenge: %x, %v", out, err)
+	}
+}
+
 func testClock() time.Time { return time.Unix(1_700_000_000, 0) }
 
 func testSecret(b byte) crypto.Secret { return crypto.NewSecret(bytes.Repeat([]byte{b}, 32)) }
@@ -101,6 +118,42 @@ func TestRequestNumbers(t *testing.T) {
 	var f *fault.Error
 	if _, err := sent(s, 1, nil); !errors.As(err, &f) || f.Code != fault.CodeSequence {
 		t.Errorf("after the last number: %v", err)
+	}
+}
+
+func TestIdentityDoesNotWaitForWrite(t *testing.T) {
+	s := testSession()
+	writing, release, sent := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	go func() {
+		sent <- s.Send(1, nil, func([]byte) error {
+			close(writing)
+			<-release
+			return nil
+		})
+	}()
+	<-writing
+	released := false
+	defer func() {
+		if !released {
+			close(release)
+		}
+	}()
+
+	identity := make(chan crypto.Secret, 1)
+	go func() { identity <- s.Identity() }()
+	select {
+	case got := <-identity:
+		defer got.Wipe()
+		if got.Len() != 32 {
+			t.Errorf("identity has %d bytes", got.Len())
+		}
+	case <-time.After(time.Second):
+		t.Fatal("identity waited for a write that had not returned")
+	}
+	close(release)
+	released = true
+	if err := <-sent; err != nil {
+		t.Fatal(err)
 	}
 }
 

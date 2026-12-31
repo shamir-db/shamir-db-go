@@ -22,30 +22,37 @@ type Answer interface {
 
 // content is what is decoded: rows, or one value.
 type content struct {
-	rows   []Row
-	isRows bool
-	value  any
+	rows      []Row
+	isRows    bool
+	value     any
+	inTx      bool
+	immediate bool
 }
 
 func (r *Result) content() (content, error) {
-	switch {
-	case r == nil:
+	if r == nil {
 		return content{}, errors.New("there is no result: no operation has this alias, or its result was left out")
+	}
+	c := content{inTx: r.inTx && !r.immediate, immediate: r.immediate}
+	switch {
 	case len(r.Corrupt) > 0:
-		return content{}, fmt.Errorf("the server could not read %d records and has left them out: "+
+		return c, fmt.Errorf("the server could not read %d records and has left them out: "+
 			"Result.Corrupt names them, and each of the Rows beside them can be decoded", len(r.Corrupt))
 	case r.Results != nil:
-		return content{}, errors.New("the operation is a batch: decode those of its Results")
+		return c, errors.New("the operation is a batch: decode those of its Results")
 	case r.Turns != nil:
-		return content{}, errors.New("the operation is a loop: decode the results of its Turns")
+		return c, errors.New("the operation is a loop: decode the results of its Turns")
 	case r.Receipt != nil:
-		return content{value: r.Receipt}, nil
+		c.value = r.Receipt
+		return c, nil
 	case r.Skipped && len(r.Rows) == 0:
-		return content{}, errors.New("the operation was skipped")
+		return c, errors.New("the operation was skipped")
 	case r.returned || len(r.Rows) == 0 && r.Value != nil:
-		return content{value: r.Value}, nil
+		c.value = r.Value
+		return c, nil
 	}
-	return content{rows: r.Rows, isRows: true}, nil
+	c.rows, c.isRows = r.Rows, true
+	return c, nil
 }
 
 func (r *Reply) content() (content, error) {
@@ -60,7 +67,9 @@ func (r *Reply) content() (content, error) {
 	return content{value: r.Members}, nil
 }
 
-func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows: true}, nil }
+func (r Row) content() (content, error) {
+	return content{rows: []Row{r}, isRows: true, inTx: r.inTx && !r.immediate, immediate: r.immediate}, nil
+}
 
 // Decode makes a Go value of a result:
 //
@@ -92,17 +101,27 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 // big.Int and every type with UnmarshalText, such as time.Time.
 //
 // Every error is an *Error. Its place leads to the value, and no error shows one. Its outcome
-// is Applied: the request itself has run.
+// is Applied for a result outside a transaction, and NotApplied for one from an open
+// transaction, because that result's operations are not committed yet.
 func Decode[T any](from Answer) (T, error) {
 	var out T
+	inTx, immediate := false, false
 	fail := func(code Code, place string, err error) (T, error) {
 		var none T
-		return none, &Error{Code: code, Message: err.Error(), Place: place, Outcome: Applied, Err: err}
+		left := Applied
+		if inTx {
+			left = NotApplied
+		}
+		if immediate {
+			err = &immediateEffectError{err: err}
+		}
+		return none, &Error{Code: code, Message: err.Error(), Place: place, Outcome: left, Err: err}
 	}
 	if from == nil {
 		return fail(ErrDecode, "", errors.New("there is nothing to decode"))
 	}
 	c, err := from.content()
+	inTx, immediate = c.inTx, c.immediate
 	if err != nil {
 		return fail(ErrDecode, "", err)
 	}

@@ -4,6 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +101,83 @@ func TestCursorsThatNobodyEnds(t *testing.T) {
 	}
 }
 
+func TestPublicClientFaultCodesAreExhaustive(t *testing.T) {
+	stringConstants := func(path, prefix string) map[string]string {
+		file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		constants := make(map[string]string)
+		for _, decl := range file.Decls {
+			group, ok := decl.(*ast.GenDecl)
+			if !ok || group.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range group.Specs {
+				values := spec.(*ast.ValueSpec)
+				for i, name := range values.Names {
+					if !strings.HasPrefix(name.Name, prefix) {
+						continue
+					}
+					if i >= len(values.Values) {
+						t.Errorf("%s has no explicit string value", name.Name)
+						continue
+					}
+					literal, ok := values.Values[i].(*ast.BasicLit)
+					if !ok || literal.Kind != token.STRING {
+						t.Errorf("%s is not a string literal", name.Name)
+						continue
+					}
+					value, err := strconv.Unquote(literal.Value)
+					if err != nil {
+						t.Errorf("%s: %v", name.Name, err)
+						continue
+					}
+					constants[name.Name] = value
+				}
+			}
+		}
+		return constants
+	}
+
+	faults := stringConstants("internal/session/fault/fault.go", "Code")
+	public := stringConstants("errors.go", "Err")
+	for name, code := range stringConstants("options.go", "Err") {
+		public[name] = code
+	}
+	publicByCode := make(map[string]string, len(public))
+	for name, code := range public {
+		if previous := publicByCode[code]; previous != "" {
+			t.Errorf("public code %q is shared by %s and %s", code, previous, name)
+		}
+		publicByCode[code] = name
+	}
+
+	doc, err := os.ReadFile("docs/program/errors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docLines := strings.Split(string(doc), "\n")
+	hasRow := func(name string) bool {
+		for _, line := range docLines {
+			if strings.HasPrefix(line, "|") && strings.Contains(line, "`"+name+"`") {
+				return true
+			}
+		}
+		return false
+	}
+	for name, code := range faults {
+		publicName := publicByCode[code]
+		if publicName == "" {
+			t.Errorf("fault code %s = %q has no matching public Code constant", name, code)
+			continue
+		}
+		if !hasRow(publicName) {
+			t.Errorf("public code %s for fault code %s has no guide table row", publicName, name)
+		}
+	}
+}
+
 // Every error has a code and says something, wherever it comes from.
 func TestErrorsOfTheLayersBelow(t *testing.T) {
 	writes := outcome.Of(parse(t, `{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {"a": {"call": "f", "params": []}}}}`))
@@ -128,6 +210,39 @@ func TestErrorsOfTheLayersBelow(t *testing.T) {
 		if errors.Is(got, ErrRateLimited) {
 			t.Errorf("%s: the server has refused nothing: %v", test.name, got)
 		}
+	}
+
+	// Silent login closes are retryable; proof refusals remain judged credentials.
+	for _, test := range []struct {
+		name  string
+		stage link.Stage
+		code  Code
+		again bool
+	}{
+		{"silent throttle", link.StageSilent, ErrLoginSilent, true},
+		{"accepted admission full", link.StageAccepted, ErrLoginFull, true},
+		{"answered before proof", link.StageAnswered, ErrLoginRefused, false},
+		{"rejected password proof", link.StageProof, ErrLoginRefused, false},
+	} {
+		refused := &link.OpenError{Stage: test.stage, Err: fault.New(fault.Refused, fault.CodeLoginRefused, "login", "closed")}
+		got := failed(refused, outcome.Effects{}, NotApplied)
+		if got.Code != test.code || got.Retryable != test.again || got.Outcome != NotApplied {
+			t.Errorf("%s: got %+v", test.name, got)
+		}
+	}
+
+	// Identity pins are exposed only for keys whose identity proof succeeded.
+	unproved := failed(fault.New(fault.Identity, fault.CodeSignature, "challenge", "bad signature"), outcome.Effects{}, NotApplied)
+	provedCause := &fault.Error{Kind: fault.Identity, Code: fault.CodePinMismatch, Server: &fault.Server{PresentedPin: [32]byte{1}}}
+	proved := failed(provedCause, outcome.Effects{}, NotApplied)
+	wantPin := Pin{1}
+	if unproved.ServerPin != nil || proved.ServerPin == nil || *proved.ServerPin != wantPin {
+		t.Errorf("pin proof boundary: unproved=%v proved=%v", unproved.ServerPin, proved.ServerPin)
+	}
+
+	expired := failed(fault.New(fault.Protocol, fault.CodeExpired, "challenge", "challenge clock detail"), outcome.Effects{}, NotApplied)
+	if expired.Code != ErrChallengeExpired || !strings.Contains(expired.Message, "challenge clock detail") {
+		t.Errorf("expired challenge maps to %+v", expired)
 	}
 
 	// The same behind a refusal for the number of requests, whatever has ended the waiting.

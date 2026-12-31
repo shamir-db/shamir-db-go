@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
+	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -133,7 +134,7 @@ func TestResultsOfABatch(t *testing.T) {
 			t.Errorf("%s: the results of other operations became the rows %v, %v", alias, rows, err)
 		}
 	}
-	if got := results.Get("nested").Results.Get("inner"); got == nil || got.Rows[0].Fields["name"] != "Bo" {
+		if got := results.Get("nested").Results.Get("inner"); got == nil || got.Rows[0].Fields["name"] != "Bo" {
 		t.Errorf("the inner result is %+v", got)
 	}
 	turns := results.Get("loop").Turns
@@ -163,6 +164,124 @@ func TestPagesAndRecords(t *testing.T) {
 	status := replyOf(&naming.Reply{Kind: "ddl_op_status", Members: object{"status": nil}}, next, nil)
 	if _, there := status.Members["status"]; !there || status.Page != nil || status.Results != nil {
 		t.Errorf("another reply is %+v", status)
+	}
+}
+
+func TestMissingDecodeInTransactionIsNotApplied(t *testing.T) {
+	results := &Results{order: []*Result{{Alias: "missing", Rows: []Row{}, Unread: []string{"QueryResult 77"}, inTx: true}}}
+	if _, err := Decode[int](results.Get("missing")); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing record: %v", err)
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
+		t.Errorf("transactional missing record: %v", err)
+	}
+}
+
+func TestTransactionsAttachResultAndRowProvenance(t *testing.T) {
+	result := &Result{Rows: []Row{{Fields: object{"count": "wrong"}}}, Unread: []string{"QueryResult 77"}}
+	results := &Results{order: []*Result{result}}
+	results.attachToTransaction()
+
+	if _, err := Decode[struct {
+		Count int `shamir:"count"`
+	}](result); err == nil {
+		t.Fatal("a text decoded as an integer")
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
+		t.Errorf("transactional decode has %v", err)
+	}
+	if _, err := Decode[struct {
+		Count int `shamir:"count"`
+	}](result.Rows[0]); err == nil {
+		t.Fatal("a copied row decoded a text as an integer")
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
+		t.Errorf("transactional row decode has %v", err)
+	}
+	if !slices.Equal(result.Unread, []string{"QueryResult 77"}) {
+		t.Errorf("the unread names are %q", result.Unread)
+	}
+}
+
+func TestAfterRollbackCopiesAppliedCallbackError(t *testing.T) {
+	original := &Error{Code: ErrDecode, Message: "misfit", Outcome: Applied}
+	transaction := &Tx{state: txOpen, left: NotApplied}
+	copy := transaction.afterRollback(original)
+	var returned *Error
+	if !errors.As(copy, &returned) || returned == original || returned.Outcome != NotApplied || returned.Err != original {
+		t.Errorf("returned error is %p (%+v), original is %p", returned, returned, original)
+	}
+	if original.Outcome != Applied {
+		t.Errorf("callback error changed to %v", original.Outcome)
+	}
+
+	administered := &Tx{state: txOpen, left: NotApplied, administers: true}
+	if got := administered.afterRollback(original); got == original || !errors.As(got, &returned) || returned.Outcome != NotApplied {
+		t.Errorf("ordinary callback error after administration was not copied: %v", got)
+	}
+
+	immediate := &Error{Code: ErrDecode, Outcome: Applied, Err: &immediateEffectError{}}
+	if got := administered.afterRollback(immediate); got != immediate {
+		t.Errorf("immediate administrative error was copied: %v", got)
+	}
+}
+
+func TestPriorAdministrationDoesNotChangeOrdinaryBatchFailure(t *testing.T) {
+	request := requestOf(t, `{"ordinary": {"from": "users"}}`)
+	failure := &Error{Code: ErrTransactionConflict, Fault: &Fault{}, Outcome: NotApplied}
+	tx := &Tx{state: txOpen, working: 1, administers: true, link: &link.Link{}}
+	if tx.judgeBatch(failure, outcome.Of(request)) {
+		t.Fatal("ordinary batch failure ended the transaction")
+	}
+	if failure.Restart || tx.conflict != nil || failure.Outcome != NotApplied {
+		t.Errorf("ordinary conflict after prior administration: %+v", failure)
+	}
+
+	applied := &Error{Code: ErrProtocol, Outcome: Applied}
+	tx = &Tx{state: txOpen, working: 1, administers: true, link: &link.Link{}}
+	tx.judgeBatch(applied, outcome.Of(request))
+	if applied.Outcome != NotApplied {
+		t.Errorf("ordinary batch kept applied outcome after prior administration: %+v", applied)
+	}
+}
+
+func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
+	request := requestOf(t, `{"ordinary": {"from": "users"}, "admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`)
+	decoded := replyOf(batchReply(object{
+		"ordinary": object{"records": []naming.Record{{Fields: object{"name": "wrong"}}}},
+		"admin":    object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
+	}), request, nil).Results
+	txRequest, err := named.Parse([]byte(strings.Replace(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ordinary":{"from":"users"},"admin":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`, `"op":"execute"`, `"op":"tx_execute","tx_handle":9`, 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	txDecoded := replyOf(batchReply(object{
+		"ordinary": object{"records": []naming.Record{{Fields: object{"name": "wrong"}}}},
+		"admin":    object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
+	}), txRequest, nil).Results
+
+	for _, test := range []struct {
+		name string
+		result *Result
+		want Outcome
+	}{
+		{"ordinary outside transaction", decoded.Get("ordinary"), Applied},
+		{"admin outside transaction", decoded.Get("admin"), Applied},
+		{"ordinary transaction", txDecoded.Get("ordinary"), NotApplied},
+		{"admin transaction", txDecoded.Get("admin"), Applied},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if _, err := Decode[struct{ Index int `shamir:"index"` }](test.result); err == nil {
+				t.Fatal("a text decoded as an integer")
+			} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != test.want {
+				t.Errorf("decode error has %+v, want outcome %v", err, test.want)
+			}
+		})
+	}
+
+	callback := &Error{Code: ErrDecode, Message: "misfit", Outcome: Applied}
+	transaction := &Tx{state: txOpen, left: NotApplied, administers: true}
+	if got := transaction.afterRollback(callback); got == callback {
+		t.Fatal("ordinary callback error was not copied after rollback")
+	} else if failure := new(Error); !errors.As(got, &failure) || failure.Outcome != NotApplied {
+		t.Errorf("ordinary callback error after rollback has %+v", failure)
 	}
 }
 
