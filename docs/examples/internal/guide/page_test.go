@@ -3,6 +3,7 @@ package guide
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -37,5 +38,26 @@ func TestBlocks(t *testing.T) {
 	}
 	if _, err := Blocks(path + ".not"); err == nil {
 		t.Error("a page that is not there is no error")
+	}
+}
+
+func TestRows(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "page.md")
+	page := []string{"# A page", "| a | b |", "|---|---|", "| of | another |", "## Numbers", "Some.", "",
+		"| what | how many |", "|---|---|", "| `one` | 1 |", "| two | 2, or 3 |", "", "| other | table |", "## Nothing", "a text", "## Later",
+		"| x |", "|---|", "| y |"}
+	if err := os.WriteFile(path, []byte(strings.Join(page, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for heading, want := range map[string][][]string{
+		"Numbers": {{"`one`", "1"}, {"two", "2, or 3"}},
+		"Later":   {{"y"}},
+		"Nothing": nil,
+		"Number":  nil,
+	} {
+		got, err := Rows(path, heading)
+		if !reflect.DeepEqual(got, want) || (err == nil) != (want != nil) {
+			t.Errorf("%s: got %q, %v, want %q", heading, got, err, want)
+		}
 	}
 }

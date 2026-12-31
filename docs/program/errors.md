@@ -39,8 +39,8 @@ so it may go into a log.
 | `ErrTransactionConflict`, `ErrVersionConflict` | somebody else was faster |
 | `ErrConnection` | the server can not be reached, or the connection has broken |
 | `ErrCanceled` | the context has ended; `errors.Is` finds the error of the context too |
-| `ErrLoginRefused` | the password or the key is wrong, or the account is locked |
-| `ErrServerBusy` | too much at once; the same succeeds later |
+| `ErrLoginRefused` | the password or the key is wrong, or the account is locked; with a password every further call says so too, until [the client gets another one](goroutines.md#when-the-login-is-refused) |
+| `ErrServerBusy`, `ErrRateLimited` | too much at once, or more than [500 requests in a second](goroutines.md#many-at-once); the same succeeds later |
 
 ## What is in effect
 
@@ -51,7 +51,7 @@ three cases:
 |---|---|---|
 | `NotApplied` | nothing, and that is proven | correct what the code names, and send it again. When `Error.Retryable` is set, the same can succeed later without that |
 | `Applied` | everything; only a later step has failed, such as reading the answer | go on, and do not send it again |
-| `OutcomeUnknown` | everything, a part, or nothing: nobody knows | look what is there, and send only what is missing |
+| `OutcomeUnknown` | everything, a part, or nothing: nobody knows | what is there is in effect; what is missing may still come. See [below](#when-nobody-knows) |
 
 ```go
 // advice says what a program does after a request that was to change something.
@@ -65,7 +65,7 @@ func advice(err error) string {
 	case failure.Outcome == shamir.Applied:
 		return "go on: it is in effect, and only something after it has failed"
 	case failure.Outcome == shamir.OutcomeUnknown:
-		return "look what is in effect, and send only what is missing"
+		return "what is there is in effect, and what is missing may still come"
 	case failure.Retryable:
 		return "send the same again"
 	default:
@@ -92,15 +92,19 @@ so.
 
 `OutcomeUnknown` comes when a write was sent and the connection broke, or the context ended,
 before the answer. That is rare, and it happens to every program that runs long enough. To send
-an insert again blindly may store it twice.
+an insert again blindly may store it twice. To look first does not help: the server may still be
+at work on the first one, so a record that is missing now can be there a moment later.
 
 The way out is a key that the program makes before the first attempt, and a unique index on it.
 Then the same request can be sent as often as one likes:
 
 ```go
 // place stores an order once, however often it is called with the same key. The caller has made
-// the key before the first call, and the table has a unique index on the field `key`.
+// the key before the first call, and the table has a unique index on the field `key`. It gives up
+// after a minute; then the caller may call it again.
 func place(ctx context.Context, client *shamir.Client, db, key string, total int) (value.RecordID, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	insert := query.Insert("purchases", map[string]any{"key": key, "total": total}).
 		OnConflictSelect(query.Field("key"))
 	for {
@@ -129,8 +133,10 @@ Twice with one key, `value.NewRecordID().String()` for example, it gives the sam
 the same order: true
 ```
 
-The same holds for a transaction: let it write a record with such a key, and look for that record
-when the commit has no answer. An update that sets a fixed value may be sent again without
-anything of this. One that adds something to a value may not.
+The same holds for a transaction: let it write a record with such a key before anything else. When
+the commit has no answer, do all of it again with the same key: if the first one is in effect, or
+comes to be so meanwhile, the second one ends with `ErrUniqueViolation`, and everything is as it
+should be. An update that sets a fixed value may be sent again without anything of this. One that
+adds something to a value may not.
 
 Next: [Limits and deadlines](limits.md), which says when an answer is given up.

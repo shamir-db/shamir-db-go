@@ -16,7 +16,9 @@ import (
 
 // schema is what this program needs of its database.
 var schema = migrate.NewSet(
-	migration.New("books", 1, "the books", ddl.CreateTable("books")),
+	migration.New("books", 1, "the books",
+		ddl.CreateTable("books"),
+		ddl.CreateIndex("books", "by_title", ddl.Unique(query.Field("title")))),
 )
 
 type Book struct {
@@ -40,7 +42,7 @@ func run() error {
 	}
 	defer client.Close(ctx)
 
-	// The first start makes the table, and the next one finds it.
+	// The first start makes the table and its index, and the next one finds them.
 	if _, err := schema.Up(ctx, client, "library"); err != nil {
 		return err
 	}

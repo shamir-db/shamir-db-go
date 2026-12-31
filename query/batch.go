@@ -20,8 +20,8 @@ type Operation interface {
 // Batch is a list of operations that are sent together. Each has an alias, under which
 // its result comes back and by which others refer to it; a leading `@` is no part of it.
 //
-// Operations run in the order that their references need, see Result and DependsOn, and
-// otherwise at the same time. Without Transactional each of them commits by itself.
+// Operations run one after the other, in an order that their references need, see Result and
+// DependsOn; no other order is promised. Without Transactional each of them commits by itself.
 type Batch struct {
 	first form.First
 	// id is 1 when it is not given.

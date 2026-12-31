@@ -199,12 +199,13 @@ func (s *Subscription) delivers() bool { return s.pushes.Operations() != nil }
 //     FromVersion, and then bring the work of the batch up to date from the tables.
 //     FromVersion(0) would be the whole journal;
 //   - after ErrJournalGap take Gap.VisibleThrough of Client.ChangesSince, then bring the work up to
-//     date from the tables, and go on from the version after it.
+//     date from the tables, and go on from the version after it. A user who is no superuser
+//     begins without FromVersion here too.
 //
 // After a lost connection the position is known, and holds also when the server was started
 // again. But the client can not see whether the repository was dropped and made again meanwhile:
-// a program that has to know it does what the example of Client.ChangesSince shows. After a
-// server was killed, the next subscription may end with ErrJournalGap for its last commits.
+// Client.ChangesSince says how a program finds it out. After a server was killed, the next
+// subscription may end with ErrJournalGap for its last commits.
 func (s *Subscription) Position() (version uint64, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

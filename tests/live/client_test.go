@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -315,6 +316,22 @@ func TestTwoUsersWithDifferentRights(t *testing.T) {
 	mustRun(t, bob, db, query.Insert("secrets", map[string]any{"text": "mine"}))
 	if rows := mustRun(t, owner, db, query.From("secrets")).Rows; len(rows) != 2 {
 		t.Errorf("the owner reads %+v", rows)
+	}
+
+	// The journal of the repository, its history and its tables are for a superuser, whatever the
+	// rights say. A subscription reads the journal too, under the rights of the table.
+	for _, op := range []query.Operation{ddl.DescribeRepo("main"), ddl.CreateTable("more"), ddl.DropTable("secrets").Confirm()} {
+		_, err := bob.Run(patient(t), db, op)
+		wantRefusal(t, fmt.Sprintf("%v of somebody who is no superuser", op), err, shamir.ErrPermissionDenied, shamir.NotApplied)
+	}
+	var refusal error
+	for _, err := range bob.ChangesSince(db, 0).Commits(patient(t)) {
+		refusal = err
+	}
+	wantRefusal(t, "the journal for somebody who is no superuser", refusal, shamir.ErrPermissionDenied, shamir.NotApplied)
+	secrets := subscribe(t, bob, db, query.Subscribe(query.Watch("secrets")).FromVersion(0))
+	if got, want := nextEvents(t, secrets, 2), []string{"put <nil> <nil>", "put <nil> <nil>"}; !slices.Equal(got, want) {
+		t.Errorf("bob hears %q, want %q", got, want)
 	}
 }
 

@@ -71,6 +71,11 @@
   login keys. Its examples run against a real server, and a test compares the pages with them.
 - Comments for all codes of the server that have a constant, and for what an operation answers.
 
+### Changed
+- `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
+  has no export, for example because the client has logged in again meanwhile. It gave the code
+  `online_export_not_found`.
+
 ### Fixed
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the
   own account the next request opens another session. It could go over the connection that the
@@ -86,4 +91,11 @@
 - The comment of `query.SubscribeOp.FromVersion`: the changes begin with that version, not
   after it.
 - The example of `Client.Subscribe` also goes on when the session has come to its end, which is
-  after 8 hours at the latest.
+  after 8 hours at the latest, and when the server is away for longer than an attempt waits for it.
+- The comments of `Client.ChangesSince`, `ddl.ChangesSince` and `ddl.DescribeRepo`: they are for a
+  superuser, and others have a subscription with `FromVersion`.
+- The comment of `query.Query.After` says when the server takes it: outside of a transaction only
+  with a sorted index of the one field of `OrderBy`, a `Limit` and no condition.
+- The comment of `admin.StartExport` says what the server does not export.
+- The comment of `query.Batch`: its operations run one after the other.
+- `OutcomeUnknown` advises no more to send what is missing: it may still come.

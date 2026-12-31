@@ -12,7 +12,7 @@ such a job by itself and tells nobody when it is done, so the client asks it, on
 | `ErrNotFound` | the server does not know the job: it was started again, or another one has begun |
 
 They bear that the server is away for a moment. Only the context bounds them, so give it a
-deadline.
+deadline. Backups and exports are for a superuser.
 
 ## A backup
 
@@ -51,7 +51,8 @@ An export has the data of one database, one repository or one table in a form th
 version of the server reads:
 
 ```go
-started, err := shamir.Fetch[receipt.ExportStarted](ctx, client, db, admin.StartExport(admin.WholeDatabase(db)))
+orders := admin.OneTable(db, "main", "orders")
+started, err := shamir.Fetch[receipt.ExportStarted](ctx, client, db, admin.StartExport(orders))
 if err != nil {
 	return err
 }
@@ -69,6 +70,17 @@ done true
 `Artifact` is the name of what was made, below the directory `security.export_root` of the
 configuration of the server; without that setting the server makes no exports. An export belongs
 to its session, and the server ends it when the connection breaks.
+
+**It is no backup.** The server exports only plain records, and fails when there is more, with
+`ErrJobFailed` and the reason in `receipt.Export.Failure`, mostly `unsupported_content`:
+
+- The tables of the export have no index of any kind, no rules, and no group that has rights on
+  them. The shop has `by_email` on its users, so the whole of it can not be exported.
+- Their repository keeps its records on the disk, and has no durability of its own.
+- On the whole server there is no group, no function and no validator, and no migration was ever
+  applied, in whatever database that is.
+
+So an export is for moving the records of simple tables. For everything else there is the backup.
 
 ## An index
 
@@ -96,6 +108,8 @@ A migration does this by itself. For dropping and renaming an index there is
 it is the last one, and an error when nobody could be asked:
 
 ```go
+isOpen := query.Field("state").Eq("open")
+// ...
 _, err := shamir.Wait(ctx, func(ctx context.Context) (left int, done bool, err error) {
 	open, err := client.Run(ctx, db, query.From("orders").Where(isOpen))
 	if err != nil {

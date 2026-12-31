@@ -6,6 +6,7 @@ import (
 	"slices"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/docs/examples/internal/guide"
 	"github.com/shamir-db/shamir-db-go/query"
 )
@@ -45,6 +46,11 @@ func page(ctx context.Context, client *shamir.Client, db string, last *shamir.Ro
 
 func Example_pages() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
+		_, err := client.Run(ctx, db, ddl.CreateIndex("orders", "by_total", ddl.Sorted(query.Field("total"))))
+		if err != nil {
+			return err
+		}
+
 		var last *shamir.Row
 		for {
 			rows, err := page(ctx, client, db, last)
@@ -65,6 +71,30 @@ func Example_pages() {
 	// Output:
 	// 50 45
 	// 30 20
+}
+
+func Example_pageOfSome() {
+	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
+		paid := query.From("orders").Where(query.Field("state").Eq("paid")).
+			OrderBy(query.Field("total").Desc()).Limit(1)
+		first, err := client.Run(ctx, db, paid)
+		if err != nil {
+			return err
+		}
+		for _, last := range first.Rows {
+			results, err := client.Execute(ctx, db, query.NewBatch().Transactional().
+				Add("next", paid.After(last.Fields["total"]).AfterID(last.ID)))
+			if err != nil {
+				return err
+			}
+			for _, next := range results.Get("next").Rows {
+				fmt.Println("after the order", last.Fields["number"], "comes", next.Fields["number"])
+			}
+		}
+		return nil
+	})
+	// Output:
+	// after the order 4 comes 2
 }
 
 func Example_manyRecords() {

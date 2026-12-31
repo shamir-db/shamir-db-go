@@ -53,17 +53,22 @@ The address that `shamir.Open` takes says the way too:
 |---|---|
 | `shamir+tcp://db.example.com:7331` | TCP with TLS |
 | `shamir+ws://db.example.com:7332` | WebSocket with TLS |
+| `shamir+quic://db.example.com:7331` | QUIC, over UDP; needs the option `quic.Transport()` |
 | `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, only on the same host |
 | `/run/shamir.sock` or `\\.\pipe\shamir` | a Unix socket, or a named pipe of Windows |
 
 An account may stand in it, `shamir+tcp://alice@db.example.com:7331`, and so may the
-[pin of the server](server/users.md#the-pin-of-the-server). All ways can do the same. QUIC comes as
-a module of its own.
+[pin of the server](server/users.md#the-pin-of-the-server). All ways can do the same.
+
+QUIC is a module of its own, `github.com/shamir-db/shamir-db-go/quic`, so that a program without it
+has no QUIC library. It can not be fetched yet: that needs a first version of this client.
 
 ## The shop of the examples
 
-In the examples `client` is an open `*shamir.Client`, `ctx` a `context.Context`, and `db` the
-name of a database. It is a small shop:
+In the examples `client` is an open `*shamir.Client` of an administrator, `ctx` a
+`context.Context`, and `db` the name of a database. `address` and `pin` are those of the server,
+and `password` is what a program gets from outside, for example from its environment, and never
+has in its source. The database is a small shop:
 
 | Table | Records |
 |---|---|

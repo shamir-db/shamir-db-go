@@ -54,37 +54,22 @@ type Config struct {
 // Standard has the four listeners that a native client can use. Exporting is the same with a
 // directory for exports.
 var (
-	Standard  = Config{Text: fourListeners("## It makes no exports."), Listeners: 4, Password: Password}
-	Exporting = Config{Text: fourListeners("export_root: DIR/exports"), Listeners: 4, Password: Password}
+	Standard  = Config{Text: with(native, "## It makes no exports."), Listeners: 4, Password: Password}
+	Exporting = Config{Text: with(native, "export_root: DIR/exports"), Listeners: 4, Password: Password}
 )
 
-// fourListeners makes a configuration. exports is a line about them, where DIR is the
-// directory of the server. The rate of logins is raised: all tests come from one network, in
-// the first minute.
-func fourListeners(exports string) func(dir, local string) string {
+// with makes a configuration with these listeners. exports is a line about them. DIR stands for
+// the directory of the server and LOCAL for its local address. The rate of logins is raised: all
+// tests come from one network, in the first minute.
+func with(listeners, exports string) func(dir, local string) string {
 	return func(dir, local string) string {
-		return fmt.Sprintf(configuration, dir, local, strings.Replace(exports, "DIR", dir, 1))
+		text := fmt.Sprintf(configuration, listeners, exports)
+		return strings.NewReplacer("DIR", dir, "LOCAL", local).Replace(text)
 	}
 }
 
-const configuration = `data_dir: %[1]s/data
-
-logging: {
-    level: info
-    slow_query_threshold_ms: 0
-}
-
-kdf_defaults: {
-    memory_kb: 19456
-    time: 2
-    parallelism: 1
-    argon2_version: 19
-}
-
-argon2_concurrent_max: 4
-
-listeners: [
-    {
+// native are the listeners that a native client can use.
+const native = `    {
         kind: tcp
         addr: 127.0.0.1:0
         profile: tls_exporter
@@ -102,14 +87,33 @@ listeners: [
     }
     {
         kind: unix
-        addr: %[2]s
+        addr: LOCAL
         profile: plain
     }
-]
+`
+
+const configuration = `data_dir: DIR/data
+
+logging: {
+    level: info
+    slow_query_threshold_ms: 0
+}
+
+kdf_defaults: {
+    memory_kb: 19456
+    time: 2
+    parallelism: 1
+    argon2_version: 19
+}
+
+argon2_concurrent_max: 4
+
+listeners: [
+%s]
 
 tls: {
-    cert_path: %[1]s/cert.pem
-    key_path:  %[1]s/key.pem
+    cert_path: DIR/cert.pem
+    key_path:  DIR/key.pem
 }
 
 security: {
@@ -118,7 +122,7 @@ security: {
         max_active_connections: 100
     }
     auth_init_rate_per_second: 1000
-    %[3]s
+    %s
 }
 
 audit: {
@@ -133,7 +137,7 @@ observability: {
 
 const configName = "server.ktav"
 
-// Patience bounds the start of a server.
+// Patience bounds the start and the end of a server.
 const Patience = time.Minute
 
 // Server is a server in a directory of its own.
@@ -176,24 +180,29 @@ func Start(program string, config Config) (*Server, error) {
 }
 
 // Run starts the program in the directory of the server once more when it has ended. The ports
-// are others then. The password is that of the first start; later ones find the account.
+// are others then. Only the first start gets the password; later ones find the account.
 func (s *Server) Run() (err error) {
-	command := exec.Command(s.program, "--config", filepath.Join(s.Dir, configName), "--bootstrap-password-stdin")
+	command := exec.Command(s.program, "--config", filepath.Join(s.Dir, configName))
 	log, exited := &Log{changed: make(chan struct{}, 1)}, make(chan struct{})
-	command.Stdin = strings.NewReader(s.config.Password + "\n")
+	if s.command == nil {
+		command.Args = append(command.Args, "--bootstrap-password-stdin")
+		command.Stdin = strings.NewReader(s.config.Password + "\n")
+	}
 	command.Stdout, command.Stderr = log, log
 	command.WaitDelay = 5 * time.Second
 	giveConsole(command)
 	if err := command.Start(); err != nil {
 		return err
 	}
+	// Before Wait, which gives the process up.
+	err = bind(command.Process)
 	go func() {
 		defer close(exited)
 		_ = command.Wait()
 	}()
 	s.command, s.log, s.exited = command, log, exited
 	limit := time.After(Patience)
-	for {
+	for err == nil {
 		if s.endpoints, err = log.endpoints(s.local); err != nil || len(s.endpoints) == s.config.Listeners {
 			break
 		}
@@ -233,8 +242,29 @@ func (s *Server) ExitCode() int { return s.command.ProcessState.ExitCode() }
 // Kill ends the program, which is a child of this process, at once.
 func (s *Server) Kill() error { return s.command.Process.Kill() }
 
-// Interrupt asks the program to stop in order, as Ctrl+C does.
-func (s *Server) Interrupt() error { return interrupt(s.command.Process) }
+// Interrupt asks the program to stop in order, as Ctrl+C does. Main or Helper was called before.
+func (s *Server) Interrupt() error {
+	if !helps {
+		return errors.New("the TestMain of this package calls neither livetest.Main nor livetest.Helper, so on Windows nobody can press Ctrl+C")
+	}
+	select {
+	case <-s.exited:
+		return errors.New("the server has ended already")
+	default:
+		return interrupt(s.command.Process)
+	}
+}
+
+// helps: Helper was called.
+var helps bool
+
+// Helper stands at the beginning of a TestMain whose tests use Server.Interrupt; Main calls it.
+// On Windows this program is started once more for that, as a helper: then Helper does its work
+// and ends the process.
+func Helper() {
+	help()
+	helps = true
+}
 
 // Stop ends the server and leaves nothing of it.
 func (s *Server) Stop() {

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
+	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
@@ -68,6 +70,9 @@ func ExampleRows() {
 // A program that is started again goes on from the version that it has stored. With it stands
 // the history to which it belongs: when the repository was dropped and made again meanwhile, the
 // versions have begun anew. A restart of the server changes nothing of it.
+//
+// The user of this program is a superuser. Another one gets neither the journal nor the history:
+// he subscribes with FromVersion, see Client.ChangesSince.
 func ExampleClient_ChangesSince() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
@@ -104,51 +109,50 @@ func ExampleClient_ChangesSince() {
 	}
 }
 
-// The names of all users, kept up to date. When the connection breaks or the session ends,
-// another subscription goes on from the last change; when that is not known, or the journal has
-// a gap behind it, it begins with all records again. That is for a table which fits into the
-// memory for events, see Client.Subscribe. Where others may drop the repository and make it
-// again, the program also compares its history before it goes on, as the example of
-// Client.ChangesSince does.
+// The names of all users, kept up to date. When the connection breaks, the session ends or the
+// server is away for a while, another subscription goes on from the last change; when that is not
+// known, or the journal has a gap behind it, it begins with all records again. That is for a
+// table which fits into the memory for events, see Client.Subscribe. Where others may drop the
+// repository and make it again, the program also finds that out before it goes on, see
+// Client.ChangesSince.
 func ExampleClient_Subscribe() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
+	// A session lasts for 8 hours at most, and an attempt waits for the server 35 seconds.
+	losses := []shamir.Code{
+		shamir.ErrConnection, shamir.ErrCanceled, shamir.ErrSessionExpired, "session_invalidated", shamir.ErrJournalGap,
+	}
 	watch := query.Subscribe(query.Watch("users"))
 	names := map[value.RecordID]any{}
-	users, err := client.Subscribe(ctx, "app", watch.Initial())
-	// Each attempt that brings nothing counts; an error that stays is no reason to go on.
-	for attempts := 0; attempts < 5; attempts++ {
-		if err != nil {
-			break
-		}
-		for event, failure := range users.Events(ctx) {
-			switch {
-			case failure != nil:
-				err = failure
-			case event.Err != nil:
-				log.Print(event.Err)
-			case event.Kind != shamir.EventChange:
-			case event.Change.Kind == shamir.ChangeDelete:
-				delete(names, event.Change.ID)
-				attempts = 0
-			default:
-				names[event.Change.ID] = event.Change.Fields["name"]
-				attempts = 0
+	for next := watch.Initial(); ; time.Sleep(time.Second) {
+		users, err := client.Subscribe(ctx, "app", next)
+		if err == nil {
+			for event, failure := range users.Events(ctx) {
+				switch {
+				case failure != nil:
+					err = failure
+				case event.Err != nil:
+					log.Print(event.Err)
+				case event.Kind != shamir.EventChange:
+				case event.Change.Kind == shamir.ChangeDelete:
+					delete(names, event.Change.ID)
+				default:
+					names[event.Change.ID] = event.Change.Fields["name"]
+				}
+			}
+			_ = users.Close(ctx)
+			if position, known := users.Position(); known {
+				next = watch.FromVersion(position)
+			} else {
+				clear(names)
+				next = watch.Initial()
 			}
 		}
-		_ = users.Close(ctx)
-		// A session lasts for 8 hours at most.
-		if !errors.Is(err, shamir.ErrConnection) && !errors.Is(err, shamir.ErrSessionExpired) && !errors.Is(err, shamir.ErrJournalGap) {
-			break
-		}
-		if position, known := users.Position(); known {
-			users, err = client.Subscribe(ctx, "app", watch.FromVersion(position))
-		} else {
-			clear(names)
-			users, err = client.Subscribe(ctx, "app", watch.Initial())
+		log.Print(err)
+		if ctx.Err() != nil || !slices.ContainsFunc(losses, func(code shamir.Code) bool { return errors.Is(err, code) }) {
+			return
 		}
 	}
-	log.Print(err)
 }
 
 // A table that is too large for query.SubscribeOp.Initial: the events begin before the rows are

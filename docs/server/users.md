@@ -12,8 +12,13 @@ group, and three digits of what the owner, the group and everybody else may do. 
 | Digit | On a table | On a database or a repository |
 |---|---|---|
 | 4 | read | send requests to it, see what is in it |
-| 2 | write; changing and removing also need 4 | make something in it |
+| 2 | write; changing and removing also need 4 | – |
 | 1 | – | pass through to what is in it |
+
+What makes or removes a database, a repository, a table or an index is for a superuser, whatever
+the digits say, and so are the rights themselves. The owner of a database may only let a
+[migration](schema.md#migrations-at-the-start-of-a-program) make tables and indexes in it, and
+change the rules of his tables.
 
 Rights and groups name a user by his number, which this function finds:
 
@@ -35,7 +40,7 @@ func numberOf(ctx context.Context, client *shamir.Client, name string) (uint64, 
 
 ```go
 // A user for the program that prints the reports.
-_, err := client.Do(ctx, admin.CreateScramUserRequest("reports", "a long password of it").Confirm())
+_, err := client.Do(ctx, admin.CreateScramUserRequest("reports", password).Confirm())
 if err != nil {
 	return err
 }
@@ -64,8 +69,7 @@ for _, op := range []query.Operation{
 	}
 }
 
-reports, err := shamir.Open(ctx, address,
-	shamir.Password("reports", "a long password of it"), shamir.WithPin(pin))
+reports, err := shamir.Open(ctx, address, shamir.Password("reports", password), shamir.WithPin(pin))
 if err != nil {
 	return err
 }
@@ -86,19 +90,20 @@ may not remove them: true
 
 A program that manages its own tables gets the whole database instead: `admin.Chown` makes its
 user the owner of the database and of the repository, as in the [first steps](../first-steps.md).
-Users, groups and rights are for a superuser; `admin.GrantSuperuserRequest` makes another one.
+`admin.GrantSuperuserRequest` makes another superuser.
 
 ## Change the password
 
+A user changes his own. Here `clerk` is a client that he has opened, `former` his password until
+now, and `next` the new one:
+
 ```go
-err = clerk.ChangePassword(ctx, "the first long password", "another long password", shamir.KeepActiveKeys)
-if err != nil {
+if err = clerk.ChangePassword(ctx, former, next, shamir.KeepActiveKeys); err != nil {
 	return err
 }
 // This client goes on. Every other program of the account needs the new password.
 fmt.Println("still here:", clerk.Ping(ctx) == nil)
-_, err = shamir.Open(ctx, address,
-	shamir.Password("clerk", "the first long password"), shamir.WithPin(pin))
+_, err = shamir.Open(ctx, address, shamir.Password("clerk", former), shamir.WithPin(pin))
 fmt.Println("the old one is refused:", errors.Is(err, shamir.ErrLoginRefused))
 ```
 
@@ -109,7 +114,9 @@ the old one is refused: true
 
 A password has 12 characters at least. The server gets neither of the two and ends every session
 of the account. `shamir.RevokeActiveKeys` takes the login keys away too, for the case that
-somebody else may have had access.
+somebody else may have had access. A program that runs with the former password gets the new one
+by `Client.SetCredentials`: see
+[When the login is refused](../program/goroutines.md#when-the-login-is-refused).
 
 An administrator can not set the password of another user, and neither can he see it. He helps
 somebody who has lost his with a login key: `Client.EnrollKey` with `admin.ForUser`.
@@ -117,7 +124,9 @@ somebody who has lost his with a login key: `Client.EnrollKey` with `admin.ForUs
 ## A login key in the place of a password
 
 A program should not keep a password. It makes a key, lets the server know it once, and logs in
-with it from then on. Only the program ever has the key itself.
+with it from then on. Only the program ever has the key itself, and a change of the password does
+not stop the program, unless the keys are taken away with it. Here `worker` is a client that has
+logged in with the password for the last time:
 
 ```go
 signer, seed, err := shamir.GenerateSigner()
@@ -176,8 +185,9 @@ for _, session := range list.Page.Rows {
 a session of visitor has ended
 ```
 
-A program that still has the right password logs in again. To keep it out, change the password,
-revoke the key or drop the user as well.
+A program that still has the right password or key logs in again. To keep it out, an administrator
+revokes the key, by `admin.RevokeAuthKeyRequest` with `admin.ForUser`, or removes the user, by
+`admin.DropUser`. The password only the user himself changes.
 
 ## The pin of the server
 

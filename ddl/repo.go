@@ -187,7 +187,9 @@ func RenameRepo(from, to string) Op {
 	return renamed("RenameRepo", "rename_repo", from, to, "a repository")
 }
 
-// DescribeRepo tells of a repository: its engine and its durability.
+// DescribeRepo tells of a repository: its engine, its durability, and to which history its
+// versions belong. It is for a superuser; without that a program knows a repository again by a
+// record of its own in it, see Client.ChangesSince.
 func DescribeRepo(name string) Op {
 	return Op{operation{newOp("DescribeRepo", "describe_repo").Named("describe_repo", name, "a repository")}}
 }

@@ -31,7 +31,10 @@ func (s Shop) Orders(w http.ResponseWriter, r *http.Request) {
 		Where(query.Field("user").Eq(user)).
 		OrderBy(query.Field("number").Asc()))
 	switch {
-	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy):
+	case r.Context().Err() != nil:
+		return // The visitor has gone.
+	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy),
+		errors.Is(err, shamir.ErrRateLimited), errors.Is(err, shamir.ErrCanceled):
 		http.Error(w, "please try again later", http.StatusServiceUnavailable)
 		return
 	case err != nil:
@@ -89,7 +92,8 @@ func (s Shop) Ready(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// serve answers requests until ctx ends. Then it finishes those at work, and logs out.
+// serve answers requests until ctx ends or it can not go on. Then it finishes those at work,
+// and logs out.
 func serve(ctx context.Context, listener net.Listener, shop Shop) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /orders", shop.Orders)
@@ -97,14 +101,14 @@ func serve(ctx context.Context, listener net.Listener, shop Shop) error {
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
+	var err error
 	select {
-	case err := <-failed:
-		return err
+	case err = <-failed:
 	case <-ctx.Done():
 	}
 	end, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return errors.Join(server.Shutdown(end), shop.client.Close(end))
+	return errors.Join(err, server.Shutdown(end), shop.client.Close(end))
 }
 
 func Example_serve() {

@@ -4,8 +4,7 @@ At the end of this page a server runs on your computer, and a Go program of your
 in it. You need Go 1.26 or later, and Rust with `rustup` to build the server: there are no
 finished programs of it yet.
 
-The commands are for a Unix shell. On Windows use Git Bash, and an absolute path with forward
-slashes, such as `C:/library`, in the place of `/tmp/library`.
+The commands are for a Unix shell; on Windows use Git Bash.
 
 ## 1. The server
 
@@ -17,11 +16,12 @@ cd shamir-db
 cargo build --release -p shamir-server
 ```
 
-Save this as `server.ktav` in the same directory. It says where the data is, how the server is
-reached, and how much work a wrong guess of a password costs:
+Save this as `server.ktav` in the same directory. `/home/me/library-data` stands there three times:
+put the full path of a directory of yours in its place, one that is not there yet, on Windows with
+forward slashes, such as `C:/library-data`.
 
 ```ktav
-data_dir: /tmp/library
+data_dir: /home/me/library-data
 
 listeners: [
     {
@@ -32,8 +32,8 @@ listeners: [
 ]
 
 tls: {
-    cert_path: /tmp/library/cert.pem
-    key_path: /tmp/library/key.pem
+    cert_path: /home/me/library-data/cert.pem
+    key_path: /home/me/library-data/key.pem
 }
 
 kdf_defaults: {
@@ -42,7 +42,15 @@ kdf_defaults: {
     parallelism: 1
     argon2_version: 19
 }
+
+observability: {
+    addr: 127.0.0.1:0
+}
 ```
+
+`listeners` is how clients reach the server, `kdf_defaults` how much work a wrong guess of a
+password costs, and `observability` where a program that watches the server finds its state; the
+port 0 is any free one.
 
 Start it. The first start makes the directory, a key and a certificate, and an administrator
 called `admin` with the password that it reads:
@@ -79,6 +87,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -107,10 +116,11 @@ func run() error {
 	}
 	defer client.Close(ctx)
 
-	// The program gets a user of its own, and below a database that belongs to him.
+	// The program gets a user of its own, and below a database that belongs to him. What is there
+	// already is left as it is, so this may run again after it has failed half way.
 	_, err = client.Do(ctx,
 		admin.CreateScramUserRequest("librarian", os.Getenv("LIBRARY_PASSWORD")).Confirm())
-	if err != nil {
+	if err != nil && !errors.Is(err, shamir.Code("user_exists")) {
 		return err
 	}
 	users, err := shamir.Fetch[receipt.Users](ctx, client, "default", admin.ListUsers())
@@ -126,11 +136,11 @@ func run() error {
 
 	// A database has repositories, and a repository has tables. The database `default` is
 	// there from the beginning.
-	if _, err := client.Run(ctx, "default", ddl.CreateDatabase("library")); err != nil {
+	if _, err := client.Run(ctx, "default", ddl.CreateDatabase("library").IfNotExists()); err != nil {
 		return err
 	}
 	for _, op := range []query.Operation{
-		ddl.CreateRepo("main"),
+		ddl.CreateRepo("main").IfNotExists(),
 		admin.Chown(admin.Repo("library", "main"), librarian).Confirm(),
 		admin.Chown(admin.Database("library"), librarian).Confirm(),
 	} {
@@ -164,7 +174,9 @@ import (
 
 // schema is what this program needs of its database.
 var schema = migrate.NewSet(
-	migration.New("books", 1, "the books", ddl.CreateTable("books")),
+	migration.New("books", 1, "the books",
+		ddl.CreateTable("books"),
+		ddl.CreateIndex("books", "by_title", ddl.Unique(query.Field("title")))),
 )
 
 type Book struct {
@@ -188,7 +200,7 @@ func run() error {
 	}
 	defer client.Close(ctx)
 
-	// The first start makes the table, and the next one finds it.
+	// The first start makes the table and its index, and the next one finds them.
 	if _, err := schema.Up(ctx, client, "library"); err != nil {
 		return err
 	}
@@ -239,8 +251,8 @@ go run .
 1854 Walden
 ```
 
-Run it once more. `query.Upsert` changes the record with the same title or adds it, so there are
-still three books:
+Run it once more. `query.Upsert` changes the record with the same title or adds it, and the unique
+index lets no second one come, so there are still three books:
 
 ```sh
 go run .
@@ -251,8 +263,23 @@ go run .
 1854 Walden
 ```
 
-`Ctrl+C` in the first terminal stops the server. The data stays, and the next start needs no
-password: `./target/release/shamir-server --config server.ktav`.
+`Ctrl+C` in the first terminal stops the server, and the data stays. The next start needs no
+password, because the administrator is there already:
+
+```sh
+./target/release/shamir-server --config server.ktav
+```
+
+The program finds everything again:
+
+```sh
+go run .
+```
+
+```text
+1815 Emma
+1854 Walden
+```
 
 ## What you have seen
 

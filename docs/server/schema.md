@@ -45,6 +45,9 @@ migrations applied at this start: 0
   the next `Up`.
 - A migration never changes once it was applied somewhere. The database knows its checksum, and
   an edited one is `migrate.ErrChanged`. Repair a mistake with a further migration.
+- A migration with a step that the server refuses was not applied, such as one that makes a unique
+  index over two equal values. The error names it, and every start ends there. Correct this very
+  migration, or the data: the steps before the refused one have run, so leave them as they are.
 - A program that is older than the database gets `migrate.ErrAhead`, before it does harm.
 - `migrate.Set.Check` finds a mistake in the list in a test of your program, without a server.
 
@@ -53,8 +56,8 @@ gives them to the user of the program, as the [first steps](../first-steps.md) d
 both may make tables and indexes by a migration. Sent alone, the same operations are for a
 superuser.
 
-A migration can not remove a table or an index, because that needs a confirmation: send such an
-operation by itself.
+A migration can not remove a table or an index, because that needs a confirmation. A superuser
+sends such an operation by itself; the owner of the database can not.
 
 ## Rules
 
@@ -128,14 +131,16 @@ FullScan
 IndexScan
 ```
 
-`Explain` reads nothing and tells how the server would do it. What a table has is the answer of
-`ddl.DescribeTable`, for `shamir.Fetch` with the type `receipt.Table`.
+`Explain` reads nothing and tells how the server would do it, outside of a transaction: a read in a
+`query.Snapshot` or `query.Serializable` one, and in a batch with `Transactional`, uses no index.
+What a table has is the answer of `ddl.DescribeTable`, for `shamir.Fetch` with the type
+`receipt.Table`.
 
 | Index | Answers |
 |---|---|
 | `ddl.Hash` | equal values |
 | `ddl.Unique` | equal values, and lets no second record have them |
-| `ddl.Sorted` | ranges, the order with a `Limit`, the least and the greatest value |
+| `ddl.Sorted` | ranges, the order with a `Limit`, [pages behind a record](../data/large-tables.md#one-page-after-the-other-a-list-for-people), the least and the greatest value |
 | `ddl.FullText` | the words of a text, `FTS` |
 | `ddl.Functional` | a function of a field, for example without regard to capitals |
 | `ddl.Vector` | the nearest vectors |

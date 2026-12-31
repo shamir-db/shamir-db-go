@@ -67,3 +67,39 @@ func TestLog(t *testing.T) {
 		t.Errorf("the local address is %q", got)
 	}
 }
+
+// Nobody stops a server in order from a program whose TestMain is not prepared for it: the helper
+// of it would run all tests once more, and so would its own.
+func TestInterruptNeedsHelper(t *testing.T) {
+	if helps {
+		t.Fatal("this package has no TestMain, and somebody has called Helper")
+	}
+	if err := (&Server{}).Interrupt(); err == nil || !strings.Contains(err.Error(), "TestMain") {
+		t.Errorf("got %v", err)
+	}
+	helps = true
+	defer func() { helps = false }()
+	exited := make(chan struct{})
+	close(exited)
+	if err := (&Server{exited: exited}).Interrupt(); err == nil || !strings.Contains(err.Error(), "ended") {
+		t.Errorf("a server that has ended: got %v", err)
+	}
+}
+
+// Every configuration has as many listeners as it says, and no place is left open.
+func TestConfigurations(t *testing.T) {
+	for name, config := range map[string]Config{"Standard": Standard, "Exporting": Exporting} {
+		text := config.Text("/data/one", "/data/one/s.sock")
+		if got := strings.Count(text, "kind: "); got != config.Listeners {
+			t.Errorf("%s has %d listeners, and says %d", name, got, config.Listeners)
+		}
+		for _, open := range []string{"DIR", "LOCAL", "%"} {
+			if strings.Contains(text, open) {
+				t.Errorf("%s: %q is still there:\n%s", name, open, text)
+			}
+		}
+		if has := strings.Contains(text, "export_root: /data/one/exports"); has != (name == "Exporting") {
+			t.Errorf("%s makes exports: %v", name, has)
+		}
+	}
+}

@@ -40,7 +40,8 @@ None of its tests can go missing in silence:
 - The job sets `SHAMIR_LIVE_REQUIRED`, which turns every skip for want of a
   server into a failure. `TestNoneOfTheseGoesWithoutAServer` runs all tests of
   `tests/live` without a server, each new one too, and wants a failure of every
-  one.
+  one. It also refuses `t.Log` and `runtime.GOOS` in their sources: a test that
+  finds that it can not run here, says so and returns would have passed.
 - The job refuses a log with a skipped test or a skipped part of one.
 - It compares the names of all tests and examples in the sources with the names
   of those that passed.
@@ -50,10 +51,16 @@ of the server is tried against this client before it is merged. The gate of such
 a run fails, whatever its tests say, because it says nothing about the contract
 of the commit.
 
+A package of live tests has `livetest.Main` as its `TestMain`. `livetest.Shared`
+is the server of all its tests, and `livetest.Own` one for a test that stops it.
+
 On Windows the server hears only Ctrl+C, which goes to every program of a
 console. `livetest` gives it a console of its own and presses the keys there, by
-a helper: the test program itself, started once more. So a `TestMain` whose tests
-stop a server in order calls `livetest.Helper` first.
+a helper: the test program itself, started once more. `Main` is prepared for
+that; a `TestMain` of another kind calls `livetest.Helper` first, and
+`Server.Interrupt` refuses to work without. In a console of its own the server
+does not hear the Ctrl+C that ends the tests, so it is in a job of the test
+program, with which Windows ends it.
 
 ## The guide
 
@@ -67,13 +74,24 @@ No example of a page is only text:
 
 - `TestPages` wants each block of Go word by word in one of the sources, each
   output from the example before it, and each example in a page. A line
-  `// ...` in a block leaves out lines of the source.
+  `// ...` in a block leaves out lines of the source; what is around it stands in
+  one function, in the same order.
 - `TestNames` wants each name in the text, such as `query.Field` or
-  `Client.Run`, in its package, and `TestLinks` a file and a heading for each
-  link.
+  `Client.Run`, in its package, a name alone, such as `OrderBy`, in one of them,
+  and each code among those of the server. `TestLinks` wants a file and a heading
+  for each link.
+- `TestDefaults` compares the defaults in `docs/program/limits.md` with the
+  comments of `shamir.Limits`, and `TestShop` the shop in `docs/README.md` with
+  the records of the examples.
 - `TestFirstSteps` goes through `docs/first-steps.md` from top to bottom in the
-  live job: with its configuration, its password, its commands and its two
-  programs, and compares what it says that they print.
+  live job: with its configuration, its password and its two starts of the
+  server. It makes the module of the reader, saves the two programs there and
+  runs them, and compares what the page says that they print.
+- The numbers in the tables of `docs/program/limits.md` and the digits in
+  `docs/server/users.md` are tried on the server: so much goes, and one more does
+  not. A new row needs a check.
+
+What the text says beside these tables nobody checks.
 
 So write the example first, then copy it into the page.
 

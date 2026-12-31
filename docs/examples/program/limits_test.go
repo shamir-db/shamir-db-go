@@ -27,16 +27,16 @@ func Example_deadline() {
 func Example_limits() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		address, pin := guide.Address(), guide.Pin()
-		_, err := client.Do(ctx, admin.CreateScramUserRequest("robot", "a long password for it").Confirm())
+		password := "a long password for it"
+		_, err := client.Do(ctx, admin.CreateScramUserRequest("robot", password).Confirm())
 		if err != nil {
 			return err
 		}
 
-		robot, err := shamir.Open(ctx, address, shamir.Password("robot", "a long password for it"),
-			shamir.WithPin(pin),
+		robot, err := shamir.Open(ctx, address, shamir.Password("robot", password), shamir.WithPin(pin),
 			shamir.WithLimits(shamir.Limits{
 				Request: 5 * time.Second, // when the context has no deadline
-				Retries: 3,               // of what certainly did not run and can succeed later
+				Retries: 5,               // of what certainly did not run and can succeed later
 			}))
 		if err != nil {
 			return err

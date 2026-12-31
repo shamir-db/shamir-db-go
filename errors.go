@@ -147,8 +147,10 @@ const (
 type Outcome uint8
 
 const (
-	// OutcomeUnknown: some or all of it may be in effect, or nothing. Read what it was to
-	// change, and send only what is missing.
+	// OutcomeUnknown: some or all of it may be in effect, or nothing. What is there now is in
+	// effect. What is missing may still come, because the server may be at work on it: so send
+	// again only what does no harm twice, such as an insert with a key that a unique index
+	// keeps, see query.InsertOp.OnConflictSelect.
 	OutcomeUnknown Outcome = iota
 	// NotApplied: nothing of it is in effect, which the client can prove. Send it again
 	// when Error.Retryable says so; otherwise correct first what the code names.

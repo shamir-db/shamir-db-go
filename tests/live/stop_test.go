@@ -5,6 +5,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -15,13 +17,31 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
-	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
+
+// silent is how a test passes without a check.
+var silent = regexp.MustCompile(`\b(t\.Logf?\(|runtime\.GOOS)`)
 
 // Without a server no test of this package passes: it is skipped, or fails where
 // SHAMIR_LIVE_REQUIRED is set. That is asked of all of them here, so of each new one too. The
 // CI job sets the variable, and wants every name that the sources have among those that passed.
+//
+// A test that finds that it can not run on this system, says so and returns has passed too. So
+// none of them says anything but an error, and none asks for the system.
 func TestNoneOfTheseGoesWithoutAServer(t *testing.T) {
+	sources, err := filepath.Glob("*_test.go")
+	if err != nil || len(sources) == 0 {
+		t.Fatalf("the sources are %q, %v", sources, err)
+	}
+	for _, source := range sources {
+		text, err := os.ReadFile(source)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if found := silent.Find(text); found != nil {
+			t.Errorf("%s has %q: a test that does not check what it promises has to fail", source, found)
+		}
+	}
 	program, err := os.Executable()
 	if err != nil {
 		t.Fatal(err)
@@ -72,19 +92,17 @@ func overWaysToStop(t *testing.T, test func(t *testing.T, way wayToStop)) {
 // startOwn starts a server for this test alone.
 func startOwn(t *testing.T) *livetest.Server {
 	t.Helper()
-	own, err := livetest.Start(programFor(t), livetest.Standard)
-	if err != nil {
-		t.Fatal(err)
-	}
-	showLog(t, own)
-	t.Cleanup(own.Stop)
-	return own
+	return livetest.Own(t, livetest.Standard)
 }
 
 // ended waits for the end of a server that was stopped in this way.
 func ended(t *testing.T, own *livetest.Server, way wayToStop) {
 	t.Helper()
-	peer.Soon(t, "the end of the server", own.Exited())
+	select {
+	case <-own.Exited():
+	case <-time.After(livetest.Patience):
+		t.Fatalf("the server has not ended in %v", livetest.Patience)
+	}
 	if way.inOrder && !own.Log().Has("shutting down") {
 		t.Errorf("the server did not hear that it has to stop, and has ended with the code %d", own.ExitCode())
 	}
@@ -100,7 +118,7 @@ func startAgain(t *testing.T, own *livetest.Server, way wayToStop) {
 	if err := own.Run(); err != nil {
 		t.Fatal(err)
 	}
-	showLog(t, own)
+	livetest.ShowLog(t, own)
 }
 
 // openOwn opens a client of a server that may not be there any more when the client closes.

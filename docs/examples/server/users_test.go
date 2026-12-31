@@ -29,9 +29,10 @@ func numberOf(ctx context.Context, client *shamir.Client, name string) (uint64, 
 func Example_rights() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		address, pin := guide.Address(), guide.Pin()
+		password := "a long password of it"
 
 		// A user for the program that prints the reports.
-		_, err := client.Do(ctx, admin.CreateScramUserRequest("reports", "a long password of it").Confirm())
+		_, err := client.Do(ctx, admin.CreateScramUserRequest("reports", password).Confirm())
 		if err != nil {
 			return err
 		}
@@ -60,8 +61,7 @@ func Example_rights() {
 			}
 		}
 
-		reports, err := shamir.Open(ctx, address,
-			shamir.Password("reports", "a long password of it"), shamir.WithPin(pin))
+		reports, err := shamir.Open(ctx, address, shamir.Password("reports", password), shamir.WithPin(pin))
 		if err != nil {
 			return err
 		}
@@ -83,25 +83,23 @@ func Example_rights() {
 func Example_password() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		address, pin := guide.Address(), guide.Pin()
-		_, err := client.Do(ctx, admin.CreateScramUserRequest("clerk", "the first long password").Confirm())
+		former, next := "the first long password", "another long password"
+		_, err := client.Do(ctx, admin.CreateScramUserRequest("clerk", former).Confirm())
 		if err != nil {
 			return err
 		}
-		clerk, err := shamir.Open(ctx, address,
-			shamir.Password("clerk", "the first long password"), shamir.WithPin(pin))
+		clerk, err := shamir.Open(ctx, address, shamir.Password("clerk", former), shamir.WithPin(pin))
 		if err != nil {
 			return err
 		}
 		defer clerk.Close(ctx)
 
-		err = clerk.ChangePassword(ctx, "the first long password", "another long password", shamir.KeepActiveKeys)
-		if err != nil {
+		if err = clerk.ChangePassword(ctx, former, next, shamir.KeepActiveKeys); err != nil {
 			return err
 		}
 		// This client goes on. Every other program of the account needs the new password.
 		fmt.Println("still here:", clerk.Ping(ctx) == nil)
-		_, err = shamir.Open(ctx, address,
-			shamir.Password("clerk", "the first long password"), shamir.WithPin(pin))
+		_, err = shamir.Open(ctx, address, shamir.Password("clerk", former), shamir.WithPin(pin))
 		fmt.Println("the old one is refused:", errors.Is(err, shamir.ErrLoginRefused))
 		return nil
 	})

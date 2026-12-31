@@ -47,7 +47,15 @@ an index answers.
 ## One page after the other: a list for people
 
 A cursor lives for minutes, a person who turns pages takes longer. `After` goes on behind a
-record by its values of `OrderBy`, and needs nothing on the server between two pages:
+record by its value of `OrderBy`, and needs nothing on the server between two pages. The server
+finds the place in a sorted index of that field, and reads no more than the page:
+
+```go
+_, err := client.Run(ctx, db, ddl.CreateIndex("orders", "by_total", ddl.Sorted(query.Field("total"))))
+if err != nil {
+	return err
+}
+```
 
 ```go
 // page gives the two orders behind the last one of the page before, the most expensive first.
@@ -89,8 +97,47 @@ for {
 ```
 
 `AfterID` keeps records with the same total from being lost or shown twice. In a web page the
-value and the id of the last record stand in the link to the next page. `Offset` works too, but
-the server reads all that it leaves out.
+value and the id of the last record stand in the link to the next page.
+
+Outside of a transaction `After` works only like this, and everything else is refused with
+`ErrValidation`:
+
+- `OrderBy` has one field, and the table has a `ddl.Sorted` index of it that is ready;
+- the query has a `Limit`;
+- it has no `Where` and no `CountTotal`, and never `Distinct`, `GroupBy`, sums or counts.
+
+In a transaction, which a batch with `Transactional` is too, it needs no index, and may have a
+`Where` and several fields in `OrderBy`, with a value for each of them in `After`:
+
+```go
+paid := query.From("orders").Where(query.Field("state").Eq("paid")).
+	OrderBy(query.Field("total").Desc()).Limit(1)
+first, err := client.Run(ctx, db, paid)
+if err != nil {
+	return err
+}
+for _, last := range first.Rows {
+	results, err := client.Execute(ctx, db, query.NewBatch().Transactional().
+		Add("next", paid.After(last.Fields["total"]).AfterID(last.ID)))
+	if err != nil {
+		return err
+	}
+	for _, next := range results.Get("next").Rows {
+		fmt.Println("after the order", last.Fields["number"], "comes", next.Fields["number"])
+	}
+}
+```
+
+```text
+after the order 4 comes 2
+```
+
+But then the server reads and sorts the whole table for every page. `Offset` works everywhere, and
+costs all that it leaves out.
+
+A list with a condition does without `After` when its order is that of a unique field, such as
+the number: `Where(query.Field("number").Gt(last))` stands beside the condition then, and an
+index can answer both.
 
 ## Write many records
 

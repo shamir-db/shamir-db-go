@@ -48,12 +48,21 @@ which `shamir.TxIsolation` chooses:
 | Isolation | The transaction | When another one was faster |
 |---|---|---|
 | `query.Snapshot`, the default | sees one moment | the last writer wins: a value that was calculated from an old one overwrites the change of the other |
-| `query.Serializable` | the same | the commit fails, when a record that it has read was changed |
+| `query.Serializable` | the same | the commit fails, when a record that it has read was changed, or when another transaction of this kind has written where it has looked |
 | `query.Pessimistic` | locks the records that it touches | others of its kind wait; the commit fails, when anybody else has changed what it writes |
 
 So whatever writes a value that it has calculated from one that it has read takes
-`query.Serializable`. New records are the exception: one that another transaction adds to the
-range that was read is not noticed.
+`query.Serializable`. Two things belong to it:
+
+- **Where a transaction has looked** is the range of its condition only when a `ddl.Sorted` index
+  has the field, and the condition compares it with a value: `Eq`, `Gt`, `Lt`, `Between` and
+  their like, also several of them together. Otherwise it is the whole table. Then any two
+  transactions of this kind that write into the table are in each other's way, whichever records
+  they are about. So make such an index for the fields of the conditions.
+- **New records** are noticed only when a `query.Serializable` transaction has added them. One of
+  another kind and a request outside of a transaction do not count, unless they change a record
+  that was read. So a rule about many records, such as one booking for an hour, holds only when
+  everything that writes there is of this kind; or a unique index keeps it, which is simpler.
 
 A conflict is no mistake. The way on is to do all of it again, with the new values, and
 `shamir.TxRepeats` says how often:
@@ -93,8 +102,9 @@ tries: 2 total: 105
 ```
 
 Without `shamir.TxRepeats` nothing is repeated, and the error is `ErrTransactionConflict` with
-`Error.Restart` set. The function may run several times, so it does nothing that can not be done
-twice, such as sending a mail: that belongs behind the commit.
+`Error.Restart` set. On a busy table five times can be too few, and the error is the same then.
+The function may run several times, so it does nothing that can not be done twice, such as
+sending a mail: that belongs behind the commit.
 
 ## Without a transaction: only what I have seen
 
@@ -106,20 +116,35 @@ seen, err := client.Run(ctx, db, query.From("orders").Where(first).WithVersion()
 if err != nil {
 	return err
 }
+if len(seen.Versions) != 1 {
+	return errors.New("there is no such order")
+}
 version := seen.Versions[0]
 change := func(total int) error {
-	_, err := client.Run(ctx, db,
-		query.Update("orders", map[string]any{"total": total}, first).ExpectedVersion(version))
-	return err
+	changed, err := client.Run(ctx, db, query.Update("orders", map[string]any{"total": total}, first).
+		ExpectedVersion(version).Returning(query.ReturnAll, query.Field("number")))
+	if err != nil {
+		return err
+	}
+	if len(changed.Rows) == 0 {
+		return errors.New("somebody has removed the order")
+	}
+	return nil
 }
 fmt.Println("the first change:", change(31))
 fmt.Println("the second one is refused:", errors.Is(change(32), shamir.ErrVersionConflict))
+// ...
+fmt.Println("after its end:", change(33))
 ```
 
 ```text
 the first change: <nil>
 the second one is refused: true
+after its end: somebody has removed the order
 ```
+
+An update that finds no record is no error, with a version neither. So the function asks for the
+records that it has found: without that the change of a removed order would be lost in silence.
 
 This is also the way for a person who edits a record for minutes, because the version may wait
 as long as it likes. A transaction may not: the server ends it after 30 seconds without a
@@ -162,14 +187,18 @@ fmt.Println(len(after.Rows), "orders after the rollback")
 
 ## What to know
 
+- A read in a transaction uses no index: `query.Snapshot` and `query.Serializable` look at every
+  record of the table, and so does a batch with `Transactional`. Only what `Update` and `Delete`
+  work on is found by an index. So read from a large table before the transaction what need not
+  be of the same moment.
 - A client has one transaction at a time. Another `Client.Begin` waits until it has ended, so
   never begin one inside of another. For transactions side by side open several clients, see
   [One client for many goroutines](../program/goroutines.md#transactions-side-by-side).
 - A transaction lives on its connection. When that breaks, every call of the transaction says
   so, and nothing of it is in effect.
 - When the answer to a commit is lost, nobody knows whether it is in effect. The error has
-  `OutcomeUnknown`, and the client does not repeat it. A record that only this transaction
-  writes, with a key that you have made before, tells: see
+  `OutcomeUnknown`, and the client does not repeat it. Let the transaction write a record with a
+  key that you have made before: then it can be done again without harm, see
   [When nobody knows](../program/errors.md#when-nobody-knows).
 - The operations of the packages `ddl` and `admin` take effect at once and are not undone.
   Stored functions can not be called in a transaction.

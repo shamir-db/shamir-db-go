@@ -57,9 +57,14 @@ for _, order := range orders {
 | `query.Result("user").First().Field(field)` | one field of the first record |
 | `query.Result("user").Count()` | the number of records |
 
-The server runs an operation after those that it refers to. Where the order matters and nothing
-is referred to, `query.DependsOn("adults")` stands behind the operation in `Add`. The record id
-is `query.Identity()` in the place of a field.
+The server runs one operation after the other, each after those that it refers to. Nobody promises
+another order: where it matters and nothing is referred to, `query.DependsOn("adults")` stands
+behind the operation in `Add`. The record id is `query.Identity()` in the place of a field.
+
+In one thing this is not a `JOIN`: each of the two reads sees what is there at its own moment, so
+what somebody writes between them can be in the second one and not in the first. With
+`Transactional`, the next section, both see the same moment, but use
+[no index](transactions.md#what-to-know).
 
 ## All or nothing
 

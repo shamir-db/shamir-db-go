@@ -318,7 +318,8 @@ func (op PurgeHistoryOp) Confirm() PurgeHistoryOp {
 type ChangesSinceOp struct{ operation }
 
 // ChangesSince gives what was committed in a repository after this version, as far as its
-// journal goes back; 0 is the beginning. The reply says when a part is missing.
+// journal goes back; 0 is the beginning. The reply says when a part is missing. It is for a
+// superuser.
 func ChangesSince(version uint64) ChangesSinceOp {
 	made := draft.Operation("ddl.ChangesSinceOp", "ChangesSince", "changes_since", "repo", "limit", "incarnations")
 	return ChangesSinceOp{operation{made.Set("changes_since", version).Set("repo", mainRepo)}}

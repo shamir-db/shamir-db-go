@@ -38,6 +38,7 @@ const (
 
 	faultUniqueViolation = 7
 	faultInternal        = 10
+	faultExportNotFound  = 45
 )
 
 // often is a pause that a test need not wait for.
@@ -290,6 +291,8 @@ func TestWaitExport(t *testing.T) {
 		"failed":    {export("ex-1", failed, 6, io), shamir.ErrJobFailed, "io"},
 		"cancelled": {export("ex-1", cancelled), shamir.ErrJobFailed, "cancelled"},
 		"another":   {export("ex-2", exporting), shamir.ErrNotFound, `"ex-1"`},
+		// The client has logged in again meanwhile.
+		"none": {peer.Refusal(faultExportNotFound), shamir.ErrNotFound, "session"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			client, _ := startWithKey(t, only(opExportStatus, scripted(export("ex-1", waitsForGate), export("ex-1", exporting), test.last)))
@@ -299,7 +302,7 @@ func TestWaitExport(t *testing.T) {
 				if err != nil || got.Artifact != "export-1" {
 					t.Errorf("the export is %+v, %v", got, err)
 				}
-			case !errors.Is(err, test.code) || !strings.Contains(err.Error(), test.says) || got == nil:
+			case !errors.Is(err, test.code) || !strings.Contains(err.Error(), test.says) || (got == nil) != (name == "none"):
 				t.Errorf("got %+v, %v, want %s that says %s", got, err, test.code, test.says)
 			}
 		})

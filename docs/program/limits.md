@@ -24,11 +24,10 @@ a migration, gets none.
 ## The limits of a client
 
 ```go
-robot, err := shamir.Open(ctx, address, shamir.Password("robot", "a long password for it"),
-	shamir.WithPin(pin),
+robot, err := shamir.Open(ctx, address, shamir.Password("robot", password), shamir.WithPin(pin),
 	shamir.WithLimits(shamir.Limits{
 		Request: 5 * time.Second, // when the context has no deadline
-		Retries: 3,               // of what certainly did not run and can succeed later
+		Retries: 5,               // of what certainly did not run and can succeed later
 	}))
 if err != nil {
 	return err
@@ -43,15 +42,18 @@ the server answers: true
 
 | Field of `shamir.Limits` | Bounds | Without it |
 |---|---|---|
-| `Connect`, `Login` | the opening of a connection, and the whole way to a session | 10 and 30 seconds |
+| `Connect` | the opening of a connection | 10 seconds |
+| `Login` | the whole way to a session | 30 seconds |
 | `Request` | a request whose context has no deadline | 35 seconds |
 | `Write` | the writing of one request | 30 seconds |
-| `Quiet`, `Answer` | how long the server may say nothing before it is asked for a sign of life, and how long that may take | 1 minute and 20 seconds |
-| `Requests` | the requests at work at once | 32, one of them for the client itself |
-| `Retries` | the repetitions of what certainly did not run | none |
+| `Quiet` | how long the server may say nothing before it is asked for a sign of life | a minute |
+| `Answer` | how long that sign may take | 20 seconds |
+| `Requests` | the requests at work at once, one of them for the client itself | 32 |
+| `Retries` | the repetitions of what certainly did not run | 0 |
 
-When a connection is lost, the client tries for about two minutes to open another one, as long as
-a context lets it. A program that would rather fail fast gives its calls short deadlines.
+The same holds while the server is away: a request ends with its context, or after 35 seconds,
+see [When the connection breaks](goroutines.md#when-the-connection-breaks). A program that would
+rather fail fast gives its calls short deadlines.
 
 ## The limits of a batch
 
@@ -99,4 +101,10 @@ that the answer is too large shows only after the commit, so its outcome is unkn
 | age of a session, after which the client logs in again | 8 hours |
 | one request or one answer | 16 MiB |
 
-What is larger than an answer is read by a [cursor](../data/large-tables.md).
+What is larger than an answer is read by a [cursor](../data/large-tables.md), and
+[many requests at once](goroutines.md#many-at-once) need some care.
+
+The login of a 17th session ends the one that has asked for nothing for the longest time, when
+that is a minute or more: mostly one whose program has gone without `Client.Close`. A client that
+lives asks for a sign of life every minute. So with 16 of them at work the login is mostly
+refused, and with `ErrLoginRefused`, as for a wrong password.

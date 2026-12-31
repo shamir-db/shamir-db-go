@@ -294,6 +294,12 @@ func (q Query) Page(number, size uint64) Query {
 
 // After goes on behind a row: the key holds its values of OrderBy, one for each of them.
 // Rows with an equal key are lost without AfterID. Limit says how many rows follow.
+//
+// Outside of a transaction the server does this only by a sorted index: OrderBy has one field, the
+// table has a ready ddl.Sorted index of it, and the query has a Limit and neither Where nor
+// CountTotal. In a query.Snapshot or query.Serializable transaction, a batch with Transactional
+// too, it needs none of this, and reads the whole table for each page. Distinct, GroupBy,
+// aggregates and History go with it nowhere. What does not fit is refused as `validation`.
 func (q Query) After(key ...any) Query {
 	part := form.Value(key, form.Data)
 	if len(key) == 0 {

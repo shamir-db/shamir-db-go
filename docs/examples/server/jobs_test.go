@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"testing"
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
@@ -41,9 +42,12 @@ func Example_backup() {
 	// the backup is complete
 }
 
+// It runs before the examples of the other files: a migration or a group on the server, in
+// whatever database, ends every export.
 func Example_export() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
-		started, err := shamir.Fetch[receipt.ExportStarted](ctx, client, db, admin.StartExport(admin.WholeDatabase(db)))
+		orders := admin.OneTable(db, "main", "orders")
+		started, err := shamir.Fetch[receipt.ExportStarted](ctx, client, db, admin.StartExport(orders))
 		if err != nil {
 			return err
 		}
@@ -56,6 +60,23 @@ func Example_export() {
 	})
 	// Output:
 	// done true
+}
+
+// The page says why the whole shop can not be exported: it has an index.
+func TestExportOfTheWholeShop(t *testing.T) {
+	if err := guide.Do(func(ctx context.Context, client *shamir.Client, db string) error {
+		started, err := shamir.Fetch[receipt.ExportStarted](ctx, client, db, admin.StartExport(admin.WholeDatabase(db)))
+		if err != nil {
+			return err
+		}
+		export, err := client.WaitExport(ctx, db, started.ID, shamir.WaitEvery(10*time.Millisecond))
+		if !errors.Is(err, shamir.ErrJobFailed) || export == nil || export.Failure != "unsupported_content" {
+			t.Errorf("the export is %+v, %v", export, err)
+		}
+		return nil
+	}); err != nil {
+		t.Error(err)
+	}
 }
 
 // createIndex makes an index and waits for it, also when the answer is lost on the way.
@@ -83,6 +104,7 @@ func Example_lostAnswer() {
 func Example_wait() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		isOpen := query.Field("state").Eq("open")
+
 		if _, err := client.Run(ctx, db, query.Update("orders", map[string]any{"state": "paid"}, isOpen)); err != nil {
 			return err
 		}

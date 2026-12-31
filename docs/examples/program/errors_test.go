@@ -40,7 +40,7 @@ func advice(err error) string {
 	case failure.Outcome == shamir.Applied:
 		return "go on: it is in effect, and only something after it has failed"
 	case failure.Outcome == shamir.OutcomeUnknown:
-		return "look what is in effect, and send only what is missing"
+		return "what is there is in effect, and what is missing may still come"
 	case failure.Retryable:
 		return "send the same again"
 	default:
@@ -63,8 +63,11 @@ func Example_outcome() {
 }
 
 // place stores an order once, however often it is called with the same key. The caller has made
-// the key before the first call, and the table has a unique index on the field `key`.
+// the key before the first call, and the table has a unique index on the field `key`. It gives up
+// after a minute; then the caller may call it again.
 func place(ctx context.Context, client *shamir.Client, db, key string, total int) (value.RecordID, error) {
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
 	insert := query.Insert("purchases", map[string]any{"key": key, "total": total}).
 		OnConflictSelect(query.Field("key"))
 	for {

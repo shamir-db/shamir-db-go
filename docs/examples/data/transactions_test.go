@@ -117,17 +117,32 @@ func Example_version() {
 		if err != nil {
 			return err
 		}
+		if len(seen.Versions) != 1 {
+			return errors.New("there is no such order")
+		}
 		version := seen.Versions[0]
 		change := func(total int) error {
-			_, err := client.Run(ctx, db,
-				query.Update("orders", map[string]any{"total": total}, first).ExpectedVersion(version))
-			return err
+			changed, err := client.Run(ctx, db, query.Update("orders", map[string]any{"total": total}, first).
+				ExpectedVersion(version).Returning(query.ReturnAll, query.Field("number")))
+			if err != nil {
+				return err
+			}
+			if len(changed.Rows) == 0 {
+				return errors.New("somebody has removed the order")
+			}
+			return nil
 		}
 		fmt.Println("the first change:", change(31))
 		fmt.Println("the second one is refused:", errors.Is(change(32), shamir.ErrVersionConflict))
+
+		if _, err := client.Run(ctx, db, query.Delete("orders", first)); err != nil {
+			return err
+		}
+		fmt.Println("after its end:", change(33))
 		return nil
 	})
 	// Output:
 	// the first change: <nil>
 	// the second one is refused: true
+	// after its end: somebody has removed the order
 }

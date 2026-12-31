@@ -32,7 +32,8 @@
 //
 //	NotApplied      nothing: send it again if Retryable, else correct what the code names
 //	Applied         everything: go on, and do not send it again
-//	OutcomeUnknown  read what the request was to change, and send only what is missing
+//	OutcomeUnknown  what is there is in effect, and what is missing may still come: send again
+//	                only what does no harm twice
 //
 // The client sends a request a second time only when it certainly has not run: by itself
 // when the field names it was written with were out of date, and otherwise only when

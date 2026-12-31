@@ -20,7 +20,10 @@ func (s Shop) Orders(w http.ResponseWriter, r *http.Request) {
 		Where(query.Field("user").Eq(user)).
 		OrderBy(query.Field("number").Asc()))
 	switch {
-	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy):
+	case r.Context().Err() != nil:
+		return // The visitor has gone.
+	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy),
+		errors.Is(err, shamir.ErrRateLimited), errors.Is(err, shamir.ErrCanceled):
 		http.Error(w, "please try again later", http.StatusServiceUnavailable)
 		return
 	case err != nil:
@@ -70,9 +73,17 @@ fmt.Println(len(notes.Rows), "notes")
 10 notes
 ```
 
-31 requests are at work at the same time, and further ones wait for their turn; so a program
-starts as many goroutines as it likes. Many small writes are faster as one `query.Insert` with
-many records than as many requests.
+31 requests are at work at the same time, and further ones wait here for their turn. So many
+goroutines do no harm by their number, but by their speed: the server takes 500 requests of a
+session in a second, a client is one session, and what is more is refused with
+`ErrRateLimited`. Nothing of a refused request has run, but the client does not send it again by
+itself. A program that can come so far has these ways:
+
+- One request with much in it: `query.Insert` takes many records at once, and a batch many
+  operations. That is faster too.
+- `Limits.Retries` lets the client send such a request again after a short pause: 5 is a good
+  number.
+- Several clients, each with 500 requests in a second. A user may have 16.
 
 ## When the connection breaks
 
@@ -80,8 +91,12 @@ The client opens another one by itself when the next request needs it, and goes 
 session or logs in again. Requests that were at work get an error that says what is known about
 them: [Errors and outcomes](errors.md). Transactions, cursors and subscriptions end.
 
-The opening of another connection takes as long as the context lets it, two minutes at most. For
-a load balancer that asks whether the program can work, a short deadline is right:
+A request waits for the connection as long as its context lets it, and 35 seconds when that has
+no deadline. Then its error is `ErrCanceled`, and the client goes on trying for the next one. When
+it has tried in vain for about two minutes, all who wait get `ErrConnection`, and the next request
+begins anew. So a program that lives longer than an outage of its server only has to ask again.
+
+For a load balancer that asks whether the program can work, a short deadline is right:
 
 ```go
 // Ready answers GET /ready, by which a load balancer asks whether the program can work.
@@ -94,25 +109,43 @@ func (s Shop) Ready(w http.ResponseWriter, r *http.Request) {
 }
 ```
 
+## When the login is refused
+
+The client logs in again after a loss, and when a session has come to its end, which is after 8
+hours. When somebody has changed the password meanwhile, the server refuses that with
+`ErrLoginRefused`. The server counts wrong passwords and locks the account, so the client does not
+send the same one again: from then on every call fails, until `Client.SetCredentials` gives it
+another one. A program that is to outlast that reads its password anew where it is kept, sets it,
+and goes on; or it ends, and what has started it does so again.
+
+When the connection breaks just while the password is on its way, nobody knows whether it was
+right. Then the client waits six minutes before it sends it once more, `Error.NotBefore` has the
+moment, and `Client.SetCredentials` with the same password ends the wait. Without TLS and over a
+local address a broken connection looks like a refusal, so there it always needs that call.
+
+With [a login key](../server/users.md#a-login-key-in-the-place-of-a-password) nothing of this
+happens: nobody counts it, it does not change with the password, and the client simply logs in
+again. That is the best reason to make one for a program that runs for months.
+
 ## Transactions side by side
 
 A session has one open transaction, and a client is one session. A second `shamir.Transact` of
 the same client waits for the end of the first one. That is enough where transactions are short.
 Where many of them have to run at the same time, open a few more clients at the start and give
-each transaction one that is free; a buffered channel of clients does that. A user may have 16
-sessions.
+each transaction one that is free; a buffered channel of clients does that.
 
 A single operation and a batch with `Transactional` need none of this: any number of them run at
 once in one client.
 
 ## The end of the program
 
-`Client.Close` logs out. Without it the server keeps the session until it runs out, and a user has
-room for 16 only. So a program that is told to stop finishes what is at work and closes the client
-last:
+`Client.Close` logs out. Without it the server keeps the session, and a user has
+[room for 16 only](limits.md#the-limits-of-a-server). So a program that is told to stop finishes
+what is at work and closes the client last:
 
 ```go
-// serve answers requests until ctx ends. Then it finishes those at work, and logs out.
+// serve answers requests until ctx ends or it can not go on. Then it finishes those at work,
+// and logs out.
 func serve(ctx context.Context, listener net.Listener, shop Shop) error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /orders", shop.Orders)
@@ -120,14 +153,14 @@ func serve(ctx context.Context, listener net.Listener, shop Shop) error {
 	server := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
 	failed := make(chan error, 1)
 	go func() { failed <- server.Serve(listener) }()
+	var err error
 	select {
-	case err := <-failed:
-		return err
+	case err = <-failed:
 	case <-ctx.Done():
 	}
 	end, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	return errors.Join(server.Shutdown(end), shop.client.Close(end))
+	return errors.Join(err, server.Shutdown(end), shop.client.Close(end))
 }
 ```
 
@@ -138,6 +171,3 @@ system stops the program. After a request to `/ready` and such an end:
 200 OK
 the end: <nil>
 ```
-
-A program that runs for months keeps no password: [a login key](../server/users.md#a-login-key-in-the-place-of-a-password)
-is made for it.

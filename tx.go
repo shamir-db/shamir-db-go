@@ -397,10 +397,11 @@ func (tx *Tx) batch(batch query.Batch) (*named.Request, error) {
 //
 // An error says with its Outcome what is in effect. After a conflict with another transaction
 // it has Restart. A commit without an answer is OutcomeUnknown, and the client never sends it
-// again. The server cannot be asked for it directly, but its journal helps: when a Commit of
-// Client.ChangesSince from SnapshotVersion on has the ID of this transaction, it is in effect.
-// That it is missing there proves nothing yet, and after a restart of the server the numbers
-// may begin anew.
+// again. The server cannot be asked for it directly. A record that only this transaction writes
+// tells it when it is there, and so does the journal, to a superuser: a Commit of
+// Client.ChangesSince from SnapshotVersion on that has the ID of this transaction. That it is
+// missing proves nothing yet, because the server may still be at work, and after a restart of the
+// server the numbers may begin anew.
 func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 	lowered, err := built("tx_commit", func(o *form.Object) {
 		o.Version()

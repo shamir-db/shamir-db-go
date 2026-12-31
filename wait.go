@@ -183,12 +183,16 @@ func (c *Client) WaitBackup(ctx context.Context, db, id string, options ...WaitO
 // receipt.ExportStarted, and db the database of the export. The Artifact of the result is the
 // name of the file.
 //
-// One that has failed or was cancelled is ErrJobFailed, and Export.Failure says why. The server
-// cancels an export whose connection breaks.
+// One that has failed or was cancelled is ErrJobFailed, and Export.Failure says why:
+// "unsupported_content" is something that the server can not export, see admin.StartExport. The
+// server cancels an export whose connection breaks, and shows it to no other session: there the
+// error is ErrNotFound.
 func (c *Client) WaitExport(ctx context.Context, db, id string, options ...WaitOption) (*receipt.Export, error) {
 	return Wait(ctx, func(ctx context.Context) (*receipt.Export, bool, error) {
 		export, err := Fetch[receipt.Export](ctx, c, db, admin.ExportStatus())
 		switch {
+		case errors.Is(err, Code("online_export_not_found")):
+			return nil, true, lostTrack("this session has no export of the database %q: %q belongs to another one, or the server was started again", db, id)
 		case err != nil:
 			return nil, false, err
 		case export.ID != id:

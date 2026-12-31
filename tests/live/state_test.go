@@ -160,6 +160,68 @@ func TestConflictOfTwoClients(t *testing.T) {
 	}
 }
 
+// A serializable transaction hears of new records where it has looked, but only of those that
+// another one of its kind adds. Where it has looked is the range of its condition when a sorted
+// index has the field, and the whole table otherwise.
+func TestNewRecordsWhereATransactionHasLooked(t *testing.T) {
+	client, other := openAdmin(t), openAdmin(t)
+	age := query.Field("age")
+	inTransaction := func(isolation query.Isolation) func(db string, op query.Operation) error {
+		return func(db string, op query.Operation) error {
+			_, err := shamir.Transact(patient(t), other, db, func(ctx context.Context, tx *shamir.Tx) error {
+				_, err := tx.Run(ctx, op)
+				return err
+			}, shamir.TxIsolation(isolation))
+			return err
+		}
+	}
+	alone := func(db string, op query.Operation) error {
+		_, err := other.Run(patient(t), db, op)
+		return err
+	}
+	for _, c := range []struct {
+		name      string
+		isSorted  bool
+		add       func(db string, op query.Operation) error
+		age       int
+		conflicts bool
+	}{
+		{"in the range of the index", true, inTransaction(query.Serializable), 40, true},
+		{"beside the range of the index", true, inTransaction(query.Serializable), 10, false},
+		{"somewhere in the table", false, inTransaction(query.Serializable), 10, true},
+		{"by a snapshot transaction", true, inTransaction(query.Snapshot), 40, false},
+		{"by a request alone", true, alone, 40, false},
+		{"by a request alone, without an index", false, alone, 40, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			db := newDatabase(t, client, "people", "log")
+			mustRun(t, client, db, query.Insert("people", map[string]any{"age": 12}))
+			if c.isSorted {
+				mustRun(t, client, db, ddl.CreateIndex("people", "by_age", ddl.Sorted(age)))
+			}
+			tx, err := client.Begin(patient(t), db, shamir.TxIsolation(query.Serializable))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback(context.Background())
+			if _, err := tx.Run(patient(t), query.From("people").Where(age.Gte(18))); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.add(db, query.Insert("people", map[string]any{"age": c.age})); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tx.Run(patient(t), query.Insert("log", map[string]any{"adults": 0})); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = tx.Commit(patient(t)); c.conflicts {
+				wantRefusal(t, "the commit", err, shamir.ErrTransactionConflict, shamir.NotApplied)
+			} else if err != nil {
+				t.Errorf("the commit: %v", err)
+			}
+		})
+	}
+}
+
 func TestCursorOfManyRows(t *testing.T) {
 	client := openAdmin(t)
 	db := newDatabase(t, client, "numbers")

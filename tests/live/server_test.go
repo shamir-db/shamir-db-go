@@ -6,7 +6,6 @@ package live_test
 import (
 	"io"
 	"net"
-	"os"
 	"sync"
 	"testing"
 
@@ -23,55 +22,12 @@ const (
 	patience = livetest.Patience
 )
 
-var started struct {
-	once   sync.Once
-	server *livetest.Server
-	err    error
-}
+func TestMain(m *testing.M) { livetest.Main(m) }
 
-func TestMain(m *testing.M) {
-	livetest.Helper()
-	code := m.Run()
-	if started.server != nil {
-		started.server.Stop()
-	}
-	os.Exit(code)
-}
-
-// programFor is the server program, or the end of a test that has none.
-func programFor(t *testing.T) string {
-	t.Helper()
-	program, err := livetest.Program()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if program == "" {
-		t.Skipf("no live test: %s", livetest.Missing)
-	}
-	return program
-}
-
-// theServer is the server of all tests, which the first test that needs it starts. When a
-// test fails, the end of the server's log is shown with it.
+// theServer is the server of all tests that do not stop it.
 func theServer(t *testing.T) *livetest.Server {
 	t.Helper()
-	program := programFor(t)
-	started.once.Do(func() { started.server, started.err = livetest.Start(program, livetest.Standard) })
-	if started.err != nil {
-		t.Fatal(started.err)
-	}
-	showLog(t, started.server)
-	return started.server
-}
-
-// showLog shows the end of the present log when the test fails.
-func showLog(t *testing.T, s *livetest.Server) {
-	log := s.Log()
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("the log of the server:\n%s", log.Tail())
-		}
-	})
+	return livetest.Shared(t, livetest.Standard)
 }
 
 // relay passes bytes to the server and back until it is cut.

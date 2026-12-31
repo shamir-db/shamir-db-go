@@ -2,6 +2,7 @@
 package examples_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/doc"
 	"go/parser"
@@ -9,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strings"
@@ -26,6 +28,7 @@ const firstSteps = "first-steps.md"
 type source struct {
 	path     string
 	lines    []string
+	declared map[string]declaration
 	examples []example
 }
 
@@ -138,29 +141,30 @@ func sources(t *testing.T) (all []source) {
 		for _, one := range doc.Examples(file) {
 			runs["Example"+one.Name] = one
 		}
-		declared := declarations(files, file)
-		for name := range declared {
-			if !strings.HasPrefix(name, "Example") {
-				continue
-			}
+		s.declared = declarations(files, file)
+		for name := range s.declared {
 			run := runs[name]
-			if run == nil || run.Output == "" {
+			switch {
+			case !strings.HasPrefix(name, "Example"):
+			case !strings.HasSuffix(path, "_test.go"):
+				t.Errorf("%s: %s is in no file of tests, so nothing runs it", path, name)
+			case run == nil || run.Output == "":
 				t.Errorf("%s: %s has no output to compare, so nothing runs it", path, name)
-				continue
+			default:
+				s.examples = append(s.examples, example{
+					name: name, of: with(name, s.declared), output: linesOf(run.Output), unordered: run.Unordered,
+				})
 			}
-			s.examples = append(s.examples, example{
-				name: name, of: with(name, declared), output: linesOf(run.Output), unordered: run.Unordered,
-			})
 		}
 		all = append(all, s)
 	}
 	return all
 }
 
-// find gives the line of a source, counted from 1, where a part of a block begins, or 0. The
-// source may be indented further.
-func (s source) find(part []string) int {
-	for i := range len(s.lines) - len(part) + 1 {
+// find looks for a part of a block in some lines of the source, which may be indented further. It
+// gives the line at which the part begins, counted from 1 like the others, or 0.
+func (s source) find(part []string, from, to int) int {
+	for i := from - 1; i+len(part) <= to; i++ {
 		indent, isFirst := strings.CutSuffix(s.lines[i], part[0])
 		if !isFirst || strings.Trim(indent, "\t") != "" {
 			continue
@@ -268,25 +272,51 @@ func TestPages(t *testing.T) {
 	}
 }
 
-// has reports whether all parts of a block are in the source, and gives the examples that have
-// them. A whole program is shown whole.
+// has reports whether a block is in the source, and gives the examples that have it. A whole
+// program is shown whole. The parts of a block that leaves lines out are those of one function,
+// in their order.
 func (s source) has(block string) (examples []*example, isHere bool) {
 	if strings.HasPrefix(block, "package ") {
 		return nil, slices.Equal(linesOf(block), s.lines)
 	}
-	for _, part := range parts(block) {
-		line := s.find(part)
-		if line == 0 {
-			return nil, false
-		}
-		for i := range s.examples {
-			e := &s.examples[i]
-			if slices.ContainsFunc(e.of, func(d declaration) bool { return d.first <= line && line <= d.last }) {
-				examples = append(examples, e)
+	all := parts(block)
+	line := 0
+	if len(all) == 1 {
+		line = s.find(all[0], 1, len(s.lines))
+	} else {
+		for _, d := range s.declared {
+			if first := s.inOrder(all, d); first > 0 && (line == 0 || first < line) {
+				line = first
 			}
 		}
 	}
+	if line == 0 {
+		return nil, false
+	}
+	for i := range s.examples {
+		e := &s.examples[i]
+		if slices.ContainsFunc(e.of, func(d declaration) bool { return d.first <= line && line <= d.last }) {
+			examples = append(examples, e)
+		}
+	}
 	return examples, true
+}
+
+// inOrder gives the line of the first part when all of them stand in the declaration, one
+// behind the other, and 0 otherwise.
+func (s source) inOrder(all [][]string, in declaration) (first int) {
+	from := in.first
+	for i, part := range all {
+		line := s.find(part, from, in.last)
+		if line == 0 {
+			return 0
+		}
+		if i == 0 {
+			first = line
+		}
+		from = line + len(part)
+	}
+	return first
 }
 
 // prints reports whether these lines are the output of the example.
@@ -301,7 +331,7 @@ var (
 	link    = regexp.MustCompile(`\]\(([^)\s]+)\)`)
 	heading = regexp.MustCompile(`(?m)^#+ (.+)$`)
 	code    = regexp.MustCompile("`([^`\n]+)`")
-	dropped = regexp.MustCompile("[^\\p{L}\\p{N} _-]")
+	dropped = regexp.MustCompile(`[^\p{L}\p{N} _-]`)
 )
 
 // pages are those of the guide, and the one that leads to it.
@@ -424,26 +454,108 @@ func receiver(function *ast.FuncDecl) string {
 	return ""
 }
 
+// word is a name without a package: a step of a builder, a field, or a code of the server.
+var word = regexp.MustCompile(`^([A-Z]\w*|[a-z0-9]+_\w+)$`)
+
+// others are words of the guide that are no names of the client: those of SQL, of the first steps
+// and of the examples.
+var others = strings.Fields("SELECT INSERT UPDATE DELETE JOIN CHECK REFERENCES PIN kdf_defaults Coloured Order by_email")
+
 // Every name of the client that the text of the guide has is one: `query.Field`, or `Client.Run`
-// and `ErrNotFound` for what belongs to the package shamir.
+// and `ErrNotFound` for what belongs to the package shamir. A name alone, such as `OrderBy`, is a
+// member of one of the packages, and `out_of_range` is a code of the server.
 func TestNames(t *testing.T) {
-	known := map[string]map[string]bool{}
+	known, members := map[string]map[string]bool{}, map[string]bool{}
 	for _, name := range packages {
 		known[name] = names(t, name)
+		for one := range known[name] {
+			members[one[strings.LastIndex(one, ".")+1:]] = true
+		}
+	}
+	// They have the codes with which a request is refused, those before that, and those of a job.
+	var codes string
+	for _, path := range []string{"internal/ids/naming/words.go", "internal/transport/link/link.go",
+		"testdata/contract/docs/guide-docs/client-server-protocol-spec/wire-dictionary.json"} {
+		text, err := os.ReadFile(filepath.Join(root, path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		codes += string(text)
+	}
+	unused := map[string]bool{}
+	for _, name := range others {
+		unused[name] = true
 	}
 	for _, page := range pages(t) {
 		for i, line := range linesOf(prose(t, page)) {
 			for _, found := range code.FindAllStringSubmatch(line, -1) {
 				name, _, _ := strings.Cut(found[1], "(")
 				from, member, isQualified := strings.Cut(name, ".")
+				delete(unused, name)
 				switch {
 				case strings.ContainsAny(name, " /\"*"):
 				case known[from] != nil && isQualified && !known[from][member]:
 					t.Errorf("%s:%d: there is no `%s`", page, i+1, name)
 				case known[from] == nil && (isQualified || strings.HasPrefix(name, "Err")) && ast.IsExported(from) && !known["shamir"][name]:
 					t.Errorf("%s:%d: the package shamir has no `%s`", page, i+1, name)
+				case word.MatchString(name) && !members[name] && !slices.Contains(others, name) && !strings.Contains(codes, `"`+name+`"`):
+					t.Errorf("%s:%d: no package has a member `%s`, and the server no such code", page, i+1, name)
 				}
 			}
 		}
+	}
+	for name := range unused {
+		t.Errorf("`%s` is not in the guide any more", name)
+	}
+}
+
+// The defaults of a client are those that the comments of its limits give.
+func TestDefaults(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), filepath.Join(root, "options.go"), nil, parser.ParseComments)
+	if err != nil {
+		t.Fatal(err)
+	}
+	comments := map[string]string{}
+	ast.Inspect(file, func(node ast.Node) bool {
+		if spec, isType := node.(*ast.TypeSpec); isType && spec.Name.Name == "Limits" {
+			for _, field := range spec.Type.(*ast.StructType).Fields.List {
+				for _, name := range field.Names {
+					comments["`"+name.Name+"`"] = strings.Join(strings.Fields(field.Doc.Text()), " ")
+				}
+			}
+		}
+		return true
+	})
+	rows, err := guide.Rows(filepath.Join("..", "program", "limits.md"), "The limits of a client")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if comment := comments[row[0]]; !strings.Contains(comment, row[2]+" by default") {
+			t.Errorf("the page says of %s %q, and its comment %q", row[0], row[2], comment)
+		}
+		delete(comments, row[0])
+	}
+	for name := range comments {
+		t.Errorf("the page does not have %s", name)
+	}
+}
+
+// The shop that the guide describes is the one of the examples.
+func TestShop(t *testing.T) {
+	rows, err := guide.Rows(filepath.Join("..", "README.md"), "The shop of the examples")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var users, orders []string
+	for _, user := range guide.Users {
+		users = append(users, fmt.Sprintf("%v, %v, %v", user["name"], user["age"], user["email"]))
+	}
+	for _, order := range guide.Orders {
+		orders = append(orders, fmt.Sprintf("%v of %v, %v, %v", order["number"], order["user"], order["total"], order["state"]))
+	}
+	want := [][]string{{"`users`", strings.Join(users, "; ")}, {"`orders`", strings.Join(orders, "; ")}, {"`products`, `notes`", "none"}}
+	if !reflect.DeepEqual(rows, want) {
+		t.Errorf("the page has %q, and the examples %q", rows, want)
 	}
 }
