@@ -67,6 +67,7 @@ func (k LoginKey) Format(state fmt.State, _ rune) {
 // else it refuses with ErrPermissionDenied: a program that has run for longer opens another
 // client for it. An account has 8 keys in use at most.
 //
+// Store the seed before the call: when the answer is lost, the server may have the key already.
 // To enroll a key twice does no more than once, so the call can be repeated when the error has
 // OutcomeUnknown, also when the key is the last one that the account may have.
 // admin.ListAuthKeysRequest and admin.RevokeAuthKeyRequest are for Client.Do.

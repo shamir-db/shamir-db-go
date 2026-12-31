@@ -21,7 +21,8 @@ type cursorSettings struct{ pageSize uint32 }
 const defaultPage = 500
 
 // PageSize is how many records the server sends at once, 500 by default. The server takes
-// 10,000 at most, and a page of large records may be too large before that.
+// 10,000 at most. A page has to fit into an answer, which holds 16 MiB: a larger one breaks the
+// connection.
 func PageSize(records uint32) CursorOption {
 	return func(s *cursorSettings) { s.pageSize = records }
 }
@@ -30,7 +31,12 @@ func PageSize(records uint32) CursorOption {
 // it was opened, whatever is written meanwhile.
 //
 // The server ends a cursor that asks for no page for a minute, and each one after 10 minutes,
-// and allows 16 at once. For it every page is as much work as the whole query.
+// and allows 16 at once.
+//
+// What a page costs it depends on the query. Without OrderBy, GroupBy, Distinct, CountTotal and
+// aggregates it goes on behind the last record. With OrderBy of one field that has a ddl.Sorted
+// index, and without Where, it reads only the page, until somebody writes what changes the index.
+// For every other cursor it reads the whole table for each page.
 type Cursor struct {
 	client *Client
 	// link is the one that has brought the last page.

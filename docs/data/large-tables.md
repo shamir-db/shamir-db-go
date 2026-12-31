@@ -36,13 +36,22 @@ all orders together: 145
   minutes. So do not wait for a person inside of the loop.
 - The query has neither `Limit` nor `Offset`: a cursor gives everything that matches.
 
-When the connection breaks for good, open another cursor and begin again. A program that has to
-go on where it was orders the records by a unique field, remembers the last one that it has
-finished with, and begins the next cursor with `Where(query.Field("number").Gt(last))`.
+What a page costs the server depends on the query:
 
-Every page is as much work for the server as the whole query. For a table of many millions of
-records take large pages, up to 10,000 records, or read parts of the table by a condition that
-an index answers.
+| The query of the cursor | For each page the server reads |
+|---|---|
+| has no `OrderBy`, `GroupBy`, `Distinct`, `CountTotal`, sums or counts, like the one above | what comes behind the last record, until the page is full |
+| has `OrderBy` with one field, a `ddl.Sorted` index of that field, and no `Where` | the page alone, until somebody writes what changes the index; then the whole table |
+| is any other | the whole table |
+
+So leave out the order where you do not need it. Where you do, large pages make fewer of them: up
+to 10,000 records. But a page has to fit into an answer, which holds 16 MiB, and a larger one
+breaks the connection: with records of 10 KiB take 1,000.
+
+When the connection breaks for good, open another cursor and begin again. A program that has to go
+on where it was takes no cursor, but the pages of the next section, by a unique field with a sorted
+index: each of them costs no more than itself, and the program remembers only the last record that
+it has finished with. But they are not all of the same moment.
 
 ## One page after the other: a list for people
 
@@ -138,8 +147,8 @@ But then the server reads and sorts the whole table for every page. `Offset` wor
 costs all that it leaves out.
 
 A list with a condition does without `After` when its order is that of a unique field, such as
-the number: `Where(query.Field("number").Gt(last))` stands beside the condition then, and an
-index can answer both.
+the number: `Where(query.Field("number").Gt(last))` stands beside the condition then. An index can
+find the records for both, but the server reads all of them for each page.
 
 ## Write many records
 

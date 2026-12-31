@@ -40,6 +40,8 @@ const (
 // use. Other programs need the new password. The client keeps a password only for its next
 // login: the new one unless it logs in with a key, and no longer the old one.
 //
+// Store the new password before the call, and keep the old one until the outcome is known.
+//
 // When the answer is lost, the client logs in with the new password to find out, and the
 // change is a success when that works. Where nobody knows, the error has OutcomeUnknown, and
 // the client keeps its credentials: if the change is in effect and they are the old password,

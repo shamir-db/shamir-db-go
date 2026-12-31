@@ -119,14 +119,14 @@ func TestReplyOfAServerThatStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait("the word of the server that it stops", func() bool { return own.Log().Has("shutting down") })
-	// The server waits 2 seconds for the client. Windows takes as long to say that nobody listens,
-	// and somebody who does answers at once, so the time is short.
+	// Another listener at the address succeeds as soon as that of the server is gone.
 	wait("the end of the listeners", func() bool {
-		conn, err := net.DialTimeout("tcp", own.Endpoints()["tls"].DialAddress(), 100*time.Millisecond)
-		if err == nil {
-			_ = conn.Close()
+		free, err := net.Listen("tcp", own.Endpoints()["tls"].DialAddress())
+		if err != nil {
+			return false
 		}
-		return err != nil
+		_ = free.Close()
+		return true
 	})
 	relay.Lose(false)
 
