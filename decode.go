@@ -101,8 +101,8 @@ func (r Row) content() (content, error) {
 // big.Int and every type with UnmarshalText, such as time.Time.
 //
 // Every error is an *Error. Its place leads to the value, and no error shows one. Its outcome
-// is Applied for a result outside a transaction, and NotApplied for one from an open
-// transaction, because that result's operations are not committed yet.
+// is Applied outside a transaction and NotApplied inside one, except for administrative
+// operations, which take effect immediately.
 func Decode[T any](from Answer) (T, error) {
 	var out T
 	inTx, immediate := false, false

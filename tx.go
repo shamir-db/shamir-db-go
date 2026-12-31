@@ -764,7 +764,10 @@ func (tx *Tx) succeeded(effects outcome.Effects) {
 	tx.mu.Lock()
 	defer tx.mu.Unlock()
 	tx.done()
-	tx.administers = tx.administers || effects.Administers()
+	if effects.Administers() {
+		tx.administers = true
+		tx.conflict = nil
+	}
 }
 
 // failed reads the error of a batch.
@@ -788,6 +791,7 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	requestAdministers := effects.Administers() && failure.Outcome != NotApplied
 	if requestAdministers {
 		tx.administers = true
+		tx.conflict = nil
 		if failure.Outcome == Applied {
 			failure.Err = &immediateEffectError{err: failure.Err}
 		}

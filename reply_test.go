@@ -244,18 +244,35 @@ func TestPriorAdministrationDoesNotChangeOrdinaryBatchFailure(t *testing.T) {
 	}
 }
 
+func TestSuccessfulAdministrationClearsRestartableConflict(t *testing.T) {
+	ordinary := requestOf(t, `{"ordinary": {"from": "users"}}`)
+	admin := requestOf(t, `{"admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`)
+	conflict := &Error{Code: ErrTransactionConflict, Fault: &Fault{}, Outcome: NotApplied}
+	tx := &Tx{state: txOpen, working: 1, link: &link.Link{}}
+	tx.judgeBatch(conflict, outcome.Of(ordinary))
+	if !conflict.Restart || tx.conflict != conflict {
+		t.Fatalf("conflict was not recorded for restart: %+v", conflict)
+	}
+
+	tx.working = 1
+	tx.succeeded(outcome.Of(admin))
+	if retryable := conflict == tx.conflict; retryable {
+		t.Errorf("the previous conflict still makes the callback retryable: %+v", conflict)
+	}
+}
+
 func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
 	request := requestOf(t, `{"ordinary": {"from": "users"}, "admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`)
 	decoded := replyOf(batchReply(object{
-		"ordinary": object{"records": []naming.Record{{Fields: object{"name": "wrong"}}}},
+		"ordinary": object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
 		"admin":    object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
 	}), request, nil).Results
-	txRequest, err := named.Parse([]byte(strings.Replace(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ordinary":{"from":"users"},"admin":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`, `"op":"execute"`, `"op":"tx_execute","tx_handle":9`, 1)))
+	txRequest, err := named.Parse([]byte(`{"op":"tx_execute","query_version":5,"db":"app","tx_handle":9,"batch":{"id":1,"queries":{"ordinary":{"from":"users"},"admin":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	txDecoded := replyOf(batchReply(object{
-		"ordinary": object{"records": []naming.Record{{Fields: object{"name": "wrong"}}}},
+		"ordinary": object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
 		"admin":    object{"records": []naming.Record{{Fields: object{"index": "wrong"}}}},
 	}), txRequest, nil).Results
 
