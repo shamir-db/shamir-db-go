@@ -181,34 +181,52 @@ func TestLimitsOfAServer(t *testing.T) {
 			})
 		},
 		"requests of one session in a second": own(func(ctx context.Context, client *shamir.Client, _ string, n int) error {
-			// The server lets so many through at once, and as many more in each second.
-			var answered atomic.Int64
-			var refusal error
+			// The server lets so many through at once, and as many more in each second. The client
+			// waits for a tenth of a second when there are more, so one with less time tells.
+			const callers, little = 30, 50 * time.Millisecond
+			var passed atomic.Int64
+			var end error
 			var once sync.Once
 			var work sync.WaitGroup
 			begun := time.Now()
 			until, stop := context.WithCancel(ctx)
 			defer stop()
-			for range 30 {
+			for range callers {
 				work.Go(func() {
 					for until.Err() == nil {
-						if err := client.Ping(ctx); err != nil {
-							once.Do(func() { refusal = err })
+						soon, cancel := context.WithTimeout(ctx, little)
+						err := client.Ping(soon)
+						cancel()
+						if errors.Is(err, shamir.ErrRateLimited) || err != nil && !errors.Is(err, shamir.ErrCanceled) {
+							once.Do(func() { end = err })
 							stop()
 							return
 						}
-						answered.Add(1)
+						// On a slow machine its time may be over before the answer.
+						passed.Add(1)
 					}
 				})
 			}
 			work.Wait()
-			if !errors.Is(refusal, shamir.ErrRateLimited) {
-				return fmt.Errorf("after %d requests in %v there is %v", answered.Load(), time.Since(begun), refusal)
+			if !errors.Is(end, shamir.ErrRateLimited) {
+				return fmt.Errorf("after %d requests in %v there is %v", passed.Load(), time.Since(begun), end)
 			}
-			if got := answered.Load(); got < int64(n) {
-				return fmt.Errorf("only %d requests were answered", got)
+			if got := passed.Load(); got < int64(n) {
+				return fmt.Errorf("only %d requests have passed", got)
 			}
-			return nil
+			// With time enough nobody hears of it.
+			var left atomic.Int64
+			left.Store(int64(n))
+			errs := make([]error, callers)
+			for i := range errs {
+				work.Go(func() {
+					for errs[i] == nil && left.Add(-1) >= 0 {
+						errs[i] = client.Ping(ctx)
+					}
+				})
+			}
+			work.Wait()
+			return errors.Join(errs...)
 		}),
 		"open cursors of a session": own(func(ctx context.Context, client *shamir.Client, db string, n int) error {
 			opened := 0

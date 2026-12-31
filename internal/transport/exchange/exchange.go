@@ -196,7 +196,7 @@ func (x *Exchange) explain(l *link.Link, err error) error {
 	if err == nil || !errors.Is(err, link.ErrClosed) || !errors.As(err, &failed) || !x.wasSilent(l) {
 		return err
 	}
-	return &link.RequestError{Outcome: failed.Outcome, Err: fault.New(fault.Transport, CodeSilent, "",
+	return &link.RequestError{Outcome: failed.Outcome, Refusal: failed.Refusal, Err: fault.New(fault.Transport, CodeSilent, "",
 		"the connection was given up: the server did not answer a ping")}
 }
 

@@ -34,6 +34,9 @@ type Server struct {
 	// Handle gets every request but a logout; Echo when nil. An error ends the
 	// connection.
 	Handle func(s *Session, r Request) error
+	// Full is asked before that, for a logout too. When it says so, the server has too many
+	// requests in this second and refuses this one unread.
+	Full func(r Request) bool
 	// Dictionaries come with every grant.
 	Dictionaries []frame.Dictionary
 	// Now is the clock of the server, time.Now when nil. A client whose clock a test moves

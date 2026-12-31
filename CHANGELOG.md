@@ -81,6 +81,18 @@
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
   has no export, for example because the client has logged in again meanwhile. It gave the code
   `online_export_not_found`.
+- The client waits for room when the server has got more requests of its session than it takes in a
+  second. It is quiet for a tenth of a second, and up to a second while the server takes none, then
+  it sends the refused requests again, before all others and as often as their contexts allow.
+  `Limits.Retries` does not count that. `ErrRateLimited` is no more the `Code` of an error:
+  `errors.Is` finds it beside `ErrCanceled` when the context has ended before there was room, and
+  the outcome is `NotApplied`.
+- `query.Query.After` is a mistake of the request without `OrderBy`, with another number of values
+  than `OrderBy` has fields, with `GroupBy`, `Distinct`, aggregates or `History`, and with a
+  `Where` beside `AsOf`. In a batch without a transaction the client refuses it with a `Where`,
+  several fields, the record id as the order, `CountTotal` or without a `Limit`, where the server
+  is certain to do so. The error is `ErrInvalid` in the place of `ErrValidation`, and nothing of
+  the batch has run.
 
 ### Fixed
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the

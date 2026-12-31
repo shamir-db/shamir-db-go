@@ -297,9 +297,11 @@ func (q Query) Page(number, size uint64) Query {
 //
 // Outside of a transaction the server does this only by a sorted index: OrderBy has one field, the
 // table has a ready ddl.Sorted index of it, and the query has a Limit and neither Where nor
-// CountTotal. In a query.Snapshot or query.Serializable transaction, a batch with Transactional
-// too, it needs none of this, and reads the whole table for each page. Distinct, GroupBy,
-// aggregates and History go with it nowhere. What does not fit is refused as `validation`.
+// CountTotal. The client refuses the rest before it sends it; that the index is missing only the
+// server can say, as `validation`. In a query.Snapshot or query.Serializable transaction, a batch
+// with Transactional too, After needs none of this, and reads the whole table for each page. So it
+// does with AsOf, but without a Where. Distinct, GroupBy, aggregates and History go with it
+// nowhere.
 func (q Query) After(key ...any) Query {
 	part := form.Value(key, form.Data)
 	if len(key) == 0 {
@@ -322,6 +324,38 @@ func (q Query) After(key ...any) Query {
 func (q Query) AfterID(id value.RecordID) Query {
 	q.page.afterID = &id
 	return q
+}
+
+// checkAfter refuses what the server never takes beside After. The rules are those of the crate
+// shamir-engine-table, src/read/planning: check_keyset and check_temporal in read_shape.rs, and
+// for AsOf read_as_of in read_temporal.rs.
+func (q Query) checkAfter() error {
+	isAggregate := func(column any) bool {
+		kind, _ := tree.Get(column, "type")
+		return kind == any("aggregate") || kind == any("aggregate_fn") || kind == any("count_all")
+	}
+	var moment any
+	if q.temporal != nil {
+		moment = q.temporal[0].Value
+	}
+	const behind = "it goes on behind a record, and "
+	switch {
+	case len(q.order) == 0:
+		return form.Refuse("it goes on in an order, so the query needs OrderBy")
+	case len(q.order) != len(q.page.key):
+		return form.Refuse("the key has one value for each field of OrderBy, not %d for %d", len(q.page.key), len(q.order))
+	case len(q.groups) > 0:
+		return form.Refuse(behind + "GroupBy makes groups of them")
+	case q.distinct:
+		return form.Refuse(behind + "Distinct makes one row of several")
+	case slices.ContainsFunc(q.columns, isAggregate):
+		return form.Refuse(behind + "an aggregate makes one row of all")
+	case moment == any("history"):
+		return form.Refuse("it goes on in the order of OrderBy, and History has an order of its own")
+	case moment != nil && q.where != nil:
+		return form.Refuse("beside AsOf it takes no Where")
+	}
+	return nil
 }
 
 func (p page) part() form.Part {
@@ -530,6 +564,9 @@ func (q Query) Operation() form.Part {
 	}
 	if pages := q.page.part(); pages.Tree != nil || pages.Err != nil {
 		o.Put("pagination", pages)
+	}
+	if q.page.keyed {
+		o.Fail(form.In(q.checkAfter(), "After"))
 	}
 	flag := func(name string, on bool) {
 		if on {

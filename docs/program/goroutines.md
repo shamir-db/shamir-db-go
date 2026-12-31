@@ -23,7 +23,7 @@ func (s Shop) Orders(w http.ResponseWriter, r *http.Request) {
 	case r.Context().Err() != nil:
 		return // The visitor has gone.
 	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy),
-		errors.Is(err, shamir.ErrRateLimited), errors.Is(err, shamir.ErrCanceled):
+		errors.Is(err, shamir.ErrCanceled):
 		http.Error(w, "please try again later", http.StatusServiceUnavailable)
 		return
 	case err != nil:
@@ -74,15 +74,19 @@ fmt.Println(len(notes.Rows), "notes")
 ```
 
 31 requests are at work at the same time, and further ones wait here for their turn. So many
-goroutines do no harm by their number, but by their speed: the server takes 500 requests of a
-session in a second, a client is one session, and what is more is refused with
-`ErrRateLimited`. Nothing of a refused request has run, but the client does not send it again by
-itself. A program that can come so far has these ways:
+goroutines do no harm by their number, and their speed has a limit: the server takes 500 requests
+of a session in a second, and a client is one session. It refuses what is more before it has
+looked at it. Then the client sends nothing for a tenth of a second, and longer, up to a second,
+while the server takes none. After that the refused requests go first and the others follow. That
+needs no setting, and a program notices only that it takes longer.
+
+A request waits for its turn until its context ends, or for 35 seconds when that has no deadline.
+The error is `ErrCanceled` then, nothing of the request has run, and `errors.Is` finds
+`ErrRateLimited` too when it was waiting for this reason. A program that has more to do in a second
+has these ways:
 
 - One request with much in it: `query.Insert` takes many records at once, and a batch many
-  operations. That is faster too.
-- `Limits.Retries` lets the client send such a request again after a short pause: 5 is a good
-  number.
+  operations. That is faster in any case.
 - Several clients, each with 500 requests in a second. A user may have 16.
 
 ## When the connection breaks

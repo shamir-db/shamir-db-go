@@ -110,6 +110,13 @@ func (entry Entry) references(found func(alias string)) {
 	}
 }
 
+// Waits reports whether an operation of a batch waits for another one.
+func Waits(operation value.Object) bool {
+	waits := false
+	Entry{Members: Hide(operation)}.references(func(string) { waits = true })
+	return waits
+}
+
 func references(node any, depth int, found func(alias string)) {
 	if depth > maxDepth {
 		return

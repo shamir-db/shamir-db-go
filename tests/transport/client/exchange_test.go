@@ -3,16 +3,20 @@ package client_test
 import (
 	"context"
 	"errors"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	"github.com/shamir-db/shamir-db-go/internal/transport/exchange"
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -268,5 +272,203 @@ func TestDoubtWithoutAnAnswer(t *testing.T) {
 	}
 	if events := server.Events(); len(events) != 2 || events[1] != "reconnect" {
 		t.Errorf("the server saw %q", events)
+	}
+}
+
+// The server refuses each request once, because it has too many. Nobody notices it, and each is
+// carried out once, as by a server that has room.
+func TestEachRequestIsRefusedOnce(t *testing.T) {
+	for name, test := range map[string]struct {
+		play func(d *database)
+		do   func(t *testing.T, client *shamir.Client)
+	}{
+		"batches and new names": {func(*database) {}, func(t *testing.T, client *shamir.Client) {
+			for _, op := range []query.Operation{inserted(), query.Insert("users", map[string]any{"age": 37})} {
+				if _, err := client.Run(patient(t), "app", op); err != nil {
+					t.Error(err)
+				}
+			}
+			if err := client.Ping(patient(t)); err != nil {
+				t.Error(err)
+			}
+		}},
+		"a transaction": {func(d *database) { playTransactions(d) }, func(t *testing.T, client *shamir.Client) {
+			tx := mustBegin(t, client)
+			if _, err := tx.Run(patient(t), inserted()); err != nil {
+				t.Error(err)
+			}
+			if _, err := tx.Commit(patient(t)); err != nil {
+				t.Error(err)
+			}
+		}},
+		"a rollback": {func(d *database) { playTransactions(d) }, func(t *testing.T, client *shamir.Client) {
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+		}},
+		"a cursor": {func(d *database) { playCursors(d, []string{"Ada"}, []string{"Bo"}, []string{"Kim"}) }, func(t *testing.T, client *shamir.Client) {
+			if names, err := readAll(patient(t), mustOpen(t, client)); names != "Ada Bo Kim " || err != nil {
+				t.Errorf("read %q, %v", names, err)
+			}
+		}},
+		"a subscription": {func(d *database) {
+			playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+		}, func(t *testing.T, client *shamir.Client) {
+			s := mustWatch(t, client, watchUsers())
+			wantEvents(t, s, "put users 41 name=Ada")
+			if err := s.Close(patient(t)); err != nil {
+				t.Error(err)
+			}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			var seen [2][]string
+			for i, full := range []func(peer.Request) bool{nil, peer.Once()} {
+				d := newDatabase("name")
+				test.play(d)
+				server, addr := serve(t, d, func(s *peer.Server) { s.Full = full })
+				client := open(t, server, addr)
+				test.do(t, client)
+				if err := client.Close(patient(t)); err != nil {
+					t.Errorf("the logout: %v", err)
+				}
+				seen[i] = append(d.seen(), server.Events()...)
+			}
+			if !slices.Equal(seen[0], seen[1]) {
+				t.Errorf("with room the server saw %q, without %q", seen[0], seen[1])
+			}
+		})
+	}
+}
+
+// A server that counts as the real one does, only faster: so many requests at once, and as many
+// more as time goes by.
+func TestMoreRequestsThanTheServerTakes(t *testing.T) {
+	const burst, perSecond, callers, each = 100, 1000, 40, 10
+	var taken, refused atomic.Int32
+	d := newDatabase("name")
+	d.answer = func(a *asked) error {
+		taken.Add(1)
+		return a.reply(batch(m(1, []any{})))
+	}
+	// Only the goroutine of the one connection counts.
+	room, last := float64(burst), time.Now()
+	server, addr := serve(t, d, func(s *peer.Server) {
+		s.Full = func(peer.Request) bool {
+			now := time.Now()
+			room, last = min(burst, room+now.Sub(last).Seconds()*perSecond), now
+			if room < 1 {
+				refused.Add(1)
+				return true
+			}
+			room--
+			return false
+		}
+	})
+	client := open(t, server, addr)
+	errs := make(chan error, callers)
+	for range callers {
+		go func() {
+			var err error
+			for range each {
+				_, failure := client.Execute(patient(t), "app", inBatch["write"])
+				err = errors.Join(err, failure)
+			}
+			errs <- err
+		}()
+	}
+	for range callers {
+		if err := peer.Soon(t, "the end of a caller", errs); err != nil {
+			t.Error(err)
+		}
+	}
+	if got := taken.Load(); got != callers*each {
+		t.Errorf("%d requests were carried out, want %d", got, callers*each)
+	}
+	if refused.Load() == 0 {
+		t.Log("the machine is too slow to send more than the server takes")
+	}
+}
+
+// wantHeld checks the error of a request whose context has ended while the server had no room.
+func wantHeld(t *testing.T, what string, err error) *shamir.Error {
+	t.Helper()
+	failure := wantError(t, what, err, shamir.ErrCanceled, shamir.NotApplied)
+	if failure.Code != shamir.ErrCanceled || !errors.Is(err, shamir.ErrRateLimited) || !errors.Is(err, context.DeadlineExceeded) ||
+		!failure.Retryable || failure.Fault != nil || !strings.Contains(failure.Message, "more requests of this session than it takes in a second") {
+		t.Errorf("%s: %#v", what, failure)
+	}
+	return failure
+}
+
+// The context ends while the server has no room. The request was not carried out, the error says
+// why it has waited, and nothing is lost with it.
+func TestNoRoomUntilTheContextEnds(t *testing.T) {
+	var isFull atomic.Bool
+	var refused atomic.Int32
+	d := newDatabase("name")
+	playTransactions(d)
+	server, addr := serve(t, d, func(s *peer.Server) {
+		s.Full = func(peer.Request) bool {
+			if isFull.Load() {
+				refused.Add(1)
+				return true
+			}
+			return false
+		}
+	})
+	// They are for other refusals, and change nothing here.
+	client := open(t, server, addr, shamir.WithLimits(shamir.Limits{Retries: 5}))
+	tx := mustBegin(t, client)
+	if _, err := tx.Run(patient(t), inserted()); err != nil {
+		t.Fatal(err)
+	}
+	isFull.Store(true)
+	for what, op := range map[string]query.Operation{
+		"a write": inserted(), "a write with a new name": query.Insert("users", map[string]any{"age": 37}),
+	} {
+		limit := patient(t)
+		for {
+			soon, cancel := context.WithTimeout(limit, 150*time.Millisecond)
+			_, err := client.Run(soon, "app", op)
+			cancel()
+			if limit.Err() == nil && !errors.Is(err, shamir.ErrRateLimited) {
+				// Its time was over just when the server was asked again.
+				continue
+			}
+			wantHeld(t, what, err)
+			break
+		}
+	}
+
+	// The question for the new name goes on without its caller, so another pause begins soon, and
+	// a long one by now. What comes in it is not sent, and the transaction stays as it is.
+	before := refused.Load()
+	for limit := patient(t); refused.Load() == before; time.Sleep(time.Millisecond) {
+		if limit.Err() != nil {
+			t.Fatal("nobody asks the server any more")
+		}
+	}
+	wantWaiting(t, "link.(*Link).refuse.func1", 1)
+	soon, cancel := context.WithTimeout(patient(t), 100*time.Millisecond)
+	defer cancel()
+	_, err := tx.Run(soon, inserted())
+	wantHeld(t, "a batch of the transaction", err)
+	later, end := context.WithTimeout(patient(t), 100*time.Millisecond)
+	defer end()
+	_, err = tx.Commit(later)
+	wantHeld(t, "the commit", err)
+
+	isFull.Store(false)
+	if _, err := tx.Commit(patient(t)); err != nil {
+		t.Errorf("the commit once there is room: %v", err)
+	}
+	seen := map[string]int{}
+	for _, event := range d.seen() {
+		seen[event]++
+	}
+	if seen["batch in 1"] != 1 || seen["commit 1"] != 1 {
+		t.Errorf("the server saw %q", d.seen())
 	}
 }

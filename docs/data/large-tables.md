@@ -99,12 +99,14 @@ for {
 `AfterID` keeps records with the same total from being lost or shown twice. In a web page the
 value and the id of the last record stand in the link to the next page.
 
-Outside of a transaction `After` works only like this, and everything else is refused with
-`ErrValidation`:
+Outside of a transaction `After` works only like this:
 
 - `OrderBy` has one field, and the table has a `ddl.Sorted` index of it that is ready;
 - the query has a `Limit`;
 - it has no `Where` and no `CountTotal`, and never `Distinct`, `GroupBy`, sums or counts.
+
+The client refuses everything else before it sends it, with `ErrInvalid`. Whether the index is there
+only the server knows: without one it refuses the query with `ErrValidation`.
 
 In a transaction, which a batch with `Transactional` is too, it needs no index, and may have a
 `Where` and several fields in `OrderBy`, with a value for each of them in `After`:

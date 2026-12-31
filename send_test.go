@@ -3,6 +3,7 @@ package shamir
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +15,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/transport/exchange"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/query"
 )
 
 func parse(t *testing.T, text string) *named.Request {
@@ -123,6 +125,26 @@ func TestErrorsOfTheLayersBelow(t *testing.T) {
 		if got.Code != test.code || got.Outcome != test.outcome || got.Retryable != test.again || !strings.Contains(got.Message, test.says) {
 			t.Errorf("%s: got %+v", test.name, got)
 		}
+		if errors.Is(got, ErrRateLimited) {
+			t.Errorf("%s: the server has refused nothing: %v", test.name, got)
+		}
+	}
+
+	// The same behind a refusal for the number of requests, whatever has ended the waiting.
+	for _, test := range []struct {
+		err   error
+		code  Code
+		again bool
+	}{
+		{context.Canceled, ErrCanceled, true},
+		{broken, ErrConnection, true},
+		{link.ErrClosed, ErrClosed, false},
+	} {
+		got := failed(&link.RequestError{Err: test.err, Outcome: link.NotApplied, Refusal: fault.New(fault.Refused, "rate_limited", "", "")}, writes, NotApplied)
+		if got.Code != test.code || got.Outcome != NotApplied || got.Retryable != test.again || got.Fault != nil ||
+			!errors.Is(got, ErrRateLimited) || !errors.Is(got, test.code) || !errors.Is(got, test.err) || !strings.Contains(got.Message, "(rate_limited)") {
+			t.Errorf("%s while the server has no room: got %+v", test.code, got)
+		}
 	}
 }
 
@@ -160,5 +182,94 @@ func TestRequestsThatAreNotSent(t *testing.T) {
 	var failure *Error
 	if err := sendable(request); !errors.As(err, &failure) || failure.Code != ErrInvalid || !strings.Contains(failure.Message, `"new"`) {
 		t.Errorf("names of a repository that the batch makes: %v", err)
+	}
+}
+
+// A read that goes on behind a key is refused only where the server is certain to refuse it.
+// TestPagesOfAServer of tests/live asks a server about the same shapes.
+func TestPagesThatAreNotSent(t *testing.T) {
+	name := query.Field("name")
+	page := query.From("users").OrderBy(name.Asc()).After("Ada")
+	right := page.Limit(1)
+	wrong := map[string]struct {
+		read query.Query
+		says string
+	}{
+		"a condition":      {right.Where(name.Eq("Bo")), "answers no Where"},
+		"two fields":       {right.OrderBy(query.Field("age").Asc()).After("Ada", 1), "has one field"},
+		"the record id":    {query.From("users").OrderBy(query.Identity().Asc()).After("8DfbjXLth7APvt3qQPgtf").Limit(1), "none of the record id"},
+		"no limit":         {page, "as far as a Limit says"},
+		"a limit of zero":  {page.Limit(0), "as far as a Limit says"},
+		"a count":          {right.CountTotal(), "gives no CountTotal"},
+		"a search in text": {right.Where(query.Field("text").FTS("fox")), "answers no Where"},
+	}
+	alone := func(read query.Query, options ...query.AddOption) query.Batch {
+		return query.NewBatch().Add("next", read, options...)
+	}
+	ask := func(what string, batch query.Batch) error {
+		t.Helper()
+		request, err := lower(query.ExecuteRequest("app", batch))
+		if err != nil {
+			t.Fatalf("%s: %v", what, err)
+		}
+		return sendable(request)
+	}
+	wantRefused := func(what string, err error, place, says string) {
+		t.Helper()
+		var failure *Error
+		if !errors.As(err, &failure) || failure.Code != ErrInvalid || failure.Outcome != NotApplied || failure.Place != place ||
+			!strings.Contains(failure.Message, says) || !strings.Contains(failure.Message, "Transactional") {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	for what, test := range wrong {
+		read := test.read
+		wantRefused(what, ask(what, alone(read)), `operation "next"`, test.says)
+		wantRefused(what+" in a batch inside", ask(what, query.NewBatch().Add("outer", query.SubBatch(alone(read)))), `operation "outer.next"`, test.says)
+		// Here the server takes it, or may never come to it.
+		other := query.From("users").Limit(1)
+		for where, batch := range map[string]query.Batch{
+			"a transaction":                   alone(read).Transactional(),
+			"a batch inside of a transaction": query.NewBatch().Transactional().Add("outer", query.SubBatch(alone(read))),
+			"a transaction inside":            query.NewBatch().Add("outer", query.SubBatch(alone(read).Transactional())),
+			"a loop":                          query.NewBatch().Add("outer", query.ForEach([]any{1}, "turn", alone(read))),
+			"a condition":                     alone(read, query.When(query.Literal(1).Eq(1))),
+			"a condition around":              query.NewBatch().Add("outer", query.SubBatch(alone(read)), query.When(query.Literal(1).Eq(1))),
+			"an order of the operations":      query.NewBatch().Add("first", other).Add("next", read, query.DependsOn("first")),
+			"a plan":                          alone(read.Explain()),
+		} {
+			if err := ask(what, batch); err != nil {
+				t.Errorf("%s in %s: %v", what, where, err)
+			}
+		}
+	}
+	for what, read := range map[string]query.Query{
+		"the right one": right, "another version of it": right.WithVersion(), "one without a key": query.From("users").Where(name.Eq("Bo")).CountTotal(),
+		"an earlier moment": page.OrderBy(query.Field("age").Asc()).After("Ada", 1).AsOf(query.AtVersion(3)).CountTotal(),
+		"a nested field":    query.From("users").OrderBy(query.Path("address", "city").Asc()).After("Paris").Limit(1),
+	} {
+		if err := ask(what, alone(read)); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	// What a reference leads to may be left out, and then what needs it is left out too.
+	if err := ask("a reference", query.NewBatch().Add("some", query.From("users"), query.When(query.Literal(1).Eq(2))).
+		Add("next", right.Where(name.In(query.Result("some").Column(name))))); err != nil {
+		t.Errorf("a condition with a reference: %v", err)
+	}
+	// A text says the same in other words, and a batch of an open transaction is one of its own.
+	const text = `{"op": %q, "query_version": 5, "db": "app", %s"batch": {"id": 1, "queries": {"@next": {
+		"from": "users", "where": null, "order_by": {"items": [{"field": "name", "direction": "asc"}]},
+		"pagination": {"mode": "After", "key": %s, "limit": {"$u64": %q}}, "temporal": {"kind": "latest"}
+	}}}}`
+	wantRefused("a text", sendable(parse(t, fmt.Sprintf(text, "execute", "", `["Ada"]`, "0"))), `operation "next"`, "as far as a Limit says")
+	wantRefused("a text without a key", sendable(parse(t, fmt.Sprintf(text, "execute", "", `[]`, "5"))), `operation "next"`, "has one field")
+	for what, request := range map[string]string{
+		"a right text":           fmt.Sprintf(text, "execute", "", `["Ada"]`, "5"),
+		"a batch in transaction": fmt.Sprintf(text, "tx_execute", `"tx_handle": 7, `, `["Ada"]`, "0"),
+	} {
+		if err := sendable(parse(t, request)); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
 	}
 }
