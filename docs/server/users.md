@@ -88,6 +88,11 @@ orders for the report: 4
 may not remove them: true
 ```
 
+`admin.CreateScramUserRequest` sends the password to the server, unlike a login and a change of
+the password. So let the user change it, or let the program make
+[a login key](#a-login-key-in-the-place-of-a-password): then nobody but him knows what he logs in
+with.
+
 A program that manages its own tables gets the whole database instead: `admin.Chown` makes its
 user the owner of the database and of the repository, as in the [first steps](../first-steps.md).
 `admin.GrantSuperuserRequest` makes another superuser.
@@ -98,6 +103,7 @@ A user changes his own. Here `clerk` is a client that he has opened, `former` hi
 now, and `next` the new one:
 
 ```go
+// The program has stored next already, beside former.
 if err = clerk.ChangePassword(ctx, former, next, shamir.KeepActiveKeys); err != nil {
 	return err
 }
@@ -111,6 +117,12 @@ fmt.Println("the old one is refused:", errors.Is(err, shamir.ErrLoginRefused))
 still here: true
 the old one is refused: true
 ```
+
+**Store the new password before the call, and keep the former one until you know.** Without an error
+the new one is in effect, and with `NotApplied` still the former one. With `OutcomeUnknown` nobody
+knows, not even the client, which keeps the former one: log in with the new one, and when that
+works, it is in effect. When it does not, make the same call again. Whoever throws one of the two
+away too early may have locked himself out, until an administrator gives him a login key.
 
 A password has 12 characters at least. The server gets neither of the two and ends every session
 of the account. `shamir.RevokeActiveKeys` takes the login keys away too, for the case that
@@ -133,11 +145,12 @@ signer, seed, err := shamir.GenerateSigner()
 if err != nil {
 	return err
 }
+// Here the program stores seed, where nobody else can read it.
 key, err := worker.EnrollKey(ctx, signer, "worker 7")
 if err != nil {
 	return err
 }
-// To keep: seed, where nobody else can read it, and key.Account and key.ID.
+// And here key.Account and key.ID.
 
 // The next start of the program needs no password.
 signer, err = shamir.NewSigner(seed)
@@ -155,6 +168,10 @@ fmt.Println("logged in as", again.Session().Account)
 ```text
 logged in as worker
 ```
+
+The seed is stored before the server hears of the key: when the answer is lost, the server may have
+the key already, and without the seed nobody could ever use it. The call may be repeated with the
+same signer, and gives the same key.
 
 The server takes requests about login keys only in the first five minutes after a login, so a
 program that has run for longer opens another client for that. An account has 8 keys at most;
@@ -187,7 +204,9 @@ a session of visitor has ended
 
 A program that still has the right password or key logs in again. To keep it out, an administrator
 revokes the key, by `admin.RevokeAuthKeyRequest` with `admin.ForUser`, or removes the user, by
-`admin.DropUser`. The password only the user himself changes.
+`admin.DropUser`. A user who owns something, such as the database of the first steps, stays until
+`admin.Chown` has given all of it to somebody else: before that the error is `ErrValidation`. The
+password only the user himself changes.
 
 ## The pin of the server
 
@@ -200,9 +219,12 @@ certificate is not looked at, unless `shamir.WithRoots` asks for it.
 | `?pin=` in the address, or `shamir.WithPin` | the program has it in its configuration |
 | `shamir.WithPinFile` | several programs of a host share a file; `shamir.WithPin` beside it fills it the first time |
 | `shamir.WithPins` | your own store of secrets keeps it |
-| `shamir.TrustNewServer` | nobody can tell it: the first server that answers is believed and remembered |
+| `shamir.TrustNewServer`, beside `shamir.WithPinFile` or `shamir.WithPins` | nobody can tell it: the first server that answers is believed and remembered. Nothing protects this first connection against somebody in its place |
 
 Without any of these a login is refused with `ErrUnknownServer`, and the error has the pin that
 was shown, in `Error.ServerPin`: ask the administrator whether it is the right one.
-`ErrPinMismatch` means another server, or somebody in its place. When the administrator has
-changed the key, he has the new pin.
+
+| Later the error is | Because |
+|---|---|
+| `ErrPinRotated` | the server has another key, and its former one has signed the change: mostly the administrator has changed it. `Error.ServerPin` is the new pin: ask him, and put it in the place of the former one. With `shamir.TrustRotation` the client follows such a change by itself |
+| `ErrPinMismatch` | it is another server, or somebody in its place; or the key was changed without the former one, or longer ago than the change is told. The administrator has the right pin |

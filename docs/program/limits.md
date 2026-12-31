@@ -80,10 +80,15 @@ fmt.Println(len(results.Get("orders").Rows), "orders")
 | turns of a loop, `query.MaxIterations` | 1,000 | 10,000 |
 | time, `query.MaxExecutionTime` | 30 seconds | 1 hour |
 | bytes of the results, `query.MaxResultSize` | 10 MiB | 100 MiB, of which 16 fit into an answer |
-| batches inside of batches, `query.MaxNestingDepth` | 4 | 10 |
+| batches inside of batches, `query.MaxNestingDepth` | 4 | 9 |
 
 The administrator of a server can set lower ones, and as it is delivered it takes 100 operations,
 60 seconds and 64 MiB. What asks for more is not refused: it gets the lower limit without a word.
+
+**Let no more than 15 MiB come back.** An answer holds 16 MiB, whatever the batch asks for. The
+server can not send a larger one and breaks the connection, and with it everything that this
+client has at work: all of it gets `ErrConnection`. More than that is read by a
+[cursor](../data/large-tables.md).
 
 What is left of a batch that was stopped, `Error.Outcome` says. The operations of an ordinary batch
 that were through stay in effect. A `Transactional` one has stored nothing, with one exception:
@@ -101,8 +106,7 @@ that the answer is too large shows only after the commit, so its outcome is unkn
 | age of a session, after which the client logs in again | 8 hours |
 | one request or one answer | 16 MiB |
 
-What is larger than an answer is read by a [cursor](../data/large-tables.md), and
-[many requests at once](goroutines.md#many-at-once) need some care.
+[Many requests at once](goroutines.md#many-at-once) need some care.
 
 The login of a 17th session ends the one that has asked for nothing for the longest time, when
 that is a minute or more: mostly one whose program has gone without `Client.Close`. A client that

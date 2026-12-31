@@ -24,16 +24,22 @@ const limits = "../../program/limits.md"
 // check proves a number of a page: so many are possible, and one more is refused.
 type check func(ctx context.Context, client *shamir.Client, db string, number int) error
 
+// Where the numbers stand in a row: what is usual, or how much there is, and what is possible.
+const (
+	usual = 1
+	most  = 2
+)
+
 // numbersOf runs a check for each row of the table under a heading of limits.md, with the number
-// that stands in its second cell. A row without a check is an error, unless why says something.
-func numbersOf(t *testing.T, heading string, checks map[string]check, why map[string]string) {
+// that stands in this cell of it. A row without a check is an error, unless why says something.
+func numbersOf(t *testing.T, heading string, cell int, checks map[string]check, why map[string]string) {
 	t.Helper()
 	rows, err := guide.Rows(limits, heading)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, row := range rows {
-		number, _, _ := strings.Cut(strings.ReplaceAll(row[1], ",", ""), " ")
+		number, _, _ := strings.Cut(strings.ReplaceAll(row[cell], ",", ""), " ")
 		n, err := strconv.Atoi(number)
 		if err != nil {
 			t.Errorf("the row %q has no number", row)
@@ -88,26 +94,46 @@ func reads(count int) query.Batch {
 	return batch
 }
 
+// turns runs a loop over so many records, with these limits of the batch and of the loop.
+func turns(limits ...query.LimitOption) check {
+	return func(ctx context.Context, client *shamir.Client, db string, n int) error {
+		if err := notes(ctx, client, db, n+1, 1); err != nil {
+			return err
+		}
+		return bounded(n, shamir.ErrValidation, func(n int) error {
+			_, err := client.Execute(ctx, db, query.NewBatch().Limits(limits...).
+				Add("notes", query.From("notes").Limit(uint64(n)).Select(query.Field("order"))).
+				Add("loop", query.ForEach(query.Result("notes").Column(query.Field("order")), "order",
+					query.NewBatch().Limits(limits...).Add("nothing", query.From("products").Limit(1)))))
+			return err
+		})
+	}
+}
+
+// nested puts so many batches into each other, each with these limits, and an operation into the
+// innermost.
+func nested(code shamir.Code, limits ...query.LimitOption) check {
+	return func(ctx context.Context, client *shamir.Client, db string, n int) error {
+		return bounded(n, code, func(n int) error {
+			batch := reads(1)
+			for range n {
+				batch = query.NewBatch().Limits(limits...).Add("inside", query.SubBatch(batch))
+			}
+			_, err := client.Execute(ctx, db, batch)
+			return err
+		})
+	}
+}
+
 func TestLimitsOfABatch(t *testing.T) {
-	numbersOf(t, "The limits of a batch", map[string]check{
+	numbersOf(t, "The limits of a batch", usual, map[string]check{
 		"operations in a batch, `query.MaxQueries`": func(ctx context.Context, client *shamir.Client, db string, n int) error {
 			return bounded(n, shamir.ErrValidation, func(n int) error {
 				_, err := client.Execute(ctx, db, reads(n))
 				return err
 			})
 		},
-		"turns of a loop, `query.MaxIterations`": func(ctx context.Context, client *shamir.Client, db string, n int) error {
-			if err := notes(ctx, client, db, n+1, 1); err != nil {
-				return err
-			}
-			return bounded(n, shamir.ErrValidation, func(n int) error {
-				_, err := client.Execute(ctx, db, query.NewBatch().
-					Add("notes", query.From("notes").Limit(uint64(n))).
-					Add("loop", query.ForEach(query.Result("notes").Column(query.Field("order")), "order",
-						query.NewBatch().Add("nothing", query.From("products").Limit(1)))))
-				return err
-			})
-		},
+		"turns of a loop, `query.MaxIterations`": turns(),
 		"bytes of the results, `query.MaxResultSize`": func(ctx context.Context, client *shamir.Client, db string, n int) error {
 			// Four of them are a mebibyte and a little more.
 			if err := notes(ctx, client, db, 4*n, 256<<10); err != nil {
@@ -118,18 +144,21 @@ func TestLimitsOfABatch(t *testing.T) {
 				return err
 			})
 		},
-		"batches inside of batches, `query.MaxNestingDepth`": func(ctx context.Context, client *shamir.Client, db string, n int) error {
-			return bounded(n, "nesting_too_deep", func(n int) error {
-				batch := reads(1)
-				for range n {
-					batch = query.NewBatch().Add("inside", query.SubBatch(batch))
-				}
-				_, err := client.Execute(ctx, db, batch)
-				return err
-			})
-		},
+		"batches inside of batches, `query.MaxNestingDepth`": nested("nesting_too_deep"),
 	}, map[string]string{
 		"time, `query.MaxExecutionTime`": "a query of so many seconds is too long for a test",
+	})
+}
+
+// What a batch gets at most, when it asks for more than that.
+func TestMostThatABatchGets(t *testing.T) {
+	numbersOf(t, "The limits of a batch", most, map[string]check{
+		"turns of a loop, `query.MaxIterations`":             turns(query.MaxIterations(1_000_000)),
+		"batches inside of batches, `query.MaxNestingDepth`": nested(shamir.ErrInvalid, query.MaxNestingDepth(64)), // the client itself refuses the tenth
+	}, map[string]string{
+		"operations in a batch, `query.MaxQueries`":   "a server as it is delivered takes fewer, see the next test",
+		"time, `query.MaxExecutionTime`":              "a query of so many seconds is too long for a test",
+		"bytes of the results, `query.MaxResultSize`": "a server as it is delivered takes fewer",
 	})
 }
 
@@ -157,7 +186,7 @@ func TestLimitsOfAServer(t *testing.T) {
 			return one(ctx, client, db, n)
 		}
 	}
-	numbersOf(t, "The limits of a server", map[string]check{
+	numbersOf(t, "The limits of a server", usual, map[string]check{
 		"sessions of one user, which are clients": func(ctx context.Context, client *shamir.Client, db string, n int) error {
 			const password = "a long password for many"
 			if _, err := client.Do(ctx, admin.CreateScramUserRequest("many", password).Confirm()); err != nil {
@@ -205,8 +234,10 @@ func TestLimitsOfAServer(t *testing.T) {
 			if !errors.Is(refusal, shamir.ErrRateLimited) {
 				return fmt.Errorf("after %d requests in %v there is %v", answered.Load(), time.Since(begun), refusal)
 			}
-			if got := answered.Load(); got < int64(n) {
-				return fmt.Errorf("only %d requests were answered", got)
+			// Hardly more either: a hundredth is for clocks that go differently.
+			bound := float64(n) * (1 + time.Since(begun).Seconds()) * 1.01
+			if got := answered.Load(); got < int64(n) || float64(got) > bound {
+				return fmt.Errorf("%d requests were answered in %v", got, time.Since(begun))
 			}
 			return nil
 		}),
@@ -257,12 +288,22 @@ func TestLimitsOfAServer(t *testing.T) {
 			}
 			return nil
 		}),
-		"one request or one answer": func(_ context.Context, _ *shamir.Client, _ string, n int) error {
-			// The live tests send as much.
+		"one request or one answer": own(func(ctx context.Context, client *shamir.Client, db string, n int) error {
+			// The client sends no larger request itself.
 			if frame.MaxAfterLogin != n<<20 {
-				return fmt.Errorf("the client takes %d bytes", frame.MaxAfterLogin)
+				return fmt.Errorf("the client sends and takes %d bytes", frame.MaxAfterLogin)
 			}
-			return nil
-		},
+			// Four of them are a mebibyte and a little more, and do not fit into one request.
+			for range 2 {
+				if err := notes(ctx, client, db, 2*n, 256<<10); err != nil {
+					return err
+				}
+			}
+			return bounded(4*n-1, shamir.ErrConnection, func(rows int) error {
+				_, err := client.Execute(ctx, db, query.NewBatch().Limits(query.MaxResultSize(uint64(2*n<<20))).
+					Add("notes", query.From("notes").Limit(uint64(rows))))
+				return err
+			})
+		}),
 	}, nil)
 }

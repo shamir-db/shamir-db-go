@@ -94,6 +94,7 @@ func Example_password() {
 		}
 		defer clerk.Close(ctx)
 
+		// The program has stored next already, beside former.
 		if err = clerk.ChangePassword(ctx, former, next, shamir.KeepActiveKeys); err != nil {
 			return err
 		}
@@ -126,11 +127,12 @@ func Example_loginKey() {
 		if err != nil {
 			return err
 		}
+		// Here the program stores seed, where nobody else can read it.
 		key, err := worker.EnrollKey(ctx, signer, "worker 7")
 		if err != nil {
 			return err
 		}
-		// To keep: seed, where nobody else can read it, and key.Account and key.ID.
+		// And here key.Account and key.ID.
 
 		// The next start of the program needs no password.
 		signer, err = shamir.NewSigner(seed)

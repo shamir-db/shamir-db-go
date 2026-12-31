@@ -115,8 +115,8 @@ const (
 	// took longer than query.MaxExecutionTime allows.
 	ErrLockTimeout Code = "lock_timeout"
 	ErrTimeout     Code = "timeout"
-	// ErrResultTooLarge: the results are larger than query.MaxResultSize or than an answer can
-	// be. What the batch has written may be in effect. A Cursor reads more.
+	// ErrResultTooLarge: the results are larger than query.MaxResultSize. What the batch has
+	// written may be in effect. A Cursor reads more.
 	ErrResultTooLarge Code = "result_too_large"
 	// ErrServerBusy: too much is at work. ErrRateLimited: too many logins or requests in a
 	// short time. The same succeeds later.
