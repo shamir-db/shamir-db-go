@@ -180,6 +180,19 @@ lists are those of the server's crate `shamir-query-named`: a code stands there 
 the place in the server that gives it before the first change. When in doubt a code is not
 listed, and the outcome is unknown.
 
+One refusal never comes so far: `rate_limited`, with which the server answers a request unread
+because the session has sent too many in a second. The link holds its requests back then and
+sends the refused ones again (`internal/transport/link/pace.go`), so whatever goes over a link has
+that, a logout too, and no carrier needs anything for it. A body that was sent is kept for that
+until its reply comes. The link gives no other request a second time, and none whose caller has
+gone: whoever hears an answer late gets the refusal then, this one and every other, and gives back
+what was waiting for the answer.
+
+What the server is certain to refuse, but only in the middle of a batch, the client refuses before
+(`after.go`). Such a rule needs the place in the server, and must hold wherever the operation
+stands: one that may be left out, by a `When`, a loop without a turn or a reference to such a one, is
+sent. `TestPagesOfAServer` of `tests/live` asks a real server about the same shapes.
+
 Transactions (`tx.go`), cursors and subscriptions belong to a link or a session, so they send
 by `Client.runBy` with a carrier of their own, which refuses another link than theirs. A reply
 that comes when nobody waits for it any more may have opened something on the server: the

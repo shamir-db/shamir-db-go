@@ -503,10 +503,8 @@ func TestRefusals(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for code, outcome := range map[string]link.Outcome{"rate_limited": link.NotApplied, "internal_error": link.Unknown} {
-			_, err := l.Do(patient(t), []byte(code))
-			wantOutcome(t, code, err, outcome, &fault.Error{Kind: fault.Refused, Code: code})
-		}
+		_, err = l.Do(patient(t), []byte("internal_error"))
+		wantOutcome(t, "another code", err, link.Unknown, &fault.Error{Kind: fault.Refused, Code: "internal_error"})
 		if l.Err() != nil {
 			t.Fatalf("a refusal ended the link: %v", l.Err())
 		}
@@ -599,7 +597,10 @@ func TestTimesOfALink(t *testing.T) {
 	noGoroutinesLeft(t, "times", func(t *testing.T) {
 		var ahead atomic.Int64
 		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
-			if string(r.Body) == "refused" {
+			switch string(r.Body) {
+			case "refused":
+				return s.Refuse(r.ID, "internal_error")
+			case "one too many":
 				return s.Refuse(r.ID, "rate_limited")
 			}
 			return peer.Echo(s, r)
@@ -612,13 +613,20 @@ func TestTimesOfALink(t *testing.T) {
 		}
 		ahead.Store(int64(time.Hour))
 		_, err := l.Do(patient(t), []byte("refused"))
-		wantOutcome(t, "a refused request", err, link.NotApplied, fault.ErrRefused)
+		wantOutcome(t, "a refused request", err, link.Unknown, fault.ErrRefused)
 		if l.LastRead().Before(begin.Add(time.Hour)) || !l.LastAccepted().Before(begin.Add(time.Hour)) {
 			t.Errorf("a refused request: %v, %v", l.LastRead(), l.LastAccepted())
 		}
 		mustEcho(t, l, "a")
 		if l.LastAccepted().Before(begin.Add(time.Hour)) {
 			t.Errorf("an answered request: %v", l.LastAccepted())
+		}
+		// The server knows then that the session is in use.
+		ahead.Store(int64(2 * time.Hour))
+		_, err = l.Ping(patient(t), []byte("one too many"))
+		wantOutcome(t, "one request too many", err, link.NotApplied, tooMany)
+		if l.LastAccepted().Before(begin.Add(2 * time.Hour)) {
+			t.Errorf("one request too many: %v", l.LastAccepted())
 		}
 	})
 }
@@ -748,5 +756,227 @@ func TestResumeState(t *testing.T) {
 		wantFault(t, "a state given up", err, fault.ErrPrimaryLoginRequired)
 		_, err = link.Resume(patient(t), c, (*login.ResumeState)(nil))
 		wantStage(t, "no state", err, link.StageOpen, fault.ErrLocal)
+	})
+}
+
+// What the server has no room for is sent again after a pause, before anything else.
+func TestTooManyRequests(t *testing.T) {
+	noGoroutinesLeft(t, "one after the other", func(t *testing.T) {
+		seen := make(chan string, 8)
+		w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
+			seen <- string(r.Body)
+			return peer.Echo(s, r)
+		})
+		w.isFull.Store(true)
+		first := w.ask(patient(t), "first")
+		calm := w.rests(t, 100*time.Millisecond)
+		// The first one keeps its place, and this one waits for that. A ping needs neither the place
+		// nor the end of the pause, and its refusal is an answer.
+		second := w.ask(patient(t), "second")
+		_, err := w.Ping(patient(t), []byte("ping"))
+		wantOutcome(t, "a ping that is refused", err, link.NotApplied, tooMany)
+		close(calm)
+		calm = w.rests(t, 200*time.Millisecond)
+		w.isFull.Store(false)
+		close(calm)
+		wantAnswer(t, "the first answer", first)
+		wantAnswer(t, "the second answer", second)
+
+		// The server has taken some since, so the pauses begin anew.
+		w.isFull.Store(true)
+		third := w.ask(patient(t), "third")
+		calm = w.rests(t, 100*time.Millisecond)
+		w.isFull.Store(false)
+		close(calm)
+		wantAnswer(t, "the third answer", third)
+		for _, want := range []string{"first", "ping", "first", "third"} {
+			if got := peer.Soon(t, "a refusal", w.refused); got != want {
+				t.Errorf("the server has refused %q, want %q", got, want)
+			}
+		}
+		for _, want := range []string{"first", "second", "third"} {
+			if got := peer.Soon(t, "a request", seen); got != want {
+				t.Errorf("the server has taken %q, want %q", got, want)
+			}
+		}
+	})
+	noGoroutinesLeft(t, "together", func(t *testing.T) {
+		const count = 8
+		var held []uint32
+		w := openCrowded(t, count, func(s *peer.Session, r peer.Request) (err error) {
+			if len(held) == count {
+				return peer.Echo(s, r)
+			}
+			if held = append(held, r.ID); len(held) == count {
+				for _, id := range held {
+					err = errors.Join(err, s.Refuse(id, "rate_limited"))
+				}
+			}
+			return err
+		})
+		var ends []<-chan error
+		for i := range count {
+			ends = append(ends, w.ask(patient(t), fmt.Sprint(i)))
+		}
+		close(w.rests(t, 100*time.Millisecond))
+		for _, end := range ends {
+			wantAnswer(t, "an answer", end)
+		}
+		if more := len(w.pauses); more > 0 {
+			t.Errorf("requests that were refused together have made %d pauses more", more)
+		}
+	})
+}
+
+// Whatever ends the waiting, the request was not carried out, and the error says why it waited.
+func TestWhatEndsTheWaiting(t *testing.T) {
+	noGoroutinesLeft(t, "the context", func(t *testing.T) {
+		w := openCrowded(t, 2, nil)
+		w.isFull.Store(true)
+		ctx, cancel := context.WithCancel(patient(t))
+		first := w.ask(ctx, "first")
+		calm := w.rests(t, 100*time.Millisecond)
+		cancel()
+		wantTold(t, "a request that was refused", peer.Soon(t, "the end of the request", first), context.Canceled)
+		// One that comes during the pause is not sent, and has the same reason. When its time is
+		// over before it has begun to wait, it has none.
+		var told *link.RequestError
+		for limit := time.Millisecond; told == nil || told.Refusal == nil; limit *= 2 {
+			soon, end := context.WithTimeout(patient(t), limit)
+			_, err := w.Do(soon, []byte("second"))
+			end()
+			wantOutcome(t, "a request during the pause", err, link.NotApplied, context.DeadlineExceeded)
+			if !errors.As(err, &told) || limit > patience {
+				t.Fatalf("a request during the pause: %v", err)
+			}
+		}
+		w.isFull.Store(false)
+		close(calm)
+		// Both places are free.
+		third, fourth := w.ask(patient(t), "third"), w.ask(patient(t), "fourth")
+		wantAnswer(t, "the third answer", third)
+		wantAnswer(t, "the fourth answer", fourth)
+		if one := peer.Soon(t, "a refusal", w.refused); one != "first" || len(w.refused) > 0 {
+			t.Errorf("the server has refused %q and %d more", one, len(w.refused))
+		}
+	})
+	for name, test := range map[string]struct {
+		end    func(t *testing.T, w *crowded)
+		target error
+	}{
+		"close": {func(_ *testing.T, w *crowded) { w.Close() }, link.ErrClosed},
+		"a logout": {func(t *testing.T, w *crowded) {
+			// It does not wait for the end of the pause.
+			if err := w.LogOut(patient(t)); err != nil {
+				t.Errorf("the logout: %v", err)
+			}
+		}, link.ErrClosed},
+		"a cut": {func(t *testing.T, w *crowded) {
+			_, err := w.Ping(patient(t), []byte("cut"))
+			wantOutcome(t, "the ping that is cut", err, link.Unknown, fault.ErrTransport)
+		}, fault.ErrTransport},
+		"the end of the session": {func(t *testing.T, w *crowded) {
+			_, err := w.Ping(patient(t), []byte("over"))
+			wantOutcome(t, "the ping after the end", err, link.NotApplied, fault.ErrRefused)
+		}, fault.ErrRefused},
+	} {
+		noGoroutinesLeft(t, name, func(t *testing.T) {
+			w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
+				if string(r.Body) == "over" {
+					return s.Refuse(r.ID, "session_invalidated")
+				}
+				return cutOn(s, r)
+			})
+			w.isFull.Store(true)
+			first := w.ask(patient(t), "first")
+			w.rests(t, 100*time.Millisecond)
+			w.isFull.Store(false)
+			test.end(t, w)
+			wantTold(t, name, peer.Soon(t, "the end of the request", first), test.target)
+		})
+	}
+}
+
+// Requests that nobody waits for, and those that the link sends for itself.
+func TestRefusalsOfOthers(t *testing.T) {
+	noGoroutinesLeft(t, "a logout", func(t *testing.T) {
+		w := openCrowded(t, 1, nil)
+		w.isFull.Store(true)
+		limit, left := patient(t), make(chan error, 1)
+		go func() { left <- w.LogOut(limit) }()
+		calm := w.rests(t, 100*time.Millisecond)
+		w.isFull.Store(false)
+		close(calm)
+		wantAnswer(t, "the end of the logout", left)
+		wantEvents(t, w.server, "key", "logout")
+	})
+	for code, outcome := range map[string]link.Outcome{"rate_limited": link.NotApplied, "session_expired": link.NotApplied, "internal_error": link.Unknown, "": link.Unknown} {
+		noGoroutinesLeft(t, "given up, then "+code, func(t *testing.T) {
+			arrived, late := make(chan struct{}, 1), make(chan error, 1)
+			var slow uint32
+			w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
+				switch string(r.Body) {
+				case "slow":
+					slow = r.ID
+					arrived <- struct{}{}
+					return nil
+				case "go on":
+					if code == "" {
+						return errors.New("the end of the link")
+					}
+					return errors.Join(s.Refuse(slow, code), peer.Echo(s, r))
+				}
+				return peer.Echo(s, r)
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			go func() {
+				peer.Held(arrived)
+				cancel()
+			}()
+			_, err := w.DoLate(ctx, []byte("slow"), func(_ []byte, err error) { late <- err })
+			wantOutcome(t, "a request given up", err, link.Unknown, context.Canceled)
+			var failed *link.RequestError
+			if !errors.As(err, &failed) || !failed.UnderWay {
+				t.Errorf("the error does not say that the request is under way: %v", err)
+			}
+			_, err = w.Ping(patient(t), []byte("go on"))
+			if code == "" {
+				wantOutcome(t, "the ping at the end", err, link.Unknown, fault.ErrTransport)
+				w.Close()
+				if len(late) > 0 {
+					t.Errorf("the end of the link is taken for an answer: %v", <-late)
+				}
+				return
+			}
+			if err != nil {
+				t.Error(err)
+			}
+			err = peer.Soon(t, "the refusal", late)
+			wantOutcome(t, "the late refusal", err, outcome, &fault.Error{Kind: fault.Refused, Code: code})
+			if errors.As(err, &failed) && failed.UnderWay {
+				t.Error("a request that was refused is not under way")
+			}
+			if code != "session_expired" {
+				if code == "rate_limited" {
+					close(w.rests(t, 100*time.Millisecond))
+				}
+				mustEcho(t, w.Link, "its place is free")
+			}
+		})
+	}
+	noGoroutinesLeft(t, "the ping of a doubt", func(t *testing.T) {
+		w := openCrowded(t, 1, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "ping" {
+				return s.Refuse(r.ID, "rate_limited")
+			}
+			return peer.Echo(s, r)
+		})
+		// The refusal shows that the session lives.
+		_, err := w.DoDoubting(patient(t), []byte("doubt"), []byte("ping"), patience, func([]byte) bool { return true })
+		if err != nil || w.Err() != nil {
+			t.Errorf("a doubt that a refusal has settled: %v, %v", err, w.Err())
+		}
+		close(w.rests(t, 100*time.Millisecond))
+		mustEcho(t, w.Link, "the link goes on")
 	})
 }

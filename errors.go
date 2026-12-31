@@ -118,8 +118,10 @@ const (
 	// ErrResultTooLarge: the results are larger than query.MaxResultSize. What the batch has
 	// written may be in effect. A Cursor reads more.
 	ErrResultTooLarge Code = "result_too_large"
-	// ErrServerBusy: too much is at work. ErrRateLimited: too many logins or requests in a
-	// short time. The same succeeds later.
+	// ErrServerBusy: too much is at work. The same succeeds later.
+	// ErrRateLimited: the session has sent more requests than the server takes in a second. The
+	// client waits a moment and sends such a request again until its context ends, so this is
+	// never the Code of an error: errors.Is finds it behind that of what has ended the waiting.
 	ErrServerBusy  Code = "server_busy"
 	ErrRateLimited Code = "rate_limited"
 	// ErrCursorNotFound: the cursor was read to its end or closed, or its session is over.
@@ -444,7 +446,18 @@ func failed(err error, effects outcome.Effects, left Outcome) *Error {
 	case errors.As(err, &form):
 		e.Code, e.Place, e.Message = ErrInvalid, form.Path, form.Message
 	}
+	if request != nil && request.Refusal != nil {
+		e.held()
+	}
 	return e
+}
+
+// held says that the request was kept back, because the server had too many of the session, when
+// something else has ended the waiting. The server has not looked at it.
+func (e *Error) held() {
+	e.Message += "; the server had more requests of this session than it takes in a second (rate_limited), so this one was waiting"
+	e.Err = errors.Join(e.Err, ErrRateLimited)
+	e.Retryable = e.Retryable || e.Code == ErrCanceled
 }
 
 // take reads an error of the session or of the connection.
@@ -461,7 +474,7 @@ func (e *Error) take(cause *fault.Error) {
 	case fault.Refused:
 		// Another session is opened for the next request.
 		switch e.Code {
-		case ErrRateLimited, ErrSessionExpired, "session_invalidated", fault.CodePrimaryLogin:
+		case ErrSessionExpired, "session_invalidated", fault.CodePrimaryLogin:
 			e.Retryable = e.Outcome == NotApplied
 		}
 	}

@@ -220,7 +220,7 @@ func TestAGrantThatComesLate(t *testing.T) {
 	given := make(chan string, 1)
 	failed := make(chan error, 1)
 	go func() {
-		_, _, err := x.Subscribe(ctx, l, []byte("subscribe"), func(reply []byte) {
+		_, _, err := x.Subscribe(ctx, l, []byte("subscribe"), func(reply []byte, _ error) {
 			// Another request may be sent here.
 			_, err := x.Do(context.Background(), l, []byte("give up"))
 			given <- string(reply) + ", " + errorText(err)

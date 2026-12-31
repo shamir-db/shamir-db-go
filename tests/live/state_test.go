@@ -11,6 +11,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func isNamed(name string) query.Filter { return query.Field("name").Eq(name) }
@@ -272,6 +273,75 @@ func TestCursorOfManyRows(t *testing.T) {
 			}
 		}
 	}
+}
+
+// The client refuses the pages behind a key that the server refuses, and no others. Behind a
+// condition it lets every read pass, because the server may leave it out: so the server answers
+// for itself here.
+func TestPagesOfAServer(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	name, age := query.Field("name"), query.Field("age")
+	written := mustRun(t, client, db, query.Insert("users",
+		map[string]any{"name": "Ada", "age": 37}, map[string]any{"name": "Bo", "age": 12}, map[string]any{"name": "Kim", "age": 40}))
+	if written.Transaction == nil {
+		t.Fatal("the insert has no commit")
+	}
+	mustRun(t, client, db, ddl.CreateIndex("users", "by_name", ddl.Sorted(name)))
+	if err := client.WaitIndex(patient(t), db, "main", "users", "by_name", often); err != nil {
+		t.Fatal(err)
+	}
+	alone := func(read query.Query, options ...query.AddOption) query.Batch {
+		return query.NewBatch().Add("next", read, options...)
+	}
+	ask := func(batch query.Batch) (names []string, err error) {
+		results, err := client.Execute(patient(t), db, batch)
+		if err != nil {
+			return nil, err
+		}
+		for _, row := range results.Get("next").Rows {
+			names = append(names, fmt.Sprint(row.Fields["name"]))
+		}
+		return names, nil
+	}
+
+	page := byName("users").After("Ada")
+	right := page.Limit(5)
+	for what, read := range map[string]query.Query{
+		"a condition":     right.Where(age.Gt(1)),
+		"two fields":      right.OrderBy(age.Asc()).After("Ada", 37),
+		"the record id":   query.From("users").OrderBy(query.Identity().Asc()).After(value.NewRecordID()).Limit(5),
+		"no limit":        page,
+		"a limit of zero": page.Limit(0),
+		"a count":         right.CountTotal(),
+	} {
+		_, err := ask(alone(read))
+		wantRefusal(t, "a page with "+what, err, shamir.ErrInvalid, shamir.NotApplied)
+		_, err = ask(alone(read, query.When(query.Literal(1).Eq(1))))
+		wantRefusal(t, "at the server a page with "+what, err, shamir.ErrValidation, shamir.NotApplied)
+		for where, batch := range map[string]query.Batch{"a plan": alone(read.Explain()), "a transaction": alone(read).Transactional()} {
+			if _, err := ask(batch); err != nil {
+				t.Errorf("a page with %s in %s: %v", what, where, err)
+			}
+		}
+	}
+
+	for what, test := range map[string]struct {
+		batch query.Batch
+		want  []string
+	}{
+		"by the index":               {alone(right), []string{"Bo", "Kim"}},
+		"with a condition":           {alone(right.Where(age.Lt(20))).Transactional(), []string{"Bo"}},
+		"at an earlier moment":       {alone(query.From("users").OrderBy(age.Asc(), name.Asc()).After(12, "Bo").AsOf(query.AtVersion(written.Transaction.CommitVersion))), []string{"Ada", "Kim"}},
+		"of two fields, from Kim on": {alone(query.From("users").OrderBy(name.Desc(), age.Asc()).After("Kim", 40)).Transactional(), []string{"Bo", "Ada"}},
+	} {
+		if names, err := ask(test.batch); err != nil || !slices.Equal(names, test.want) {
+			t.Errorf("the page %s: %q, %v, want %q", what, names, err, test.want)
+		}
+	}
+	// Whether there is an index only the server knows.
+	_, err := ask(alone(query.From("users").OrderBy(age.Asc()).After(12).Limit(5)))
+	wantRefusal(t, "a page without an index", err, shamir.ErrValidation, shamir.NotApplied)
 }
 
 // journalOf reads the journal until it has as many commits of a table as the test has made.

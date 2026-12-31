@@ -210,36 +210,59 @@ func TestLimitsOfAServer(t *testing.T) {
 			})
 		},
 		"requests of one session in a second": own(func(ctx context.Context, client *shamir.Client, _ string, n int) error {
-			// The server lets so many through at once, and as many more in each second.
-			var answered atomic.Int64
-			var refusal error
+			// The server lets so many through at once, and as many more in each second. The client
+			// waits for a tenth of a second when there are more, so one with less time tells.
+			const callers, little = 30, 50 * time.Millisecond
+			var answered, late atomic.Int64
+			var end error
 			var once sync.Once
 			var work sync.WaitGroup
 			begun := time.Now()
 			until, stop := context.WithCancel(ctx)
 			defer stop()
-			for range 30 {
+			for range callers {
 				work.Go(func() {
 					for until.Err() == nil {
-						if err := client.Ping(ctx); err != nil {
-							once.Do(func() { refusal = err })
+						soon, cancel := context.WithTimeout(ctx, little)
+						err := client.Ping(soon)
+						cancel()
+						if errors.Is(err, shamir.ErrRateLimited) || err != nil && !errors.Is(err, shamir.ErrCanceled) {
+							once.Do(func() { end = err })
 							stop()
 							return
 						}
-						answered.Add(1)
+						if err != nil {
+							// On a slow machine its time may be over before the answer.
+							late.Add(1)
+						} else {
+							answered.Add(1)
+						}
 					}
 				})
 			}
 			work.Wait()
-			if !errors.Is(refusal, shamir.ErrRateLimited) {
-				return fmt.Errorf("after %d requests in %v there is %v", answered.Load(), time.Since(begun), refusal)
+			if !errors.Is(end, shamir.ErrRateLimited) {
+				return fmt.Errorf("after %d requests in %v there is %v", answered.Load()+late.Load(), time.Since(begun), end)
 			}
-			// Hardly more either: a hundredth is for clocks that go differently.
+			// Hardly more either: a hundredth is for clocks that go differently. Whether the server has
+			// taken the late ones nobody knows, so they count for the least and not for the most.
 			bound := float64(n) * (1 + time.Since(begun).Seconds()) * 1.01
-			if got := answered.Load(); got < int64(n) || float64(got) > bound {
-				return fmt.Errorf("%d requests were answered in %v", got, time.Since(begun))
+			if got := answered.Load(); got+late.Load() < int64(n) || float64(got) > bound {
+				return fmt.Errorf("%d requests have passed in %v, and %d had no answer in their time", got, time.Since(begun), late.Load())
 			}
-			return nil
+			// With time enough nobody hears of it.
+			var left atomic.Int64
+			left.Store(int64(n))
+			errs := make([]error, callers)
+			for i := range errs {
+				work.Go(func() {
+					for errs[i] == nil && left.Add(-1) >= 0 {
+						errs[i] = client.Ping(ctx)
+					}
+				})
+			}
+			work.Wait()
+			return errors.Join(errs...)
 		}),
 		"open cursors of a session": own(func(ctx context.Context, client *shamir.Client, db string, n int) error {
 			opened := 0

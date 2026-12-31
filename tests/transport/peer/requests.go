@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sync"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/session/frame"
@@ -51,6 +52,12 @@ func (s *Session) requests() {
 		if err != nil {
 			return
 		}
+		if full := s.server.Full; full != nil && full(r) {
+			if s.Refuse(r.ID, "rate_limited") != nil {
+				return
+			}
+			continue
+		}
 		if hex.EncodeToString(r.Body) == logout {
 			s.server.ForgetSession()
 			s.server.note("logout")
@@ -63,6 +70,23 @@ func (s *Session) requests() {
 		if handle(s, r) != nil {
 			return
 		}
+	}
+}
+
+// Once is for Full: each request is refused when it comes, and taken when the same comes again
+// as the next one.
+func Once() func(r Request) bool {
+	var mu sync.Mutex
+	var last []byte
+	return func(r Request) bool {
+		mu.Lock()
+		defer mu.Unlock()
+		if last != nil && bytes.Equal(last, r.Body) {
+			last = nil
+			return false
+		}
+		last = r.Body
+		return true
 	}
 }
 

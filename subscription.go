@@ -127,7 +127,10 @@ func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp)
 	got, err := c.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
 		// After another try.
 		settle()
-		reply, settled, err := c.exchange.Subscribe(ctx, s.link, body, func(reply []byte) {
+		reply, settled, err := c.exchange.Subscribe(ctx, s.link, body, func(reply []byte, err error) {
+			if err != nil {
+				return
+			}
 			// Nobody waits for the subscription any more.
 			if opened, err := s.late(reply); err == nil {
 				for _, id := range opened.Granted {

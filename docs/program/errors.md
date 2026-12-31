@@ -38,9 +38,9 @@ so it may go into a log.
 | `ErrUnknownTable` | there is no such table, or the user may not know of it |
 | `ErrTransactionConflict`, `ErrVersionConflict` | somebody else was faster |
 | `ErrConnection` | the server can not be reached, or the connection has broken |
-| `ErrCanceled` | the context has ended; `errors.Is` finds the error of the context too |
+| `ErrCanceled` | the context has ended; `errors.Is` finds the error of the context too, and `ErrRateLimited` when the request was waiting because the program sends [more than 500 in a second](goroutines.md#many-at-once) |
 | `ErrLoginRefused` | the password or the key is wrong, or the account is locked; with a password every further call says so too, until [the client gets another one](goroutines.md#when-the-login-is-refused) |
-| `ErrServerBusy`, `ErrRateLimited` | too much at once, or more than [500 requests in a second](goroutines.md#many-at-once); the same succeeds later |
+| `ErrServerBusy` | the server has too much to do at once; the same succeeds later |
 
 ## What is in effect
 
@@ -86,7 +86,8 @@ again.
 
 The client sends nothing a second time that may have run. What certainly did not run, and can
 succeed later, it repeats as often as `Limits.Retries` allows, which is never unless you say
-so.
+so. One thing it repeats by itself, until the context ends: what the server did not take because
+there were too many requests in that second.
 
 ## When nobody knows
 

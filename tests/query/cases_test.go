@@ -46,6 +46,7 @@ var notBuilt = map[string]string{
 	"batch with sync indexes":            "without a transaction the option has no effect, so the builder refuses it",
 	"batch with async indexes":           "without a transaction the option has no effect, so the builder refuses it",
 	"read $query of everything":          "a whole result is equal to no value, so the builder refuses to compare with it",
+	"read after a key":                   "it has five values for the one field of its order, so the server and the builder refuse it",
 	"operation as it is written by hand": "it is no form of a builder",
 	"read computed":                      "the server compares only lower, upper, trim and length of a field, so the builder takes no `mod`",
 	"read $fn":                           noNow,

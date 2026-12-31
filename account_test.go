@@ -176,6 +176,18 @@ func TestChangePassword(t *testing.T) {
 	}
 }
 
+// The server has no room for a request when it comes first. The same is sent again, with the same
+// challenge and the same proof.
+func TestChangePasswordWithoutRoom(t *testing.T) {
+	server, addr := serve(t, changePassword, func(server *peer.Server) { server.Full = peer.Once() })
+	client := open(t, server, addr, shamir.Password(peer.Account, peer.Password))
+	if err := client.ChangePassword(patient(t), peer.Password, freshPassword, shamir.KeepActiveKeys); err != nil {
+		t.Fatal(err)
+	}
+	mustPing(t, client)
+	wantEvents(t, server, "password", "password changed", "password")
+}
+
 // The names of an account are one account in whatever letters, as for the server.
 func TestAccountInOtherLetters(t *testing.T) {
 	server, addr := serve(t, nil)

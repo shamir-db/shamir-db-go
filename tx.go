@@ -188,7 +188,7 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 	tx := &Tx{client: c, db: db, wait: settings.wait, turn: make(chan struct{}, 1)}
 	o := &opening{tx: tx}
 	for try := 0; ; {
-		o.missed, o.unanswered = false, false
+		o.missed, o.underWay = false, false
 		got, err := c.runBy(ctx, lowered, naming.Values, o.send)
 		if err == nil && got.reply.Kind != "tx_opened" {
 			err = &Error{Code: ErrProtocol, Message: "the server has answered with a " + got.reply.Kind + " and no transaction", Outcome: NotApplied}
@@ -212,7 +212,7 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 			err = &Error{Code: ErrCanceled, Outcome: NotApplied, Err: ended, Message: "the server still has a transaction of this session " +
 				"whose opening had no answer: it ends it after 30 seconds"}
 		}
-		if !o.unanswered {
+		if !o.underWay {
 			tx.at.give(tx)
 		}
 		return nil, storesNothing(err)
@@ -227,8 +227,9 @@ type opening struct {
 	tx *Tx
 	// missed: the link has ended before the server was asked.
 	missed bool
-	// unanswered: the server may still open it, although nobody waits for it.
-	unanswered bool
+	// underWay: the server may still open it, although nobody waits for it. Until its answer the
+	// place is taken.
+	underWay bool
 }
 
 // send asks as soon as the session has no other transaction.
@@ -262,22 +263,23 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 		}
 		c.transactions.ended(lost)
 	}
+	left := c.transactions.isLeft(s.session)
 	var answered atomic.Bool
-	reply, err := c.exchange.DoLate(ctx, s.link, body, func(reply []byte) {
+	reply, err := c.exchange.DoLate(ctx, s.link, body, func(reply []byte, err error) {
 		// Nobody waits for the transaction any more.
 		defer tx.at.give(tx)
-		if opened, err := s.late(reply); err == nil && opened.Refusal == nil {
-			unwanted := &Tx{db: tx.db, id: unsigned(opened.Get("tx_handle")), link: s.link, session: s.session}
-			var failure *Error
-			if err := c.undo(context.Background(), s.link, unwanted.rollback(), nil); errors.As(err, &failure) && failure.Fault == nil {
-				// The session may have it still, and the next one begins with its end.
-				c.transactions.abandon(unwanted)
-			}
+		if isUnclear(err) {
+			// The server has failed over it, and may have opened one whose number nobody knows.
+			return
 		}
-		answered.Store(true)
-		c.transactions.heard(s.session)
+		opened := err == nil && c.dropLate(s, tx.db, reply)
+		if opened || !left {
+			answered.Store(true)
+			c.transactions.heard(s.session)
+		}
 	})
-	if o.unanswered = isUnanswered(err); o.unanswered {
+	o.underWay = isUnderWay(err)
+	if isUnclear(err) {
 		c.transactions.unheardIn(s.session)
 		if answered.Load() {
 			// The answer was faster.
@@ -285,6 +287,22 @@ func (o *opening) send(ctx context.Context, s sent, body []byte) ([]byte, error)
 		}
 	}
 	return reply, err
+}
+
+// dropLate rolls back a transaction that the server has opened when nobody waited for it any more.
+// It says whether the reply has opened one.
+func (c *Client) dropLate(s sent, db string, reply []byte) bool {
+	opened, err := s.late(reply)
+	if err != nil || opened.Refusal != nil || opened.Kind != "tx_opened" {
+		return false
+	}
+	unwanted := &Tx{db: db, id: unsigned(opened.Get("tx_handle")), link: s.link, session: s.session}
+	var failure *Error
+	if err := c.undo(context.Background(), s.link, unwanted.rollback(), nil); errors.As(err, &failure) && failure.Fault == nil {
+		// The session may have it still, and the next one begins with its end.
+		c.transactions.abandon(unwanted)
+	}
+	return true
 }
 
 // opened: the server has opened the transaction.
@@ -426,7 +444,7 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 			clear(body)
 			return nil, failure
 		}
-		return tx.client.exchange.DoLate(ctx, s.link, body, func([]byte) { tx.confirmed() })
+		return tx.client.exchange.DoLate(ctx, s.link, body, func(reply []byte, err error) { tx.endedLate(s, reply, err) })
 	})
 	if err != nil {
 		return tx.uncommitted(ctx, err)
@@ -444,6 +462,19 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 	return transactionOf(members), nil
 }
 
+// endedLate hears the answer to a commit that nobody waits for any more: whether the server still
+// has the transaction.
+func (tx *Tx) endedLate(s sent, reply []byte, err error) {
+	if err == nil {
+		answer, unreadable := s.late(reply)
+		if unreadable != nil || answer.Refusal == nil || !isStillOpen(refusalOf(answer.Refusal)) {
+			tx.confirmed()
+			return
+		}
+	}
+	tx.passOn()
+}
+
 // codePending is what the server says of a write that is committed and not visible yet, where
 // it has no other place for that.
 const codePending Code = "write_committed_visibility_pending"
@@ -455,8 +486,11 @@ func (tx *Tx) uncommitted(ctx context.Context, err error) (*Transaction, error) 
 		return nil, err
 	}
 	done, confirmed := tx.judgeCommit(failure)
-	if confirmed {
+	switch {
+	case confirmed:
 		tx.confirmed()
+	case isUnclear(err) && !isUnderWay(err):
+		tx.passOn()
 	}
 	if done != nil {
 		return done, nil
@@ -491,8 +525,7 @@ func (tx *Tx) judgeCommit(failure *Error) (done *Transaction, confirmed bool) {
 			failure.Message = tx.reason()
 		}
 		confirmed = true
-	case isRefusal && failure.Transaction == nil && failure.Outcome == NotApplied:
-		// The server has refused it before it took the transaction.
+	case isRefusal && isStillOpen(failure):
 		tx.state, tx.why = txBroken, "the server has refused to commit the transaction ("+string(failure.Code)+"): only a rollback is left"
 	case isRefusal, failure.Outcome == Applied:
 		tx.finish(failure.Outcome, map[Outcome]string{NotApplied: whyAborted, Applied: whyCommitted, OutcomeUnknown: whyUnknown}[failure.Outcome])
@@ -534,7 +567,13 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 
 	ctx, cancel := forEnding(ctx)
 	defer cancel()
-	err := tx.client.undo(ctx, tx.link, tx.rollback(), tx.confirmed)
+	err := tx.client.undo(ctx, tx.link, tx.rollback(), func(err error) {
+		if err == nil {
+			tx.confirmed()
+		} else {
+			tx.passOn()
+		}
+	})
 	var failure *Error
 	switch {
 	case !errors.As(err, &failure), failure.Code == ErrTransactionNotFound:
@@ -542,10 +581,8 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		return nil
 	case failure.Fault != nil:
 		tx.confirmed()
-	case !isUnanswered(err):
-		// It was not sent, and the next transaction has to begin with it.
-		tx.client.transactions.abandon(tx)
-		tx.at.give(tx)
+	case !isUnderWay(err):
+		tx.passOn()
 	}
 	failure.Retryable = false
 	return storesNothing(err)
@@ -678,6 +715,18 @@ func (tx *Tx) elsewhere(s sent) *Error {
 func (tx *Tx) confirmed() {
 	tx.client.transactions.ended(tx)
 	tx.at.give(tx)
+}
+
+// passOn: the server may have the transaction still, and nobody ends it any more but the next one,
+// which begins with that.
+func (tx *Tx) passOn() {
+	tx.client.transactions.abandon(tx)
+	tx.at.give(tx)
+}
+
+// isStillOpen reports whether the server has refused a commit before it took the transaction.
+func isStillOpen(failure *Error) bool {
+	return failure.Transaction == nil && failure.Outcome == NotApplied && !slices.Contains(neverCommitted, failure.Code)
 }
 
 // endings are the refusals after which the server has the transaction no more, and

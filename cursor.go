@@ -88,7 +88,11 @@ func (c *Client) Cursor(ctx context.Context, db string, read query.Query, option
 	}
 	unread := func(context.Context) {}
 	got, err := c.runBy(ctx, lowered, naming.Values, func(ctx context.Context, s sent, body []byte) ([]byte, error) {
-		page, err := c.exchange.DoLate(ctx, s.link, body, func(page []byte) { giveUp(context.Background(), s, page) })
+		page, err := c.exchange.DoLate(ctx, s.link, body, func(page []byte, err error) {
+			if err == nil {
+				giveUp(context.Background(), s, page)
+			}
+		})
 		unread = func(ctx context.Context) { giveUp(ctx, s, page) }
 		return page, err
 	})

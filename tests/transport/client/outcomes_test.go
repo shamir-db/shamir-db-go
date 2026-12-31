@@ -422,7 +422,8 @@ func TestRetries(t *testing.T) {
 		}
 		return a.reply(batch(m(1, []any{})))
 	}
-	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Retries: 2}))
+	// One for the server that is busy. A second without room is not counted.
+	client, _ := start(t, d, shamir.WithLimits(shamir.Limits{Retries: 1}))
 	if _, err := client.Execute(patient(t), "app", inBatch["write"]); err != nil {
 		t.Fatal(err)
 	}
