@@ -285,12 +285,81 @@ func TestStatesOfAnIndex(t *testing.T) {
 		}
 	}
 	namedRequest := NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`)
-	namedReply, err := ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"op_id":"7","ddl_status":{"succeeded":{"completed_at":1,"completed_at_restart":2}}}}}}`), namedRequest)
+	namedReply, err := ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"op_id":"7","ddl_status":{"succeeded":{"completed_at":1,"completed_at_restart":2}}}},"execution_plan":[],"execution_time_us":0}}`), namedRequest)
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := namedReply.Results.Get("a")
 	if got.State != "succeeded" || got.CompletedAt == nil || *got.CompletedAt != 1 || got.CompletedAtRestart == nil || *got.CompletedAtRestart != 2 {
 		t.Errorf("named index completion is %+v", got)
+	}
+}
+
+func TestParseNamedReplyIndexFaultShapes(t *testing.T) {
+	const opID = "8C2kCzsB2fJy9MiZos1mS"
+	rootRequest := NamedJSON(`{"op":"get_ddl_op_status","db":"app","repo":"main","table":"users","op_id":"` + opID + `"}`)
+	batchRequest := NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`)
+	fault := `{"code":"rename_index_failed","repo":"main","path":["users","name"],"op_trace":["a"],"row_index":2}`
+	for _, test := range []struct {
+		name      string
+		request   Request
+		reply     string
+		wantBatch bool
+		wantValid bool
+	}{
+		{
+			name:      "root status decodes named fault",
+			request:   rootRequest,
+			reply:     `{"kind":"ddl_op_status","status":{"op_id":"` + opID + `","kind":{"rename_index2":{"old_name":"a","new_name":"b"}},"state":{"failed":{"fault":` + fault + `}}}}`,
+			wantValid: true,
+		},
+		{
+			name:    "root status rejects numeric code",
+			request: rootRequest,
+			reply:   `{"kind":"ddl_op_status","status":{"op_id":"` + opID + `","kind":{"rename_index2":{"old_name":"a","new_name":"b"}},"state":{"failed":{"fault":{"code":98}}}}}`,
+		},
+		{
+			name:      "batch status decodes named fault",
+			request:   batchRequest,
+			reply:     `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"ddl_status":{"failed":{"fault":` + fault + `}}}},"execution_plan":[],"execution_time_us":0}}`,
+			wantBatch: true,
+			wantValid: true,
+		},
+		{
+			name:      "batch status rejects numeric code",
+			request:   batchRequest,
+			reply:     `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"ddl_status":{"failed":{"fault":{"code":98}}}}},"execution_plan":[],"execution_time_us":0}}`,
+			wantBatch: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			parsed, err := ParseNamedReply([]byte(test.reply), test.request)
+			if !test.wantValid {
+				if parsed != nil || !errors.Is(err, ErrProtocol) {
+					t.Fatalf("ParseNamedReply = %+v, %v; want protocol error", parsed, err)
+				}
+				return
+			}
+			if err != nil || parsed == nil {
+				t.Fatalf("ParseNamedReply = %+v, %v; want valid reply", parsed, err)
+			}
+			var got object
+			if test.wantBatch {
+				result := parsed.Results.Get("a")
+				if result == nil || result.State != "failed" {
+					t.Fatalf("batch failed index status = %+v", result)
+				}
+				got = result.StateFault
+			} else {
+				decoded, err := Decode[receipt.IndexWork](parsed)
+				if err != nil || decoded.Status == nil || decoded.Status.State.State != "failed" {
+					t.Fatalf("root failed index status = %+v, %v", decoded, err)
+				}
+				got = decoded.Status.State.Fault
+			}
+			if got["code"] != "rename_index_failed" || got["repo"] != "main" || !reflect.DeepEqual(got["path"], []any{"users", "name"}) || !reflect.DeepEqual(got["op_trace"], []any{"a"}) || got["row_index"] != int64(2) {
+				t.Errorf("decoded failed index fault = %#v", got)
+			}
+		})
 	}
 }

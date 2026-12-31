@@ -61,7 +61,11 @@ func (l lister) ref(ref *schema.Ref) {
 
 func (l lister) members(owner string, members schema.Members) {
 	for _, member := range members.All() {
-		l.labels[owner+"."+member.Name] = true
+		label := owner + "." + member.Name
+		if l.skip(label) {
+			continue
+		}
+		l.labels[label] = true
 		l.ref(member.Type)
 	}
 }

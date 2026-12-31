@@ -105,8 +105,12 @@ batch
 
 A refusal of kind `error` is returned as `*shamir.Error`; its code and outcome are described in
 [Errors and outcomes](errors.md). If the text is truncated or otherwise unreadable, parsing fails
-with `ErrProtocol`. Its outcome is `NotApplied` for a read request, and `OutcomeUnknown` when a
-write may have run; do not retry a write blindly.
+with `ErrProtocol` and `OutcomeUnknown` for every request, including reads: the reply cannot prove
+what happened. Such errors are not retryable. A readable refusal is also `OutcomeUnknown` unless it
+explicitly gives `outcome`; retryability is true only when it explicitly says both `not_applied` and
+`retryable: true`. Transaction statuses that contradict that outcome make it unknown. A success
+reply is accepted only with committed transactions and receipts, including those in nested batches
+and loop turns.
 
 JSON has no word for some values, so they are objects with one member that begins with `$`. A
 builder writes them by itself; `ParseNamedReply` restores the Go values, and `Decode` makes the

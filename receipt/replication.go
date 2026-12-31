@@ -5,9 +5,16 @@ type Publications struct {
 	Publications []Publication `shamir:"publications"`
 }
 
-// Publication is what a server offers to replicas.
+// Publication is a publication row returned by ListPublications.
 type Publication struct {
 	Name   string  `shamir:"name"`
+	Scopes []Scope `shamir:"scopes"`
+}
+
+// ReplPublication is a publication advertised in a replication hello.
+// Its wire name is create_publication, unlike the name in a catalogue receipt.
+type ReplPublication struct {
+	Name   string  `shamir:"create_publication"`
 	Scopes []Scope `shamir:"scopes"`
 }
 
@@ -75,18 +82,18 @@ type ReplPull struct {
 
 // ReplRepoInfo is a repository advertised by the leader.
 type ReplRepoInfo struct {
-	Database       string          `shamir:"db"`
-	Repo           string          `shamir:"repo"`
-	CurrentVersion uint64          `shamir:"current_version"`
-	JournalFloor   uint64          `shamir:"journal_floor"`
-	RepoLineageID  []byte          `shamir:"repo_lineage_id"`
-	HistoryEpoch   *uint64         `shamir:"history_epoch"`
-	GapFirst       *uint64         `shamir:"gap_first"`
-	GapThrough     *uint64         `shamir:"gap_through"`
-	SchemaDigest   string          `shamir:"schema_digest,nullzero"`
-	SettledVersion *uint64         `shamir:"settled_version"`
-	Publications   []Publication   `shamir:"publications"`
-	Tables         []ReplTableInfo `shamir:"tables"`
+	Database       string            `shamir:"db"`
+	Repo           string            `shamir:"repo"`
+	CurrentVersion uint64            `shamir:"current_version"`
+	JournalFloor   uint64            `shamir:"journal_floor"`
+	RepoLineageID  []byte            `shamir:"repo_lineage_id"`
+	HistoryEpoch   *uint64           `shamir:"history_epoch"`
+	GapFirst       *uint64           `shamir:"gap_first"`
+	GapThrough     *uint64           `shamir:"gap_through"`
+	SchemaDigest   string            `shamir:"schema_digest,nullzero"`
+	SettledVersion *uint64           `shamir:"settled_version"`
+	Publications   []ReplPublication `shamir:"publications"`
+	Tables         []ReplTableInfo   `shamir:"tables"`
 }
 
 // ReplTableInfo describes a table's source incarnation.

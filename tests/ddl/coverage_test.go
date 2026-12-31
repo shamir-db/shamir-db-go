@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	ofQuery   = "package query builds it"
-	ofSession = "the client makes it of the secrets or the state of its session"
+	ofQuery    = "package query builds it"
+	ofSession  = "the client makes it of the secrets or the state of its session"
+	noDatabase = "db: the database has no name"
 )
 
 // elsewhere are the operations and the requests that are not built here, and why. Every
@@ -45,6 +46,20 @@ var elsewhere = map[string]string{
 	"DbRequest::change_password_verify":    ofSession,
 	"DbRequest::open_rest_session":         ofSession,
 	"DbRequest::issue_rest_nonces":         ofSession,
+
+	// These BatchRequest members have exact cases in tests/query/batches_test.go.
+	"BatchRequest.transactional":    ofQuery,
+	"BatchRequest.isolation":        ofQuery,
+	"BatchRequest.durability":       ofQuery,
+	"BatchRequest.index_visibility": ofQuery,
+	"BatchRequest.visibility_wait":  ofQuery,
+	"BatchRequest.return_all":       ofQuery,
+	"BatchRequest.return_only":      ofQuery,
+	"BatchRequest.limits":           ofQuery,
+	"QueryEntry.return_result":      ofQuery,
+	"QueryEntry.after":              ofQuery,
+	"QueryEntry.when":               ofQuery,
+	"QueryEntry.abort_on_skip":      ofQuery,
 
 	// A default is a value of package query.
 	"FilterValue": ofQuery,
@@ -145,6 +160,84 @@ func transactionCases() []testCase {
 	}
 }
 
+// Every batch member covered by query's batch cases is registered individually, not by
+// excluding the request or its transaction operation; other members remain checked.
+func TestBatchAndEntryMembersCoveredByQueryBatchCases(t *testing.T) {
+	tables, err := schema.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := tables.Ref("BatchRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels := usage.Of(root, func(label string) bool { return elsewhere[label] == ofQuery })
+	for _, name := range []string{
+		"transactional", "isolation", "durability", "index_visibility", "visibility_wait", "return_all", "return_only", "limits",
+	} {
+		label := "BatchRequest." + name
+		if root.Type.Members.Named(name) == nil {
+			t.Errorf("the wire has no %s", label)
+		}
+		if elsewhere[label] != ofQuery {
+			t.Errorf("%s is not registered as covered by query batch cases", label)
+		}
+		if labels[label] {
+			t.Errorf("%s was not skipped as covered by query batch cases", label)
+		}
+	}
+	for _, name := range []string{"return_result", "after", "when", "abort_on_skip"} {
+		label := "QueryEntry." + name
+		if tables.Type("QueryEntry").Members.Named(name) == nil {
+			t.Errorf("the wire has no %s", label)
+		}
+		if elsewhere[label] != ofQuery {
+			t.Errorf("%s is not registered as covered by query batch cases", label)
+		}
+		if labels[label] {
+			t.Errorf("%s was not skipped as covered by query batch cases", label)
+		}
+	}
+	if !labels["QueryEntry.op"] {
+		t.Error("QueryEntry.op was skipped instead of checked against the batch operation cases")
+	}
+	for _, name := range []string{"id", "queries"} {
+		if !labels["BatchRequest."+name] {
+			t.Errorf("unregistered BatchRequest.%s was skipped", name)
+		}
+	}
+	var txExecute *testCase
+	for _, c := range transactionCases() {
+		if c.name == "tx_execute" {
+			txExecute = &c
+			break
+		}
+	}
+	if txExecute == nil {
+		t.Fatal("no tx_execute request case")
+	}
+	decoded, err := msgpack.Decode(encode(t, lower(t, txExecute.request)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	used := usage.Labels{}
+	dbRequest, err := tables.Ref("DbRequest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := used.Add(dbRequest, decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !used["BatchRequest.scopes"] {
+		t.Error("the encoded tx_execute case has no BatchRequest.scopes member")
+	}
+	for _, broad := range []string{"BatchRequest", "DbRequest::tx_execute"} {
+		if _, excluded := elsewhere[broad]; excluded {
+			t.Errorf("%s broadly excludes transaction batch coverage", broad)
+		}
+	}
+}
+
 // Every public request form has an exact named representation.
 func TestPublicTransactionRequests(t *testing.T) {
 	for _, c := range transactionCases() {
@@ -183,18 +276,18 @@ func TestPublicTransactionRequestRefusals(t *testing.T) {
 		call request
 		want string
 	}{
-		{"begin without a database", query.BeginRequest("", "main"), "db: a database has no name"},
+		{"begin without a database", query.BeginRequest("", "main"), noDatabase},
 		{"begin without a repository", query.BeginRequest("app", ""), "repo: a repository has no name"},
 		{"begin with invalid isolation", query.BeginRequest("app", "main", query.Isolation("read_uncommitted")), `isolation: "read_uncommitted" is not one of snapshot, serializable, pessimistic`},
 		{"begin with two isolation levels", query.BeginRequest("app", "main", query.Snapshot, query.Serializable), "at most one isolation level is given"},
-		{"execute without a database", query.ExecuteInRequest("", 1, query.NewBatch()), "db: a database has no name"},
+		{"execute without a database", query.ExecuteInRequest("", 1, query.NewBatch()), noDatabase},
 		{"execute with invalid batch", query.ExecuteInRequest("app", 1, query.NewBatch().Add("", query.From("users"))), `operation "": an operation has no name`},
-		{"commit without a database", query.CommitRequest("", 1), "db: a database has no name"},
+		{"commit without a database", query.CommitRequest("", 1), noDatabase},
 		{"commit with two visibility waits", query.CommitRequest("app", 1, query.StrictVisibility(), query.StrictVisibility()), "at most one visibility wait is given"},
 		{"commit with an empty wait", query.CommitRequest("app", 1, query.VisibilityWait{}), "VisibilityWait: the wait is empty: use StrictVisibility or BoundedVisibility"},
 		{"commit with invalid duration", query.CommitRequest("app", 1, query.BoundedVisibility(-time.Millisecond)), "VisibilityWait: BoundedVisibility: -1ms is not a number of whole milliseconds"},
-		{"rollback without a database", query.RollbackRequest("", 1), "db: a database has no name"},
-		{"visibility without a database", query.WaitVisibleRequest("", "main", 1, query.StrictVisibility()), "db: a database has no name"},
+		{"rollback without a database", query.RollbackRequest("", 1), noDatabase},
+		{"visibility without a database", query.WaitVisibleRequest("", "main", 1, query.StrictVisibility()), noDatabase},
 		{"visibility without repository", query.WaitVisibleRequest("app", "", 1, query.StrictVisibility()), "repo: a repository has no name"},
 		{"visibility without wait", query.WaitVisibleRequest("app", "main", 1), "one visibility wait is required"},
 		{"visibility with multiple waits", query.WaitVisibleRequest("app", "main", 1, query.StrictVisibility(), query.StrictVisibility()), "exactly one visibility wait is required"},

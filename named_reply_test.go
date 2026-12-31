@@ -337,7 +337,7 @@ func mustRecordID(t *testing.T, text string) value.RecordID {
 
 func TestParseNamedReplyDecodeAndRefusal(t *testing.T) {
 	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"people":{"from":"users"}}}}`)
-	reply, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"people":{"records":[{"name":"Ada","age":38}]}}}}`), request)
+	reply, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"people":{"records":[{"name":"Ada","age":38}]}},"execution_plan":[],"execution_time_us":0}}`), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +350,7 @@ func TestParseNamedReplyDecodeAndRefusal(t *testing.T) {
 		t.Fatalf("Decode = %#v, %v", people, err)
 	}
 
-	empty, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"people":{"records":[]}}}}`), request)
+	empty, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"people":{"records":[]}},"execution_plan":[],"execution_time_us":0}}`), request)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,7 +370,7 @@ func TestParseNamedReplyDecodeAndRefusal(t *testing.T) {
 
 func TestParseNamedReplyDecodeExactTaggedValues(t *testing.T) {
 	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"values":{"from":"users"}}}}`)
-	text := []byte(`{"kind":"batch","response":{"results":{"values":{"records":[{"whole":{"$f64":"5"},"empty_bytes":{"$bin":""},"signed_small":{"$i64":"5"},"unsigned_small":{"$u64":"5"},"big_small":{"$big":"5"},"wide_signed":{"$i64":"-9007199254740993"},"wide_unsigned":{"$u64":"18446744073709551615"}}]}}}}`)
+	text := []byte(`{"kind":"batch","response":{"id":1,"results":{"values":{"records":[{"whole":{"$f64":"5"},"empty_bytes":{"$bin":""},"signed_small":{"$i64":"5"},"unsigned_small":{"$u64":"5"},"big_small":{"$big":"5"},"wide_signed":{"$i64":"-9007199254740993"},"wide_unsigned":{"$u64":"18446744073709551615"}}]}},"execution_plan":[],"execution_time_us":0}}`)
 	reply, err := shamir.ParseNamedReply(text, request)
 	if err != nil {
 		t.Fatal(err)
@@ -399,6 +399,37 @@ func TestParseNamedReplyDecodeExactTaggedValues(t *testing.T) {
 	}
 	if _, ok := fields["unsigned_small"].(uint64); !ok {
 		t.Errorf("$u64 value type = %T, want uint64", fields["unsigned_small"])
+	}
+}
+
+func TestParseNamedReplyRetainsSchemaExpressionDefaults(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"schema":{"get_table_schema":"users"}}}}`)
+	text := []byte(`{"kind":"batch","response":{"id":1,"results":{"schema":{"records":[{"schema":[{"path":["fn"],"type":"any","default":{"$fn":{"name":"math/abs","args":[]}}},{"path":["ref"],"type":"any","default":{"$ref":["age"]}},{"path":["expr"],"type":"any","default":{"$expr":{"op":"add","args":[1,2]}}},{"path":["cond"],"type":"any","default":{"$cond":{"if":{"op":"eq","field":["age"],"value":18},"then":"adult","else":null}}}]}]}},"execution_plan":[],"execution_time_us":0}}`)
+	reply, err := shamir.ParseNamedReply(text, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := reply.Results.Get("schema")
+	if result == nil || result.Receipt == nil {
+		t.Fatalf("schema result = %#v, want a receipt", result)
+	}
+	rules, ok := result.Receipt["schema"].([]any)
+	if !ok || len(rules) != 4 {
+		t.Fatalf("schema rules = %#v, want four rules", result.Receipt["schema"])
+	}
+	for i, tag := range []string{"$fn", "$ref", "$expr", "$cond"} {
+		rule, ok := rules[i].(map[string]any)
+		if !ok {
+			t.Fatalf("schema rule %d = %#v, want object", i, rules[i])
+		}
+		defaultValue, ok := rule["default"].(map[string]any)
+		if !ok || len(defaultValue) != 1 {
+			t.Errorf("schema rule %d default = %#v, want retained %s expression", i, rule["default"], tag)
+			continue
+		}
+		if _, ok := defaultValue[tag]; !ok {
+			t.Errorf("schema rule %d default = %#v, want retained %s expression", i, defaultValue, tag)
+		}
 	}
 }
 
@@ -433,13 +464,26 @@ func TestParseNamedReplyRefusalOutcomeAndRetryability(t *testing.T) {
 		outcome   shamir.Outcome
 		retryable bool
 	}{
-		{"single insert validation", insert, `{"kind":"error","code":"validation"}`, shamir.NotApplied, false},
-		{"single insert unique refusal", insert, `{"kind":"error","code":"unique_violation"}`, shamir.NotApplied, false},
-		{"read refusal", readAsOf, `{"kind":"error","code":"internal"}`, shamir.NotApplied, false},
+		{"single insert validation", insert, `{"kind":"error","code":"validation"}`, shamir.OutcomeUnknown, false},
+		{"single insert unique refusal", insert, `{"kind":"error","code":"unique_violation"}`, shamir.OutcomeUnknown, false},
+		{"read refusal", readAsOf, `{"kind":"error","code":"internal"}`, shamir.OutcomeUnknown, false},
 		{"unknown code on write", insert, `{"kind":"error","code":"unknown_fault(999)"}`, shamir.OutcomeUnknown, false},
-		{"retryable unknown outcome", cancelAndRead, `{"kind":"error","code":"lock_timeout"}`, shamir.OutcomeUnknown, true},
-		{"visibility timeout", readAsOf, `{"kind":"as_of_visibility_timeout","code":"internal","requested":9,"visible_through":7,"blocking_version":8}`, shamir.NotApplied, false},
+		{"explicit retryable not-applied outcome", cancelAndRead, `{"kind":"error","code":"lock_timeout","outcome":"not_applied","retryable":true}`, shamir.NotApplied, true},
+		{"visibility timeout", readAsOf, `{"kind":"as_of_visibility_timeout","code":"internal","requested":9,"visible_through":7,"blocking_version":8}`, shamir.OutcomeUnknown, false},
 		{"explicit outcome", readAsOf, `{"kind":"error","code":"internal","outcome":"applied"}`, shamir.Applied, false},
+		{"unknown outcome word", readAsOf, `{"kind":"error","code":"internal","outcome":"later","retryable":true}`, shamir.OutcomeUnknown, false},
+		{"not applied without retryable", readAsOf, `{"kind":"error","code":"internal","outcome":"not_applied"}`, shamir.NotApplied, false},
+		{"retryable without not applied", readAsOf, `{"kind":"error","code":"internal","retryable":true}`, shamir.OutcomeUnknown, false},
+		{"nonboolean retryable", readAsOf, `{"kind":"error","code":"internal","outcome":"not_applied","retryable":"true"}`, shamir.NotApplied, false},
+		{"contradictory aborted transaction", readAsOf, `{"kind":"error","code":"internal","outcome":"applied","retryable":true,"transaction":{"status":"aborted"}}`, shamir.OutcomeUnknown, false},
+		{"contradictory committed transaction", readAsOf, `{"kind":"error","code":"internal","outcome":"not_applied","retryable":true,"transaction":{"status":"committed"}}`, shamir.OutcomeUnknown, false},
+		{"malformed transaction receipt", readAsOf, `{"kind":"error","code":"internal","outcome":"not_applied","retryable":true,"transaction":7}`, shamir.OutcomeUnknown, false},
+		{"tx_conflict indeterminate transaction", insert, `{"kind":"error","code":"tx_conflict","outcome":"not_applied","retryable":true,"transaction":{"status":"indeterminate"}}`, shamir.OutcomeUnknown, false},
+		{"tx_conflict future transaction status", insert, `{"kind":"error","code":"tx_conflict","outcome":"not_applied","retryable":true,"transaction":{"status":"prepared"}}`, shamir.OutcomeUnknown, false},
+		{"tx_conflict empty transaction", insert, `{"kind":"error","code":"tx_conflict","outcome":"not_applied","retryable":true,"transaction":{}}`, shamir.OutcomeUnknown, false},
+		{"tx_conflict aborted transaction", insert, `{"kind":"error","code":"tx_conflict","outcome":"not_applied","retryable":true,"transaction":{"status":"aborted"}}`, shamir.NotApplied, true},
+		{"tx_conflict applied outcome", insert, `{"kind":"error","code":"tx_conflict","outcome":"applied","retryable":true}`, shamir.Applied, false},
+		{"tx_conflict unknown outcome", insert, `{"kind":"error","code":"tx_conflict","outcome":"unknown","retryable":true}`, shamir.OutcomeUnknown, false},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -499,12 +543,12 @@ func TestParseNamedReplyRejectsWrongKinds(t *testing.T) {
 	}{
 		{"pong for execute", "execute", `{"kind":"pong"}`},
 		{"non-pong for ping", "ping", `{"kind":"status"}`},
-		{"batch for wrong op", "ping", `{"kind":"batch","response":{"results":{}}}`},
+		{"batch for wrong op", "ping", `{"kind":"batch","response":{"id":1,"results":{},"execution_plan":[],"execution_time_us":0}}`},
 		{"status is invalid for commit", "tx_commit", `{"kind":"status","status":{}}`},
-		{"tx_batch for execute", "execute", `{"kind":"tx_batch","response":{"results":{}}}`},
+		{"tx_batch for execute", "execute", `{"kind":"tx_batch","response":{"id":1,"results":{},"execution_plan":[],"execution_time_us":0}}`},
 		{"wrong success for tx_execute", "tx_execute", `{"kind":"status"}`},
-		{"batch for tx_execute", "tx_execute", `{"kind":"batch","response":{"results":{}}}`},
-		{"malformed tx_batch results", "tx_execute", `{"kind":"tx_batch","response":{"results":[]}}`},
+		{"batch for tx_execute", "tx_execute", `{"kind":"batch","response":{"id":1,"results":{},"execution_plan":[],"execution_time_us":0}}`},
+		{"missing results", "tx_execute", `{"kind":"tx_batch","response":{"id":1,"results":[],"execution_plan":[],"execution_time_us":0}}`},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -566,10 +610,10 @@ func TestParseNamedReplyRootMatchesBothDirections(t *testing.T) {
 		wantError   bool
 	}{
 		{"reset shape stats is a direct reply", `{"kind":"shape_stats_reset"}`, reset, false},
-		{"direct op reply is not a batch result", `{"kind":"batch","response":{"results":{}}}`, shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"reset_shape_stats":true,"repo":"main"}}}}`), true},
+		{"direct op reply is not a batch result", `{"kind":"batch","response":{"id":1,"results":{},"execution_plan":[],"execution_time_us":0}}`, shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"reset_shape_stats":true,"repo":"main"}}}}`), true},
 		{"wrong operation cannot claim shape stats reset", `{"kind":"shape_stats_reset"}`, shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"list_shape_stats":true,"repo":"main"}}}}`), true},
 		{"as-of timeout cannot answer an ordinary read", `{"kind":"as_of_visibility_timeout","code":"internal"}`, shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"from":"users"}}}}`), true},
-		{"commit has committed reply", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"committed"}}`, commit, false},
+		{"commit has committed reply", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"committed","materialized":true}}`, commit, false},
 		{"pong cannot answer another root", `{"kind":"pong"}`, commit, true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -589,18 +633,63 @@ func TestParseNamedReplyRequiresResultObjectsAndChecksNestedAliases(t *testing.T
 	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"nested":{"batch":{"id":2,"queries":{"inner":{"from":"users"}}}}}}}`)
 	for _, test := range []struct {
 		name, response string
+		wantError      bool
 	}{
-		{"missing results", `{"id":1}`},
-		{"nil results", `{"id":1,"results":null}`},
-		{"scalar results", `{"id":1,"results":[]}`},
-		{"unknown nested alias", `{"id":1,"results":{"nested":{"value":{"other":{"records":[]}}}}}`},
-		{"nonobject nested results", `{"id":1,"results":{"nested":{"value":7}}}`},
+		{"missing results", `{"id":1,"execution_plan":[],"execution_time_us":0}`, true},
+		{"nil results", `{"id":1,"results":null,"execution_plan":[],"execution_time_us":0}`, true},
+		{"scalar results", `{"id":1,"results":[],"execution_plan":[],"execution_time_us":0}`, true},
+		{"unknown nested alias", `{"id":1,"results":{"nested":{"records":[],"value":{"other":{"records":[]}}}},"execution_plan":[],"execution_time_us":0}`, true},
+		{"nonobject nested results", `{"id":1,"results":{"nested":{"records":[],"value":7}},"execution_plan":[],"execution_time_us":0}`, true},
+		{"valid nested results", `{"id":1,"results":{"nested":{"records":[],"value":{"inner":{"records":[]}}}},"execution_plan":[],"execution_time_us":0}`, false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			text := `{"kind":"batch","response":` + test.response + `}`
 			reply, err := shamir.ParseNamedReply([]byte(text), request)
-			if reply != nil || !errors.Is(err, shamir.ErrProtocol) {
-				t.Fatalf("ParseNamedReply = %+v, %v; want protocol error", reply, err)
+			if test.wantError {
+				if reply != nil || !errors.Is(err, shamir.ErrProtocol) {
+					t.Fatalf("ParseNamedReply = %+v, %v; want protocol error", reply, err)
+				}
+			} else if reply == nil || err != nil {
+				t.Fatalf("ParseNamedReply = %+v, %v; want success", reply, err)
+			}
+		})
+	}
+}
+
+func TestParseNamedReplySkippedNestedResults(t *testing.T) {
+	for _, test := range []struct {
+		name, alias, malformedValue string
+	}{
+		{"batch in a batch", "nested", `[]`},
+		{"loop in another repository", "loop", `{}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := shamir.NamedJSON(sharedNamedRequest(t, test.name))
+			parse := func(result string) (*shamir.Reply, error) {
+				text := `{"kind":"batch","response":{"id":1,"results":{"` + test.alias + `":` + result + `},"execution_plan":[],"execution_time_us":0}}`
+				return shamir.ParseNamedReply([]byte(text), request)
+			}
+
+			reply, err := parse(`{"records":[],"skipped":true}`)
+			if err != nil || reply == nil {
+				t.Fatalf("skipped result without value: reply=%+v, err=%v", reply, err)
+			}
+			result := reply.Results.Get(test.alias)
+			if result == nil || !result.Skipped {
+				t.Fatalf("result = %#v, want public Skipped=true", result)
+			}
+
+			for _, malformed := range []struct {
+				name, result string
+			}{
+				{"missing value when not skipped", `{"records":[]}`},
+				{"malformed present value when skipped", `{"records":[],"skipped":true,"value":` + test.malformedValue + `}`},
+			} {
+				t.Run(malformed.name, func(t *testing.T) {
+					if got, err := parse(malformed.result); got != nil || !errors.Is(err, shamir.ErrProtocol) {
+						t.Fatalf("ParseNamedReply = %+v, %v; want protocol error", got, err)
+					}
+				})
 			}
 		})
 	}
@@ -608,7 +697,7 @@ func TestParseNamedReplyRequiresResultObjectsAndChecksNestedAliases(t *testing.T
 
 func TestParseNamedReplyEscapedAliasesAndNestedBatches(t *testing.T) {
 	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"$i64":{"from":"users"},"nested":{"batch":{"id":2,"queries":{"$fn":{"from":"users"}}}},"each":{"over":[1],"bind_row":"row","for_each":{"id":3,"queries":{"$expr":{"from":"users","where":{"op":"gte","field":["age"],"value":{"$param":"row"}}}}}}}}}`)
-	text := []byte(`{"kind":"batch","response":{"results":{"$map":{"$i64":{"records":[{"name":"Ada"}]},"nested":{"value":{"$map":{"$fn":{"records":[{"name":"Bo"}]}}}},"each":{"value":[{"$map":{"$expr":{"records":[{"name":"Cy"}]}}}]}}}}}`)
+	text := []byte(`{"kind":"batch","response":{"id":1,"results":{"$map":{"$i64":{"records":[{"name":"Ada"}]},"nested":{"records":[],"value":{"$map":{"$fn":{"records":[{"name":"Bo"}]}}}},"each":{"records":[],"value":[{"$map":{"$expr":{"records":[{"name":"Cy"}]}}}]}}},"execution_plan":[],"execution_time_us":0}}`)
 	reply, err := shamir.ParseNamedReply(text, request)
 	if err != nil {
 		t.Fatal(err)
@@ -626,14 +715,14 @@ func TestParseNamedReplyEscapedAliasesAndNestedBatches(t *testing.T) {
 
 func TestParseNamedReplyPlainRecordValuesAndMalformedRecords(t *testing.T) {
 	call := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"called":{"call":"people.audit","repo":"main"}}}}`)
-	reply, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"results":{"called":{"records":[{"$i64":"9007199254740993"}]}}}}`), call)
+	reply, err := shamir.ParseNamedReply([]byte(`{"kind":"batch","response":{"id":1,"results":{"called":{"records":[{"$i64":"9007199254740993"}]}},"execution_plan":[],"execution_time_us":0}}`), call)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := reply.Results.Get("called").Value; got != int64(9007199254740993) {
 		t.Errorf("single plain result = %#v, want %d", got, int64(9007199254740993))
 	}
-	text := []byte(`{"kind":"batch","response":{"results":{"called":{"records":["first",{"$u64":"18446744073709551615"}]}}}}`)
+	text := []byte(`{"kind":"batch","response":{"id":1,"results":{"called":{"records":["first",{"$u64":"18446744073709551615"}]}},"execution_plan":[],"execution_time_us":0}}`)
 	reply, err = shamir.ParseNamedReply(text, call)
 	if err != nil {
 		t.Fatal(err)
@@ -643,18 +732,18 @@ func TestParseNamedReplyPlainRecordValuesAndMalformedRecords(t *testing.T) {
 	}
 	read := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"people":{"from":"users"}}}}`)
 	for _, records := range []string{`null`, `{}`, `1`, `"not an array"`} {
-		text := `{"kind":"batch","response":{"results":{"people":{"records":` + records + `}}}}`
+		text := `{"kind":"batch","response":{"id":1,"results":{"people":{"records":` + records + `}},"execution_plan":[],"execution_time_us":0}}`
 		if reply, err := shamir.ParseNamedReply([]byte(text), read); reply != nil || !errors.Is(err, shamir.ErrProtocol) {
 			t.Errorf("records %s: reply=%+v err=%v", records, reply, err)
 		}
 	}
 	for _, corrupt := range []string{`null`, `{}`, `1`, `"not an array"`, `[1]`, `[{"table":5,"id":"8C2kCzsB2fJy9MiZos1mS"}]`, `[{"table":"users","id":5}]`, `[{"table":"users","id":"not-an-id"}]`} {
-		text := `{"kind":"batch","response":{"results":{"people":{"records":[],"corrupt_records":` + corrupt + `}}}}`
+		text := `{"kind":"batch","response":{"id":1,"results":{"people":{"records":[],"corrupt_records":` + corrupt + `}},"execution_plan":[],"execution_time_us":0}}`
 		if reply, err := shamir.ParseNamedReply([]byte(text), read); reply != nil || !errors.Is(err, shamir.ErrProtocol) {
 			t.Errorf("corrupt_records %s: reply=%+v err=%v", corrupt, reply, err)
 		}
 	}
-	validCorrupt := []byte(`{"kind":"batch","response":{"results":{"people":{"records":[],"corrupt_records":[{"table":"users","id":"8C2kCzsB2fJy9MiZos1mS"}]}}}}`)
+	validCorrupt := []byte(`{"kind":"batch","response":{"id":1,"results":{"people":{"records":[],"corrupt_records":[{"table":"users","id":"8C2kCzsB2fJy9MiZos1mS"}]}},"execution_plan":[],"execution_time_us":0}}`)
 	reply, err = shamir.ParseNamedReply(validCorrupt, read)
 	if err != nil || reply.Results.Get("people").Corrupt[0].Table != "users" {
 		t.Errorf("valid corrupt record = %+v, %v", reply, err)
@@ -664,25 +753,32 @@ func TestParseNamedReplyPlainRecordValuesAndMalformedRecords(t *testing.T) {
 func TestParseNamedReplyTransactionRefusals(t *testing.T) {
 	commit := shamir.NamedJSON(`{"op":"tx_commit","query_version":5,"db":"app","tx_handle":41}`)
 	write := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"transactional":true,"queries":{"a":{"insert_into":"users","values":[{"name":"Ada"}]}}}}`)
+	nestedWrite := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"outer":{"batch":{"id":2,"queries":{"inner":{"insert_into":"users","values":[{"name":"Ada"}]}}}}}}}`)
+	loopWrite := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"outer":{"over":[1],"bind_row":"row","for_each":{"id":3,"queries":{"inner":{"insert_into":"users","values":[{"name":"Ada"}]}}}}}}}`)
 	openTx := shamir.NamedJSON(`{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"a":{"insert_into":"users","values":[{"name":"Ada"}]}}}}`)
 	cases := []struct {
-		name, reply string
-		request     shamir.Request
-		code        shamir.Code
-		outcome     shamir.Outcome
-		retryable   bool
-		protocol    bool
+		name, reply, place string
+		request            shamir.Request
+		code               shamir.Code
+		outcome            shamir.Outcome
+		retryable          bool
+		protocol           bool
 	}{
-		{"abort code version conflict", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"aborted","abort_code":16}}`, commit, shamir.ErrVersionConflict, shamir.NotApplied, false, false},
-		{"rolled back transactional batch conflict", `{"kind":"batch","response":{"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"results":{}}}`, write, shamir.ErrTransactionConflict, shamir.NotApplied, true, false},
-		{"indeterminate transaction without reason", `{"kind":"batch","response":{"transaction":{"tx_id":41,"status":"indeterminate"},"results":{}}}`, write, shamir.Code("wal_outcome_unknown"), shamir.OutcomeUnknown, false, false},
-		{"aborted without reason or code", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"aborted"}}`, commit, shamir.Code("transaction_aborted"), shamir.NotApplied, false, false},
-		{"future status is indeterminate", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"prepared"}}`, commit, shamir.Code("wal_outcome_unknown"), shamir.OutcomeUnknown, false, false},
-		{"missing status", `{"kind":"tx_committed","transaction":{"tx_id":41}}`, commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
-		{"nontext status", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":7}}`, commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
-		{"malformed transaction", `{"kind":"tx_committed","transaction":7}`, commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
-		{"malformed transaction id", `{"kind":"tx_committed","transaction":{"tx_id":"41","status":"aborted"}}`, commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
-		{"open transaction is not retryable", `{"kind":"tx_batch","response":{"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"results":{}}}`, openTx, shamir.ErrTransactionConflict, shamir.NotApplied, false, false},
+		{"abort code version conflict", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"aborted","abort_code":16}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"rolled back transactional batch conflict", `{"kind":"batch","response":{"id":1,"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"results":{},"execution_plan":[],"execution_time_us":0}}`, "$.response.transaction.status", write, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"indeterminate transaction without reason", `{"kind":"batch","response":{"id":1,"transaction":{"tx_id":41,"status":"indeterminate"},"results":{},"execution_plan":[],"execution_time_us":0}}`, "$.response.transaction.status", write, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"aborted without reason or code", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"aborted"}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"future status is indeterminate", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"prepared"}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"missing status", `{"kind":"tx_committed","transaction":{"tx_id":41}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"nontext status", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":7}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"malformed transaction", `{"kind":"tx_committed","transaction":7}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"malformed transaction id with aborted status", `{"kind":"tx_committed","transaction":{"tx_id":"41","status":"aborted"}}`, "$.transaction.status", commit, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"missing tx_id aborted Rust receipt", `{"kind":"batch","response":{"results":{"a":{"records":[],"receipt":{"status":"aborted"}}}}}`, `$.response.results["a"].receipt.status`, write, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"uncommitted receipt", `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"receipt":{"tx_id":41,"status":"aborted"}}},"execution_plan":[],"execution_time_us":0}}`, `$.response.results["a"].receipt.status`, write, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"malformed receipt", `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"receipt":7}},"execution_plan":[],"execution_time_us":0}}`, `$.response.results["a"].receipt.status`, write, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"uncommitted nested receipt", `{"kind":"batch","response":{"id":1,"results":{"outer":{"records":[],"value":{"inner":{"records":[],"receipt":{"tx_id":41,"status":"indeterminate"}}}}},"execution_plan":[],"execution_time_us":0}}`, `$.response.results["outer"].value["inner"].receipt.status`, nestedWrite, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"uncommitted loop receipt", `{"kind":"batch","response":{"id":1,"results":{"outer":{"records":[],"value":[{"inner":{"records":[],"receipt":{"tx_id":41,"status":"aborted"}}}]}},"execution_plan":[],"execution_time_us":0}}`, `$.response.results["outer"].value[0]["inner"].receipt.status`, loopWrite, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
+		{"open transaction is not committed", `{"kind":"tx_batch","response":{"id":1,"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"results":{},"execution_plan":[],"execution_time_us":0}}`, "$.response.transaction.status", openTx, shamir.ErrProtocol, shamir.OutcomeUnknown, false, true},
 	}
 	for _, test := range cases {
 		t.Run(test.name, func(t *testing.T) {
@@ -697,8 +793,8 @@ func TestParseNamedReplyTransactionRefusals(t *testing.T) {
 			if failure.Code != test.code || failure.Outcome != test.outcome || failure.Retryable != test.retryable {
 				t.Errorf("code/outcome/retryable = %q/%v/%t, want %q/%v/%t", failure.Code, failure.Outcome, failure.Retryable, test.code, test.outcome, test.retryable)
 			}
-			if !test.protocol && (failure.Fault == nil || failure.Fault.Code != test.code) {
-				t.Errorf("transaction fault = %#v, want code %q", failure.Fault, test.code)
+			if test.place != "" && failure.Place != test.place {
+				t.Errorf("failure.Place = %q, want %q (err %v)", failure.Place, test.place, err)
 			}
 		})
 	}
@@ -706,17 +802,46 @@ func TestParseNamedReplyTransactionRefusals(t *testing.T) {
 
 func TestParseNamedReplyDoesNotTreatNestedUserValuesAsTransactions(t *testing.T) {
 	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"from":"users"}}}}`)
-	text := []byte(`{"kind":"batch","response":{"results":{"a":{"records":[{"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"receipt":{"tx_id":41,"status":"aborted"}}]}}}}`)
+	text := []byte(`{"kind":"batch","response":{"id":1,"results":{"a":{"records":[{"transaction":{"tx_id":41,"status":"aborted","reason":"tx_conflict"},"receipt":{"tx_id":41,"status":"aborted"}}]}},"execution_plan":[],"execution_time_us":0}}`)
 	if reply, err := shamir.ParseNamedReply(text, request); err != nil || reply == nil {
 		t.Fatalf("ParseNamedReply = %+v, %v; nested user data must remain data", reply, err)
 	}
 }
 
-func TestParseNamedReplyRejectsMalformedTransactionAbortCode(t *testing.T) {
+func TestParseNamedReplyDoesNotTreatFunctionValuesAsReceipts(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"call":"people.audit","repo":"main"}}}}`)
+	for _, order := range []string{
+		`{"receipt":{"status":"draft"}}`,
+		`{"records":[],"receipt":{"status":"draft"}}`,
+		`{"receipt":{"tx_id":7,"status":"draft"}}`,
+	} {
+		text := `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"value":{"order":` + order + `}}},"execution_plan":[],"execution_time_us":0}}`
+		if reply, err := shamir.ParseNamedReply([]byte(text), request); err != nil || reply == nil {
+			t.Errorf("function value %s: ParseNamedReply = %+v, %v", order, reply, err)
+		}
+	}
+}
+
+func TestParseNamedReplyRequiresOnlyCommittedTransactionStatus(t *testing.T) {
 	request := shamir.NamedJSON(`{"op":"tx_commit","query_version":5,"db":"app","tx_handle":41}`)
-	text := []byte(`{"kind":"tx_committed","transaction":{"tx_id":41,"status":"aborted","abort_code":"16"}}`)
-	if reply, err := shamir.ParseNamedReply(text, request); reply != nil || !errors.Is(err, shamir.ErrProtocol) {
-		t.Fatalf("ParseNamedReply = %+v, %v; want protocol error for nonnumeric abort_code", reply, err)
+	for _, test := range []struct {
+		name, reply string
+		wantError   bool
+	}{
+		{"valid committed receipt", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"committed"}}`, false},
+		{"valid committed receipt with abort code", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"committed","abort_code":16}}`, false},
+		{"invalid abort code type", `{"kind":"tx_committed","transaction":{"tx_id":41,"status":"committed","abort_code":"not-used"}}`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply, err := shamir.ParseNamedReply([]byte(test.reply), request)
+			if test.wantError {
+				if reply != nil || !errors.Is(err, shamir.ErrProtocol) {
+					t.Fatalf("ParseNamedReply = %+v, %v; want protocol error", reply, err)
+				}
+			} else if reply == nil || err != nil {
+				t.Fatalf("ParseNamedReply = %+v, %v; want valid committed receipt", reply, err)
+			}
+		})
 	}
 }
 
@@ -730,11 +855,11 @@ func TestParseNamedReplyRejectsMismatchAndHostileText(t *testing.T) {
 		request shamir.Request
 		outcome shamir.Outcome
 	}{
-		{"wrong alias", []byte(`{"kind":"batch","response":{"results":{"other":{"records":[]}}}}`), read, shamir.NotApplied},
-		{"missing results", []byte(`{"kind":"batch","response":{"id":1}}`), read, shamir.NotApplied},
-		{"truncated", []byte(`{"kind":"batch","response":`), read, shamir.NotApplied},
-		{"depth", []byte(`{"kind":"pong","extra":` + strings.Repeat("[", 257) + `0` + strings.Repeat("]", 257) + `}`), depthRequest, shamir.NotApplied},
-		{"oversize", []byte(`{"kind":"pong","extra":"` + strings.Repeat("x", 16<<20) + `"}`), depthRequest, shamir.NotApplied},
+		{"wrong alias", []byte(`{"kind":"batch","response":{"id":1,"results":{"other":{"records":[]}},"execution_plan":[],"execution_time_us":0}}`), read, shamir.OutcomeUnknown},
+		{"missing results", []byte(`{"kind":"batch","response":{"id":1}}`), read, shamir.OutcomeUnknown},
+		{"truncated", []byte(`{"kind":"batch","response":`), read, shamir.OutcomeUnknown},
+		{"depth", []byte(`{"kind":"pong","extra":` + strings.Repeat("[", 257) + `0` + strings.Repeat("]", 257) + `}`), depthRequest, shamir.OutcomeUnknown},
+		{"oversize", []byte(`{"kind":"pong","extra":"` + strings.Repeat("x", 16<<20) + `"}`), depthRequest, shamir.OutcomeUnknown},
 		{"write truncated", []byte(`{"kind":"batch","response":`), write, shamir.OutcomeUnknown},
 	}
 	for _, test := range cases {
