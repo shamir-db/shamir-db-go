@@ -169,6 +169,53 @@ func TestGivenValuesAreCopied(t *testing.T) {
 	}
 }
 
+// The same for a struct, whose lists and pointers are still those of the caller.
+func TestAGivenStructIsCopied(t *testing.T) {
+	number := 1
+	given := everything{
+		Age: &number, Balance: "1", Key: []byte{1}, Levels: []level{"a"}, Others: []*town{{City: "Bonn"}},
+		Counts: map[level]int64{"a": 1}, List: value.List{1}, Anything: []any{1}, Hugest: big.NewInt(1),
+	}
+	records := []everything{given}
+	request := of(query.NewBatch().Add("a", query.Insert("users", records)).Add("b", query.UpdateAll("users", &given)))
+	before := namedText(t, request)
+
+	number, records[0].Active, given.Active = 9, true, true
+	given.Key[0], given.Levels[0], given.Others[0].City = 9, "b", "Rome"
+	given.Counts["a"], given.List[0], given.Anything.([]any)[0] = 9, 9, 9
+	given.Hugest.SetInt64(9)
+	if after := namedText(t, request); after != before {
+		t.Errorf("\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+// Many goroutines meet a type at the same moment, which contains itself; `go test -race` watches
+// how its tags are read.
+func TestATypeThatManyMeetAtOnce(t *testing.T) {
+	type parent struct {
+		Name     string            `shamir:"name"`
+		Children []*parent         `shamir:"children"`
+		ByName   map[string]parent `shamir:"by_name"`
+	}
+	family := parent{Name: "Ada", Children: []*parent{{Name: "Bo"}}, ByName: map[string]parent{"x": {Name: "Kim"}}}
+	const none = `"by_name":null,"children":null`
+	want := `{"by_name":{"x":{` + none + `,"name":"Kim"}},"children":[{` + none + `,"name":"Bo"}],"name":"Ada"}`
+	begin := make(chan struct{})
+	var group sync.WaitGroup
+	for range 32 {
+		group.Go(func() {
+			<-begin
+			for _, op := range []query.Operation{query.Insert("users", family), query.UpdateAll("users", map[string]any{"in": &family})} {
+				if text, err := in(op).Named(); err != nil || !strings.Contains(string(text), want) {
+					t.Errorf("got %s, %v\nwant %s", text, err, want)
+				}
+			}
+		})
+	}
+	close(begin)
+	group.Wait()
+}
+
 // Whatever is printed of a builder says what it is and holds no value of the caller.
 func TestPrintedBuilders(t *testing.T) {
 	const secret = "hunter2"

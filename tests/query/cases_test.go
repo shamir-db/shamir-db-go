@@ -86,7 +86,7 @@ func allCases() []testCase {
 	var all []testCase
 	for _, cases := range [][]testCase{
 		filterCases(), literalCases(), expressionCases(), referenceCases(), selectionCases(), clauseCases(),
-		changeCases(), storedCases(), batchCases(), nestedCases(), subscriptionCases(), requestCases(),
+		changeCases(), storedCases(), structCases(), batchCases(), nestedCases(), subscriptionCases(), requestCases(),
 	} {
 		all = append(all, cases...)
 	}

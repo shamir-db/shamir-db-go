@@ -21,9 +21,9 @@
 // # Results
 //
 // A Result has rows as Go maps with the names of their fields, and the id of each record
-// apart from them. Decode makes structs of them; package receipt has the types for what the
-// administrative operations answer. Integers, floats and bytes keep their kind and their
-// value.
+// apart from them. Decode makes structs of them, and query.Insert, Update and Upsert write the
+// same structs; package receipt has the types for what the administrative operations answer.
+// Integers, floats and bytes keep their kind and their value.
 //
 // # Errors
 //

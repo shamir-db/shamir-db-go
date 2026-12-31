@@ -70,14 +70,14 @@ func (r *reader) eat(char byte) bool {
 
 func (r *reader) count() error {
 	r.values++
-	if r.values > maxValues {
+	if r.values > MaxValues {
 		return r.path.fail(KindLimit, tooMany)
 	}
 	return nil
 }
 
 var (
-	tooMany = fmt.Sprintf("a request holds at most %d values", maxValues)
+	tooMany = fmt.Sprintf("a request holds at most %d values", MaxValues)
 	tooDeep = fmt.Sprintf("nested deeper than %d levels", maxDepth)
 )
 

@@ -12,8 +12,8 @@ const (
 	MaxBytes = 16 << 20
 	// maxDepth is how deep arrays and objects are nested.
 	maxDepth = 256
-	// maxValues counts values and names together.
-	maxValues = 1 << 21
+	// MaxValues counts values and names together.
+	MaxValues = 1 << 21
 )
 
 // step leads from a value to one inside of it: a name, or an index when it is not -1.

@@ -49,7 +49,7 @@ which `shamir.TxIsolation` chooses:
 |---|---|---|
 | `query.Snapshot`, the default | sees one moment | the last writer wins: a value that was calculated from an old one overwrites the change of the other |
 | `query.Serializable` | the same | the commit fails, when a record that it has read was changed, or when another transaction of this kind has written where it has looked |
-| `query.Pessimistic` | locks the records that it touches | others of its kind wait; the commit fails, when anybody else has changed what it writes |
+| `query.Pessimistic` | locks the records that it touches | others of its kind wait; what anybody else has changed before the transaction writes the record is overwritten, and a change after that fails the commit |
 
 So whatever writes a value that it has calculated from one that it has read takes
 `query.Serializable`. Two things belong to it:
