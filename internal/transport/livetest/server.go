@@ -1,5 +1,5 @@
 // Package livetest runs the real server program for the tests that need it: those of
-// tests/live and the examples of the guide.
+// tests/live in both modules, and the examples of the guide.
 package livetest
 
 import (
@@ -51,11 +51,12 @@ type Config struct {
 	Password string
 }
 
-// Standard has the four listeners that a native client can use. Exporting is the same with a
-// directory for exports.
+// Standard has the four listeners that the main module can use. Exporting is the same with a
+// directory for exports, and QUIC with two more listeners for the module quic.
 var (
 	Standard  = Config{Text: with(native, "## It makes no exports."), Listeners: 4, Password: Password}
 	Exporting = Config{Text: with(native, "export_root: DIR/exports"), Listeners: 4, Password: Password}
+	QUIC      = Config{Text: with(native+overQUIC, "## It makes no exports."), Listeners: 6, Password: Password}
 )
 
 // with makes a configuration with these listeners. exports is a line about them. DIR stands for
@@ -68,7 +69,7 @@ func with(listeners, exports string) func(dir, local string) string {
 	}
 }
 
-// native are the listeners that a native client can use.
+// native are the listeners that the main module can use.
 const native = `    {
         kind: tcp
         addr: 127.0.0.1:0
@@ -89,6 +90,22 @@ const native = `    {
         kind: unix
         addr: LOCAL
         profile: plain
+    }
+`
+
+// overQUIC are the one for native clients and the one for browsers, which speaks another protocol.
+const overQUIC = `    {
+        kind: quic
+        addr: 127.0.0.1:0
+        profile: tls_exporter
+    }
+    {
+        kind: quic
+        addr: 127.0.0.1:0
+        profile: tls_no_export
+        browser_origin_allowlist: [
+            https://app.example.com
+        ]
     }
 `
 
@@ -224,7 +241,8 @@ func (s *Server) Run() (err error) {
 	return nil
 }
 
-// Endpoints are the listeners by the names of their transports: tls, plain, websocket, local.
+// Endpoints are the listeners by the names of their transports: tls, plain, websocket, local,
+// and with the configuration QUIC also quic and browser.
 func (s *Server) Endpoints() map[string]address.Endpoint { return s.endpoints }
 
 // Pin is the pin of the server as its log has it, or empty when it is not there.
@@ -235,6 +253,16 @@ func (s *Server) Log() *Log { return s.log }
 
 // Exited is closed when the program has ended. Then ExitCode tells how.
 func (s *Server) Exited() <-chan struct{} { return s.exited }
+
+// WaitExit waits until the program has ended, for example after Interrupt.
+func (s *Server) WaitExit() error {
+	select {
+	case <-s.exited:
+		return nil
+	case <-time.After(Patience):
+		return fmt.Errorf("the server has not ended in %v", Patience)
+	}
+}
 
 // ExitCode is what the program has ended with.
 func (s *Server) ExitCode() int { return s.command.ProcessState.ExitCode() }

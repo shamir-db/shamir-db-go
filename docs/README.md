@@ -61,7 +61,8 @@ An account may stand in it, `shamir+tcp://alice@db.example.com:7331`, and so may
 [pin of the server](server/users.md#the-pin-of-the-server). All ways can do the same.
 
 QUIC is a module of its own, `github.com/shamir-db/shamir-db-go/quic`, so that a program without it
-has no QUIC library. It can not be fetched yet: that needs a first version of this client.
+has no QUIC library; the [README](../README.md) of the repository shows how it is used. It can not
+be fetched yet: that needs a first version of this client.
 
 ## The shop of the examples
 

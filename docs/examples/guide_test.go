@@ -121,9 +121,13 @@ func filesUnder(t *testing.T, directory, suffix string) (paths []string) {
 	return paths
 }
 
+// ofQUIC has what a page shows of the module quic, which nothing in this module may import. Its
+// live tests run it.
+const ofQUIC = "../../quic/tests/live"
+
 func sources(t *testing.T) (all []source) {
 	t.Helper()
-	for _, path := range filesUnder(t, ".", ".go") {
+	for _, path := range append(filesUnder(t, ".", ".go"), filesUnder(t, ofQUIC, ".go")...) {
 		if filepath.Base(path) == "guide_test.go" || filepath.Dir(path) == filepath.Join("internal", "guide") {
 			continue
 		}
@@ -247,7 +251,7 @@ func TestPages(t *testing.T) {
 					}
 				}
 				if !found {
-					t.Errorf("%s:%d: no source of docs/examples has this block:\n%s", page, block.Line, block.Text)
+					t.Errorf("%s:%d: no source of docs/examples or quic/tests/live has this block:\n%s", page, block.Line, block.Text)
 				}
 			case filepath.Base(page) == firstSteps:
 			case block.Language == "sh":
@@ -389,7 +393,7 @@ func TestLinks(t *testing.T) {
 }
 
 // packages are those that the guide names.
-var packages = []string{"shamir", "admin", "ddl", "migrate", "migration", "query", "receipt", "value"}
+var packages = []string{"shamir", "admin", "ddl", "migrate", "migration", "query", "quic", "receipt", "value"}
 
 // names are the exported names of a package, those of members with their type: Client.Run.
 func names(t *testing.T, name string) map[string]bool {

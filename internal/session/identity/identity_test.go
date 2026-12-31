@@ -42,7 +42,8 @@ func TestBindings(t *testing.T) {
 	}
 	tcp := Binding{Listener: "tcp", Transport: TCP, Mode: TLSExporter, Exporter: bound}
 	socket := Binding{Listener: "ws", Transport: WebSocket, Mode: TLSExporter, Exporter: bound}
-	for _, b := range []Binding{plain, tcp, socket, LocalSocket()} {
+	quic := Binding{Listener: "quic", Transport: QUIC, Mode: TLSExporter, Exporter: bound}
+	for _, b := range []Binding{plain, tcp, socket, quic, LocalSocket()} {
 		if b.Check() != nil || !b.Equal(b) {
 			t.Errorf("%+v is refused", b)
 		}
@@ -50,7 +51,7 @@ func TestBindings(t *testing.T) {
 	if plain.Listener != "tcp" || LocalSocket().Listener != "unix" {
 		t.Error("the names of the listeners changed")
 	}
-	if tcp.Equal(plain) || tcp.Equal(socket) {
+	if tcp.Equal(plain) || tcp.Equal(socket) || tcp.Equal(quic) || socket.Equal(quic) {
 		t.Error("different channels are equal")
 	}
 	for _, bad := range []Binding{
@@ -63,7 +64,9 @@ func TestBindings(t *testing.T) {
 		{Listener: "tcp", Transport: TCP, Mode: 2, Exporter: bound},
 		{Listener: "ws", Transport: WebSocket, Mode: NoTLS, Exporter: zeros},
 		{Listener: "unix", Transport: Local, Mode: TLSExporter, Exporter: bound},
-		{Listener: "x", Transport: 4, Mode: TLSExporter, Exporter: bound},
+		{Listener: "quic", Transport: QUIC, Mode: NoTLS, Exporter: zeros},
+		{Listener: "quic", Transport: QUIC, Mode: TLSExporter, Exporter: zeros},
+		{Listener: "x", Transport: 5, Mode: TLSExporter, Exporter: bound},
 	} {
 		if err := bad.Check(); !errors.Is(err, fault.ErrLocal) {
 			t.Errorf("%+v: %v", bad, err)
@@ -146,15 +149,28 @@ func TestTLSBinding(t *testing.T) {
 	if want := (Binding{Listener: "ws", Transport: WebSocket, Mode: TLSExporter, Exporter: crypto.NewSecret(exporter)}); !socket.Equal(want) {
 		t.Error("the WebSocket binding differs")
 	}
+	quic, err := QUICTLS(client.ConnectionState())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The number and the name are those of TRANSPORT_QUIC.md, 1.
+	if want := (Binding{Listener: "quic", Transport: 4, Mode: 1, Exporter: crypto.NewSecret(exporter)}); !quic.Equal(want) {
+		t.Error("the QUIC binding differs")
+	}
 	other, _, _, _ := tlsPair(t, tls.VersionTLS13)
 	if b, err := TLS(other.ConnectionState()); err != nil || b.Equal(tcp) {
 		t.Errorf("two connections have one binding: %v", err)
 	}
 
 	old, _, _, _ := tlsPair(t, tls.VersionTLS12)
-	for name, state := range map[string]tls.ConnectionState{"TLS 1.2": old.ConnectionState(), "no handshake": {}} {
+	for name, state := range map[string]tls.ConnectionState{
+		"TLS 1.2": old.ConnectionState(), "no handshake": {}, "no exporter": {Version: tls.VersionTLS13, HandshakeComplete: true},
+	} {
 		if _, err := TLS(state); !errors.Is(err, fault.ErrLocal) {
 			t.Errorf("%s: %v", name, err)
+		}
+		if _, err := QUICTLS(state); !errors.Is(err, fault.ErrLocal) {
+			t.Errorf("%s for QUIC: %v", name, err)
 		}
 	}
 }

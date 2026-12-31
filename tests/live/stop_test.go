@@ -3,12 +3,7 @@ package live_test
 import (
 	"context"
 	"errors"
-	"os"
-	"os/exec"
-	"path/filepath"
-	"regexp"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -19,58 +14,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/receipt"
 )
 
-// silent is how a test passes without a check.
-var silent = regexp.MustCompile(`\b(t\.Logf?\(|runtime\.GOOS)`)
-
-// Without a server no test of this package passes: it is skipped, or fails where
-// SHAMIR_LIVE_REQUIRED is set. That is asked of all of them here, so of each new one too. The
-// CI job sets the variable, and wants every name that the sources have among those that passed.
-//
-// A test that finds that it can not run on this system, says so and returns has passed too. So
-// none of them says anything but an error, and none asks for the system.
-func TestNoneOfTheseGoesWithoutAServer(t *testing.T) {
-	sources, err := filepath.Glob("*_test.go")
-	if err != nil || len(sources) == 0 {
-		t.Fatalf("the sources are %q, %v", sources, err)
-	}
-	for _, source := range sources {
-		text, err := os.ReadFile(source)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if found := silent.Find(text); found != nil {
-			t.Errorf("%s has %q: a test that does not check what it promises has to fail", source, found)
-		}
-	}
-	program, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	without := func(required string, arguments ...string) string {
-		command := exec.Command(program, arguments...)
-		command.Env = append(os.Environ(), "SHAMIR_SERVER_BIN=", "SHAMIR_LIVE_REQUIRED="+required)
-		// It ends with an error when tests fail.
-		printed, _ := command.CombinedOutput()
-		return string(printed)
-	}
-	var tests []string
-	for line := range strings.Lines(without("", "-test.list=^Test")) {
-		if name := strings.TrimSpace(line); strings.HasPrefix(name, "Test") && name != t.Name() {
-			tests = append(tests, name)
-		}
-	}
-	if len(tests) == 0 {
-		t.Fatal("no test was found")
-	}
-	for required, want := range map[string]string{"": "SKIP", "1": "FAIL"} {
-		printed := without(required, "-test.v", "-test.skip=^"+t.Name()+"$")
-		for _, test := range tests {
-			if !strings.Contains(printed, "--- "+want+": "+test+" (") {
-				t.Errorf("%s: without a server and with SHAMIR_LIVE_REQUIRED=%q there is no %s of it", test, required, want)
-			}
-		}
-	}
-}
+func TestNoneOfTheseGoesWithoutAServer(t *testing.T) { livetest.NoneWithoutServer(t) }
 
 // wayToStop ends a server.
 type wayToStop struct {
@@ -98,10 +42,8 @@ func startOwn(t *testing.T) *livetest.Server {
 // ended waits for the end of a server that was stopped in this way.
 func ended(t *testing.T, own *livetest.Server, way wayToStop) {
 	t.Helper()
-	select {
-	case <-own.Exited():
-	case <-time.After(livetest.Patience):
-		t.Fatalf("the server has not ended in %v", livetest.Patience)
+	if err := own.WaitExit(); err != nil {
+		t.Fatal(err)
 	}
 	if way.inOrder && !own.Log().Has("shutting down") {
 		t.Errorf("the server did not hear that it has to stop, and has ended with the code %d", own.ExitCode())

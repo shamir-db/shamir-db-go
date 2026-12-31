@@ -566,8 +566,15 @@ func (l *Link) write() {
 		case r := <-l.queue:
 			err := l.send(r)
 			if errors.Is(err, net.ErrClosed) {
-				// The library closed the connection for the reader, which knows why.
-				<-l.over
+				// The connection has ended for the reader, which knows why. It may still have the
+				// last replies in front of it.
+				limit := time.NewTimer(l.config.Linger)
+				defer limit.Stop()
+				select {
+				case <-l.over:
+				case <-limit.C:
+					l.end(err)
+				}
 				return
 			}
 			if err != nil {

@@ -207,6 +207,36 @@ class LicenseReportTests(unittest.TestCase):
             ["example.org/unused: no matching package row in go-licenses report"],
         )
 
+    def test_the_other_module_of_the_repository_is_no_dependency(self):
+        own = licenses.REPOSITORY
+        modules = [own, "example.org/library"]
+        report = (
+            f"{own},Unknown,Unknown\n"
+            f"{own}/quic/internal/native,Unknown,Unknown\n"
+            "example.org/library,https://example.org/LICENSE,MIT\n"
+        )
+        for text in (report, "example.org/library,https://example.org/LICENSE,MIT\n"):
+            self.assertEqual(
+                licenses.check_report(
+                    text,
+                    own + "/quic",
+                    require_external=True,
+                    external_modules=modules,
+                    required_modules=modules,
+                ),
+                [],
+            )
+        # Only a path below the repository belongs to it.
+        self.assertEqual(
+            licenses.check_report(
+                f"{own}-fork,https://example.org/LICENSE,GPL-3.0-only\n",
+                own + "/quic",
+                require_external=True,
+                external_modules=[own + "-fork"],
+            ),
+            [f"{own}-fork: license 'GPL-3.0-only' is not allowed"],
+        )
+
     def test_used_module_without_a_row_fails(self):
         with mock.patch(
             "licenses.subprocess.run",

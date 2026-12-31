@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
@@ -106,12 +105,7 @@ func Stop() error {
 	if err := at.server.Interrupt(); err != nil {
 		return err
 	}
-	select {
-	case <-at.server.Exited():
-		return nil
-	case <-time.After(livetest.Patience):
-		return errors.New("the server does not stop")
-	}
+	return at.server.WaitExit()
 }
 
 // Start starts the server again, with all that it had.

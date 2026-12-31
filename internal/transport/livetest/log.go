@@ -95,6 +95,10 @@ func (l *Log) endpoints(local string) (map[string]address.Endpoint, error) {
 			name, way = "plain", address.Plain
 		case "Ws TlsExporter":
 			name, way = "websocket", address.WebSocket
+		case "Quic TlsExporter":
+			name, way = "quic", address.QUIC
+		case "Quic TlsNoExport":
+			name, way = "browser", address.QUIC
 		default:
 			continue
 		}

@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/shamir-db/shamir-db-go/docs/examples/internal/guide"
 	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
@@ -213,10 +212,8 @@ func (r *reader) startAgain() {
 	if err := r.server.Interrupt(); err != nil {
 		r.t.Fatal(err)
 	}
-	select {
-	case <-r.server.Exited():
-	case <-time.After(livetest.Patience):
-		r.t.Fatal("the server does not stop")
+	if err := r.server.WaitExit(); err != nil {
+		r.t.Fatal(err)
 	}
 	if err := r.server.Run(); err != nil {
 		r.t.Fatal(err)

@@ -39,6 +39,8 @@ func TestLog(t *testing.T) {
 		"INFO listener bound local_addr=127.0.0.1:4712 kind=Tcp profile=Some(Plain)",
 		"INFO listener bound local_addr=127.0.0.1:4713 kind=Ws profile=Some(TlsExporter)",
 		"INFO listener bound path=" + local + " kind=Unix profile=Some(Plain)",
+		"INFO listener bound local_addr=127.0.0.1:4714 kind=Quic profile=Some(TlsExporter)",
+		"INFO listener bound local_addr=127.0.0.1:4715 kind=Quic profile=Some(TlsNoExport)",
 	} {
 		if _, err := log.Write([]byte(line + "\n")); err != nil {
 			t.Fatal(err)
@@ -58,7 +60,7 @@ func TestLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for name, port := range map[string]string{"tls": "4711", "plain": "4712", "websocket": "4713"} {
+	for name, port := range map[string]string{"tls": "4711", "plain": "4712", "websocket": "4713", "quic": "4714", "browser": "4715"} {
 		if got := endpoints[name].DialAddress(); got != "127.0.0.1:"+port {
 			t.Errorf("%s is at %q", name, got)
 		}
@@ -88,7 +90,7 @@ func TestInterruptNeedsHelper(t *testing.T) {
 
 // Every configuration has as many listeners as it says, and no place is left open.
 func TestConfigurations(t *testing.T) {
-	for name, config := range map[string]Config{"Standard": Standard, "Exporting": Exporting} {
+	for name, config := range map[string]Config{"Standard": Standard, "Exporting": Exporting, "QUIC": QUIC} {
 		text := config.Text("/data/one", "/data/one/s.sock")
 		if got := strings.Count(text, "kind: "); got != config.Listeners {
 			t.Errorf("%s has %d listeners, and says %d", name, got, config.Listeners)

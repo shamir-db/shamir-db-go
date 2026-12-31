@@ -70,6 +70,12 @@
 - A guide in `docs`, from the start of a server to a program with migrations, subscriptions and
   login keys. Its examples run against a real server, and a test compares the pages with them.
 - Comments for all codes of the server that have a constant, and for what an operation answers.
+- QUIC, for addresses of the form `shamir+quic://db.example.com:7331`, with the option
+  `quic.Transport()` of the new module `github.com/shamir-db/shamir-db-go/quic`. It is a module
+  of its own, so that `github.com/quic-go/quic-go` comes only to those who use it.
+  `shamir.WithQUIC` is what it registers its connections with: the client makes the TLS
+  configuration, takes the value that binds the login out of the TLS state itself, and refuses a
+  connection that asks less of the server.
 
 ### Changed
 - `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session

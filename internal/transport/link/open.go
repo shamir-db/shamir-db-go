@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -327,6 +328,13 @@ func (x exchange) run(ctx, within context.Context, ch channel.Channel, h *login.
 			// The first frame of a reconnect has the handle of the session in it.
 			err = ch.Write(within, out)
 			clear(out)
+			if errors.Is(err, net.ErrClosed) {
+				// The server was faster than this frame. What its end means says the reader, as
+				// it does when the frame was faster.
+				if _, end := ch.Read(within, h.Limit()); end != nil {
+					err = end
+				}
+			}
 			if err != nil {
 				return nil, stage, overdue(ctx, within, h.Lost(err, ch.Cut()))
 			}

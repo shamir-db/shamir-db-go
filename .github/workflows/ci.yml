@@ -90,6 +90,17 @@ jobs:
             git ls-files --others --exclude-standard >&2
             exit 1
           fi
+      # A program without the module quic downloads and builds no QUIC library.
+      - name: No QUIC library in the main module
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          known="$(go list -m all && go list -deps -test ./...)"
+          if grep -F quic-go <<< "$known" || grep -F quic-go go.mod go.sum; then
+            echo 'the main module depends on quic-go, which belongs to the module quic' >&2
+            exit 1
+          fi
       - name: Vulnerability check
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
       - name: Dependency license policy
@@ -109,6 +120,48 @@ jobs:
           set -euo pipefail
           git add -A -- internal
           git diff --cached --exit-code --stat -- internal
+
+  # The Go commands of the job above end where another module begins. Its checks of the
+  # format and of the layout look at all files of the repository.
+  quic:
+    name: module quic / Go ${{ matrix.go }} / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        go: ['1.26.x', '1.27.x']
+    defaults:
+      run:
+        shell: bash
+        working-directory: quic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go }}
+          cache: false
+      - name: Vet
+        run: go vet ./...
+      - name: Staticcheck
+        if: ${{ !cancelled() }}
+        run: go run honnef.co/go/tools/cmd/staticcheck@v0.8.2 ./...
+      - name: Tests with race detector
+        if: ${{ !cancelled() }}
+        run: go test -race ./...
+      - name: Tidy check
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+      - name: Vulnerability check
+        if: ${{ !cancelled() }}
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+      - name: Dependency license policy
+        if: ${{ !cancelled() }}
+        run: python -B ../scripts/licenses.py
 
   # The tests against a real server, built from the commit the contract was
   # copied from and kept by that commit. The server repository is public.
@@ -187,10 +240,11 @@ jobs:
         with:
           go-version: '1.27.x'
           cache: false
-      # Each test and each example of the guide that the sources have is among those that
-      # passed, by its name; a skipped one, also a part of a test, fails the job. The examples
-      # stand in files of tests, so that nobody can import them. One package after the other:
-      # each starts servers of its own.
+      # Those of the main module with the examples of its guide, and those over QUIC of the other
+      # module. Each test and each example that the sources have is among those that passed, by
+      # its name; a skipped one, also a part of a test, fails the job. The examples stand in
+      # files of tests, so that nobody can import them. One package after the other: each starts
+      # servers of its own.
       - name: Live tests and the examples of the guide
         env:
           SHAMIR_LIVE_REQUIRED: '1'
@@ -202,24 +256,31 @@ jobs:
           test -x "$SHAMIR_SERVER_BIN"
           sha256sum "$SHAMIR_SERVER_BIN"
           log="$RUNNER_TEMP/live.log"
-          go test -race -count=1 -p 1 -timeout 15m -v ./tests/live ./docs/examples/... 2>&1 | tee "$log"
-          if grep -E '^[[:space:]]*--- SKIP' "$log"; then
-            echo 'a live test was skipped' >&2
-            exit 1
-          fi
-          git ls-files -- 'tests/live/*_test.go' 'docs/examples/*_test.go' | xargs cat |
-            sed -nE 's/^func ((Test|Example)[A-Za-z0-9_]*)\(.*/\1/p' | grep -vx TestMain | sort > "$RUNNER_TEMP/expected"
-          sed -nE 's/^--- PASS: ((Test|Example)[A-Za-z0-9_]*) .*/\1/p' "$log" | sort > "$RUNNER_TEMP/passed"
-          test -s "$RUNNER_TEMP/expected"
-          if ! diff "$RUNNER_TEMP/expected" "$RUNNER_TEMP/passed"; then
-            echo 'the tests that passed (>) are not those of the sources (<)' >&2
-            exit 1
-          fi
+          status=0
+          # live MODULE FOLDER... runs the packages in these folders and below them.
+          live() {
+            local module="$1"; shift
+            go -C "$module" test -race -count=1 -p 1 -timeout 15m -v "${@/%//...}" 2>&1 | tee "$log" || status=1
+            if grep -E '^[[:space:]]*--- SKIP' "$log"; then
+              echo "$module: a live test was skipped" >&2
+              status=1
+            fi
+            (cd "$module" && git ls-files -- "${@/%//*_test.go}" | xargs cat) |
+              sed -nE 's/^func ((Test|Example)[A-Za-z0-9_]*)\(.*/\1/p' | grep -vx TestMain | sort > "$RUNNER_TEMP/expected"
+            sed -nE 's/^--- PASS: ((Test|Example)[A-Za-z0-9_]*) .*/\1/p' "$log" | sort > "$RUNNER_TEMP/passed"
+            if ! [ -s "$RUNNER_TEMP/expected" ] || ! diff "$RUNNER_TEMP/expected" "$RUNNER_TEMP/passed"; then
+              echo "$module: the tests that passed (>) are not those of the sources (<)" >&2
+              status=1
+            fi
+          }
+          live . ./tests/live ./docs/examples
+          live quic ./tests/live
+          exit "$status"
 
   merge-gate:
     name: merge gate (required)
     if: always()
-    needs: [test, live]
+    needs: [test, quic, live]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -235,9 +296,10 @@ jobs:
       - name: Reject failed, skipped, or cancelled checks
         env:
           TEST_RESULT: ${{ needs.test.result }}
+          QUIC_RESULT: ${{ needs.quic.result }}
           LIVE_RESULT: ${{ needs.live.result }}
         run: |
-          if [ "$TEST_RESULT" != success ] || [ "$LIVE_RESULT" != success ]; then
-            echo "CI did not pass: test=$TEST_RESULT live=$LIVE_RESULT" >&2
+          if [ "$TEST_RESULT" != success ] || [ "$QUIC_RESULT" != success ] || [ "$LIVE_RESULT" != success ]; then
+            echo "CI did not pass: test=$TEST_RESULT quic=$QUIC_RESULT live=$LIVE_RESULT" >&2
             exit 1
           fi
