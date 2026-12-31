@@ -16,15 +16,15 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/quic"
-	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
 func patient(t testing.TB) context.Context {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), server.Patience)
+	ctx, cancel := context.WithTimeout(context.Background(), livetest.Patience)
 	t.Cleanup(cancel)
 	return ctx
 }
@@ -42,16 +42,16 @@ func trusting(t *testing.T) []shamir.Option {
 
 // openClient opens the public client of a server, whose address may be that of a relay. The
 // test closes it.
-func openClient(t *testing.T, s *server.Server, at address.Endpoint, transport shamir.Option) *shamir.Client {
+func openClient(t *testing.T, s *livetest.Server, at address.Endpoint, transport shamir.Option) *shamir.Client {
 	t.Helper()
-	client, err := shamir.Open(patient(t), at.String(), shamir.Password(server.Superuser, server.Password), append(trusting(t), transport)...)
+	client, err := shamir.Open(patient(t), at.String(), shamir.Password(livetest.Superuser, livetest.Password), append(trusting(t), transport)...)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
 		err := client.Close(context.Background())
 		select {
-		case <-s.Exited:
+		case <-s.Exited():
 			// A server of the test that was stopped can not confirm it.
 		default:
 			if err != nil {
@@ -97,12 +97,12 @@ func wantRefusal(t *testing.T, what string, err error, code shamir.Code) {
 // not have, because that module does not know this one. It has more of what goes over a
 // connection: two requests at once, pushes, and a reply that is larger than the window.
 func TestClientOverQUIC(t *testing.T) {
+	s := theServer(t)
 	for name, test := range map[string]func(t *testing.T, client, other *shamir.Client){
 		"records": records, "transactions": transactions, "subscriptions": subscriptions, "large reply": largeReply,
 	} {
 		t.Run(name, func(t *testing.T) {
-			s := server.Shared(t)
-			test(t, openClient(t, s, s.QUIC, quic.Transport()), openClient(t, s, s.QUIC, quic.Transport()))
+			test(t, openClient(t, s, endpoint(s), quic.Transport()), openClient(t, s, endpoint(s), quic.Transport()))
 		})
 	}
 }
@@ -231,16 +231,16 @@ func largeReply(t *testing.T, client, _ *shamir.Client) {
 }
 
 func TestWhatIsRefused(t *testing.T) {
-	s := server.Shared(t)
-	password := shamir.Password(server.Superuser, server.Password)
-	_, err := shamir.Open(patient(t), s.QUIC.String(), shamir.Password(server.Superuser, "another password"), append(trusting(t), quic.Transport())...)
+	s := theServer(t)
+	password := shamir.Password(livetest.Superuser, livetest.Password)
+	_, err := shamir.Open(patient(t), endpoint(s).String(), shamir.Password(livetest.Superuser, "another password"), append(trusting(t), quic.Transport())...)
 	wantRefusal(t, "a wrong password", err, shamir.ErrLoginRefused)
-	_, err = shamir.Open(patient(t), s.QUIC.String(), password, shamir.WithPin(shamir.Pin{1}), quic.Transport())
+	_, err = shamir.Open(patient(t), endpoint(s).String(), password, shamir.WithPin(shamir.Pin{1}), quic.Transport())
 	wantRefusal(t, "a wrong pin", err, shamir.ErrPinMismatch)
-	_, err = shamir.Open(patient(t), s.Browser.String(), password, append(trusting(t), quic.Transport())...)
+	_, err = shamir.Open(patient(t), s.Endpoints()["browser"].String(), password, append(trusting(t), quic.Transport())...)
 	wantRefusal(t, "the listener for browsers", err, shamir.ErrProtocol)
 	// The right one goes through, and ends the count of the failures.
-	if err := openClient(t, s, s.QUIC, quic.Transport()).Ping(patient(t)); err != nil {
+	if err := openClient(t, s, endpoint(s), quic.Transport()).Ping(patient(t)); err != nil {
 		t.Error(err)
 	}
 }

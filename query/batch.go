@@ -20,8 +20,8 @@ type Operation interface {
 // Batch is a list of operations that are sent together. Each has an alias, under which
 // its result comes back and by which others refer to it; a leading `@` is no part of it.
 //
-// Operations run in the order that their references need, see Result and DependsOn, and
-// otherwise at the same time. Without Transactional each of them commits by itself.
+// Operations run one after the other, in an order that their references need, see Result and
+// DependsOn; no other order is promised. Without Transactional each of them commits by itself.
 type Batch struct {
 	first form.First
 	// id is 1 when it is not given.
@@ -172,7 +172,8 @@ func (b Batch) Name(name string) Batch {
 	return b
 }
 
-// Transactional stores everything or nothing.
+// Transactional makes one transaction of the batch, which stores everything or nothing. All of
+// its tables are in one repository.
 func (b Batch) Transactional() Batch {
 	b.transactional = true
 	return b
@@ -345,10 +346,12 @@ func MaxExecutionTime(most time.Duration) LimitOption {
 	}
 }
 
-// MaxResultSize limits the bytes of the results, 10 MiB by default.
+// MaxResultSize limits the bytes of the results, 10 MiB by default. An answer holds 16 MiB: when
+// what comes back is larger, the server can not send it, and the connection breaks.
 func MaxResultSize(bytes uint64) LimitOption { return limit(maxResultSize, bytes) }
 
-// MaxNestingDepth limits batches inside of batches, 4 by default; 0 allows none.
+// MaxNestingDepth limits batches inside of batches, 4 by default; 0 allows none, and the server
+// reads no more than 9.
 func MaxNestingDepth(levels uint64) LimitOption { return limit(maxNestingDepth, levels) }
 
 // MaxIterations limits the turns of one ForEach, 1000 by default.
@@ -688,7 +691,8 @@ func (op SubscribeOp) Operation() form.Part {
 	return o.Part()
 }
 
-// UnsubscribeOp ends a subscription.
+// UnsubscribeOp is the operation that Unsubscribe makes. Subscription.Close of the client sends
+// it by itself.
 type UnsubscribeOp struct {
 	id    uint64
 	given bool

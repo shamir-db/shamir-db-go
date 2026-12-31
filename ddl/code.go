@@ -87,7 +87,7 @@ const (
 	Definer Security = "definer"
 )
 
-// CreateFunctionOp stores a function.
+// CreateFunctionOp is the operation that CreateFunction makes.
 type CreateFunctionOp struct {
 	operation
 	step
@@ -185,7 +185,7 @@ func AlterFunction(name string, how Optimization) AlterFunctionOp {
 	return AlterFunctionOp{operation: operation{made.Named("alter_function", name, "a function").Put("optimize", how.part(), "how")}}
 }
 
-// DropFunctionOp removes a function.
+// DropFunctionOp is the operation that DropFunction makes. It needs Confirm.
 type DropFunctionOp struct{ operation }
 
 // DropFunction removes a function. It needs Confirm.
@@ -272,7 +272,7 @@ func ListFunctionFoldersIn(parent string) Op {
 	return Op{operation{inFolder(made, "parent", parent)}}
 }
 
-// CreateValidatorOp stores a validator.
+// CreateValidatorOp is the operation that CreateValidator makes.
 type CreateValidatorOp struct {
 	operation
 	step
@@ -299,7 +299,7 @@ func (op CreateValidatorOp) Confirm() CreateValidatorOp {
 	return op
 }
 
-// DropValidatorOp removes a validator.
+// DropValidatorOp is the operation that DropValidator makes. It needs Confirm.
 type DropValidatorOp struct{ operation }
 
 // DropValidator removes a validator. It needs Confirm, and UnbindValidator before it for

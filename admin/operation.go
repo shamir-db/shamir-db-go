@@ -7,7 +7,7 @@ import (
 
 // StartBackup begins a copy of all data of this server into a directory of it, while it
 // goes on working. There is one at a time. BackupStatus says how far it is, Client.WaitBackup
-// waits for its end; only one that has come to that can be restored.
+// waits for its end; only one that has come to that can be restored. It is for a superuser.
 func StartBackup(to string) Op {
 	made := newOp("StartBackup", "start_backup", "to").Set("start_backup", true)
 	return Op{operation{made.Put("to", directory(to), "to")}}
@@ -19,13 +19,19 @@ func BackupStatus() Op { return flagged("BackupStatus", "backup_status") }
 // CancelBackup ends the backup that runs.
 func CancelBackup() Op { return flagged("CancelBackup", "cancel_backup") }
 
-// StartExportOp begins an export.
+// StartExportOp is the operation that StartExport makes.
 type StartExportOp struct{ operation }
 
 // StartExport begins an export of a part of the data into the directory that the server
-// is configured with, without the modules of functions. It is the only operation of its
-// batch, and the database is that of the request. ExportStatus of the same session says how
-// far it is and names the file, and Client.WaitExport waits for that.
+// is configured with. It is the only operation of its batch, and the database is that of the
+// request. ExportStatus of the same session says how far it is and names the file, and
+// Client.WaitExport waits for that. It is for a superuser.
+//
+// The server exports less than there is, and fails rather than leave something out in silence. A
+// table of the Scope must have no index, no rules and no group, and its repository must be a
+// durable one with the durability of the server. And the whole server must have no group, no
+// function, no validator, and no database to which a migration was ever applied. A backup takes
+// everything.
 func StartExport(scope Scope) StartExportOp {
 	made := draft.Operation("admin.StartExportOp", "StartExport",
 		"start_export", "database", "repo", "table", "schema_only",
@@ -33,7 +39,7 @@ func StartExport(scope Scope) StartExportOp {
 	return StartExportOp{operation{scope.put(made.Set("start_export", true), "database")}}
 }
 
-// SchemaOnly exports tables, indexes and rules without the records.
+// SchemaOnly leaves the records out. The same is refused as without it.
 func (op StartExportOp) SchemaOnly() StartExportOp {
 	op.made = op.made.Set("schema_only", true)
 	return op
@@ -57,7 +63,7 @@ const (
 	Everybody ActivityScope = "all"
 )
 
-// ActivityKind says what ListActivity shows.
+// ActivityKind says what ListActivity shows: whose sessions there are, or what they have open.
 type ActivityKind string
 
 // The kinds.
@@ -70,7 +76,7 @@ const (
 	Everything ActivityKind = "all"
 )
 
-// ListActivityOp shows what is running.
+// ListActivityOp is the operation that ListActivity makes.
 type ListActivityOp struct{ operation }
 
 // ListActivity shows what is running on this server, page by page: for CancelRequest,

@@ -248,7 +248,7 @@ func able(made draft.Object, capabilities []string) draft.Object {
 	return made.Put("capabilities", draft.Names(capabilities, "a capability"), "capabilities")
 }
 
-// PullOption changes ReplPullRequest.
+// PullOption changes ReplPullRequest: WaitForChanges or Capabilities.
 type PullOption func(*pull)
 
 type pull struct {

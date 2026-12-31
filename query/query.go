@@ -294,6 +294,12 @@ func (q Query) Page(number, size uint64) Query {
 
 // After goes on behind a row: the key holds its values of OrderBy, one for each of them.
 // Rows with an equal key are lost without AfterID. Limit says how many rows follow.
+//
+// Outside of a transaction the server does this only by a sorted index: OrderBy has one field, the
+// table has a ready ddl.Sorted index of it, and the query has a Limit and neither Where nor
+// CountTotal. In a query.Snapshot or query.Serializable transaction, a batch with Transactional
+// too, it needs none of this, and reads the whole table for each page. Distinct, GroupBy,
+// aggregates and History go with it nowhere. What does not fit is refused as `validation`.
 func (q Query) After(key ...any) Query {
 	part := form.Value(key, form.Data)
 	if len(key) == 0 {
@@ -680,7 +686,7 @@ type Aggregate struct {
 	err  error
 }
 
-// CountAll counts rows.
+// CountAll counts the rows, the COUNT(*) of SQL.
 func CountAll() Aggregate {
 	return Aggregate{head: value.Object{{Name: "type", Value: "count_all"}}, rows: true}
 }
@@ -688,16 +694,16 @@ func CountAll() Aggregate {
 // Count counts the rows whose value is not null.
 func Count(of Input) Aggregate { return aggregate("count", "Count", of) }
 
-// Sum adds up the values.
+// Sum adds up the values. Without any it is 0.
 func Sum(of Input) Aggregate { return aggregate("sum", "Sum", of) }
 
-// Avg is the mean of the values.
+// Avg is the mean of the values, and null without any.
 func Avg(of Input) Aggregate { return aggregate("avg", "Avg", of) }
 
-// Min is the least value.
+// Min is the least value, and null without any.
 func Min(of Input) Aggregate { return aggregate("min", "Min", of) }
 
-// Max is the greatest value.
+// Max is the greatest value, and null without any.
 func Max(of Input) Aggregate { return aggregate("max", "Max", of) }
 
 // AggregateFn is an aggregate of the function library: `median`, `stddev`, or
@@ -741,7 +747,7 @@ func over(o form.Object, of Input, step string) Aggregate {
 	return Aggregate{head: head, input: expression, err: form.In(part.Err, step)}
 }
 
-// Distinct takes equal values once.
+// Distinct takes equal values only once, for example to count how many different ones there are.
 func (a Aggregate) Distinct() Aggregate {
 	if a.rows && a.err == nil {
 		a.err = form.In(form.Refuse("it counts rows and cannot leave out equal ones: use Count of a field"), "CountAll")

@@ -110,9 +110,10 @@ type Gap struct {
 	// that has met purged history it is the last one that is missing.
 	At *uint64
 	// VisibleThrough is the version that new readers saw when the gap was met: a program that
-	// reads its tables anew after that goes on from it. It may be nil, for a subscription always:
-	// then ask Client.ChangesSince once more, and before the tables are read, because what is
-	// written between would be missing.
+	// reads its tables anew after that goes on from it. It may be nil: then ask
+	// Client.ChangesSince once more, and before the tables are read, because what is written
+	// between would be missing. For a subscription it is always nil: another one with Initial
+	// brings the records and what follows them.
 	VisibleThrough *uint64
 }
 
@@ -157,8 +158,11 @@ type Journal struct {
 }
 
 // ChangesSince reads the journal of a repository after a version: 0 is the beginning, and
-// Journal.Position or Commit.Version what a program has remembered. The user has to be an
-// administrator, or have the right to it.
+// Journal.Position or Commit.Version what a program has remembered.
+//
+// It is for a superuser, whatever rights others have: for them the error is ErrPermissionDenied.
+// They take Client.Subscribe with query.SubscribeOp.FromVersion, which reads the same journal
+// under the rights of the tables.
 //
 // A version belongs to one history of the repository. When that is dropped and made again, its
 // versions begin anew, and a former one leads to nothing, or into the middle of the new ones.
@@ -170,7 +174,9 @@ type Journal struct {
 // A program that has to know it stores receipt.Repo.LineageID and HistoryEpoch of
 // ddl.DescribeRepo beside the version, and compares them before it goes on, see the example. A
 // restart of the server changes neither, unless the records are kept in memory only, or commits
-// may be lost that a replica has got.
+// may be lost that a replica has got. That too is for a superuser. A subscription of an ordinary
+// user has another sign: a record of his own in the repository, whose id he keeps beside the
+// version. In another repository query.GetRecordRequest does not find it.
 //
 //	journal := client.ChangesSince("app", position)
 //	for commit, err := range journal.Commits(ctx) {

@@ -72,7 +72,7 @@ func (op GatedOp) Confirm() GatedOp {
 
 func confirmed(made draft.Object) draft.Object { return made.Set("hmac", draft.Confirmed) }
 
-// CreateUserOp makes a user.
+// CreateUserOp is the operation that CreateUser makes. It needs Confirm.
 type CreateUserOp struct{ operation }
 
 // CreateUser makes a user with a password. It needs Confirm. A user reads and writes
@@ -164,7 +164,7 @@ func DropUser(name string) DropOp {
 	return DropOp{operation{made.Named("drop_user", name, "a user")}}
 }
 
-// ListUsers lists the users.
+// ListUsers lists the users of the server with their numbers, which Chown and the groups take.
 func ListUsers() Op { return Op{operation{newOp("ListUsers", "list").Set("list", "users")}} }
 
 // GrantRole gives a user a label, see CreateUserOp.Roles. It needs Confirm.

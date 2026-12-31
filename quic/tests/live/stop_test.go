@@ -1,43 +1,53 @@
 // Package live_test runs the client over QUIC against a real shamir-server, as tests/live of
-// the main module does over the other transports, with the same package server.
+// the main module does over the other transports, with the same package livetest.
 package live_test
 
 import (
 	"bytes"
 	"errors"
 	"net"
-	"os"
 	"testing"
 	"time"
 
 	quicgo "github.com/quic-go/quic-go"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/quic"
 	"github.com/shamir-db/shamir-db-go/quic/internal/native"
 	"github.com/shamir-db/shamir-db-go/quic/tests/listen"
-	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
-func TestMain(m *testing.M) { os.Exit(server.Main(m)) }
+func TestMain(m *testing.M) { livetest.Main(m) }
+
+// theServer is the server of all tests that do not stop it.
+func theServer(t *testing.T) *livetest.Server {
+	t.Helper()
+	return livetest.Shared(t, livetest.QUIC)
+}
+
+// endpoint is the listener of a server for native clients over QUIC.
+func endpoint(s *livetest.Server) address.Endpoint { return s.Endpoints()["quic"] }
+
+func TestNoneOfTheseGoesWithoutAServer(t *testing.T) { livetest.NoneWithoutServer(t) }
 
 // A server that is stopped says so, and one that is killed says nothing. Both end what was open.
 func TestServerThatStops(t *testing.T) {
+	theServer(t)
 	soon := native.Limits{Idle: 3 * time.Second, KeepAlive: 500 * time.Millisecond}
-	type way struct {
-		stop      func(own *server.Server) error
+	for name, way := range map[string]struct {
+		stop      func(own *livetest.Server) error
 		transport shamir.Option
-	}
-	ways := map[string]way{"killed": {(*server.Server).Kill, shamir.WithQUIC(soon.Dial)}}
-	if server.CanInterrupt {
-		ways["in order"] = way{(*server.Server).Interrupt, quic.Transport()}
-	}
-	for name, way := range ways {
+	}{
+		"killed":   {(*livetest.Server).Kill, shamir.WithQUIC(soon.Dial)},
+		"in order": {(*livetest.Server).Interrupt, quic.Transport()},
+	} {
 		t.Run(name, func(t *testing.T) {
-			own := server.Own(t)
-			client := openClient(t, own, own.QUIC, way.transport)
+			own := livetest.Own(t, livetest.QUIC)
+			client := openClient(t, own, endpoint(own), way.transport)
 			db := newDatabase(t, client, "users")
 			users, err := client.Subscribe(patient(t), db, query.Subscribe(query.Watch("users")).Initial())
 			if err != nil {
@@ -60,7 +70,9 @@ func TestServerThatStops(t *testing.T) {
 			if name == "killed" && !errors.As(last, &silent) || name != "killed" && (!errors.As(last, &closed) || closed.ErrorCode != listen.CodeShutdown) {
 				t.Errorf("the connection has ended with %v", last)
 			}
-			peer.Soon(t, "the end of the server", own.Exited)
+			if err := own.WaitExit(); err != nil {
+				t.Error(err)
+			}
 		})
 	}
 }
@@ -69,14 +81,8 @@ func TestServerThatStops(t *testing.T) {
 // as soon as the client has acknowledged them, whether somebody has read them or not. It is the
 // test a_stopping_server_delivers_the_reply_it_has_written of the Rust client.
 func TestReplyOfAServerThatStops(t *testing.T) {
-	if !server.CanInterrupt {
-		// The rest of this package runs there, and TestNothingIsLostAtAClose has the same without
-		// a real server.
-		t.Log("the server can not be told to stop here")
-		return
-	}
-	own := server.Own(t)
-	relay := listen.NewRelay(t, own.QUIC)
+	own := livetest.Own(t, livetest.QUIC)
+	relay := listen.NewRelay(t, endpoint(own))
 	client := openClient(t, own, relay.Endpoint, quic.Transport())
 	db := newDatabase(t, client, "files")
 	const count, size = 4, 64 << 10
@@ -112,12 +118,15 @@ func TestReplyOfAServerThatStops(t *testing.T) {
 	if err := own.Interrupt(); err != nil {
 		t.Fatal(err)
 	}
+	wait("the word of the server that it stops", func() bool { return own.Log().Has("shutting down") })
+	// Another listener at the address succeeds as soon as that of the server is gone.
 	wait("the end of the listeners", func() bool {
-		conn, err := net.DialTimeout("tcp", own.Endpoints["tls"].DialAddress(), time.Second)
-		if err == nil {
-			_ = conn.Close()
+		free, err := net.Listen("tcp", own.Endpoints()["tls"].DialAddress())
+		if err != nil {
+			return false
 		}
-		return err != nil
+		_ = free.Close()
+		return true
 	})
 	relay.Lose(false)
 
@@ -133,5 +142,7 @@ func TestReplyOfAServerThatStops(t *testing.T) {
 			t.Errorf("a record has %d bytes", len(read))
 		}
 	}
-	peer.Soon(t, "the end of the server", own.Exited)
+	if err := own.WaitExit(); err != nil {
+		t.Error(err)
+	}
 }

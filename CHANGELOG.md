@@ -67,12 +67,20 @@
   `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
   `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
 - The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
+- A guide in `docs`, from the start of a server to a program with migrations, subscriptions and
+  login keys. Its examples run against a real server, and a test compares the pages with them.
+- Comments for all codes of the server that have a constant, and for what an operation answers.
 - QUIC, for addresses of the form `shamir+quic://db.example.com:7331`, with the option
   `quic.Transport()` of the new module `github.com/shamir-db/shamir-db-go/quic`. It is a module
   of its own, so that `github.com/quic-go/quic-go` comes only to those who use it.
   `shamir.WithQUIC` is what it registers its connections with: the client makes the TLS
   configuration, takes the value that binds the login out of the TLS state itself, and refuses a
   connection that asks less of the server.
+
+### Changed
+- `Client.WaitExport` gives `ErrNotFound`, as the other functions that wait do, when the session
+  has no export, for example because the client has logged in again meanwhile. It gave the code
+  `online_export_not_found`.
 
 ### Fixed
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the
@@ -88,3 +96,15 @@
 - The kinds of the operations of a schema migration were read one number too low.
 - The comment of `query.SubscribeOp.FromVersion`: the changes begin with that version, not
   after it.
+- The example of `Client.Subscribe` also goes on when the session has come to its end, which is
+  after 8 hours at the latest, and when the server is away for longer than an attempt waits for it.
+- The comments of `Client.ChangesSince`, `ddl.ChangesSince` and `ddl.DescribeRepo`: they are for a
+  superuser, and others have a subscription with `FromVersion`.
+- The comment of `query.Query.After` says when the server takes it: outside of a transaction only
+  with a sorted index of the one field of `OrderBy`, a `Limit` and no condition.
+- The comment of `admin.StartExport` says what the server does not export.
+- The comment of `Cursor`: a page costs the whole query only with an order that no index has, with
+  groups or with sums. Those of `PageSize` and `query.MaxResultSize`: an answer above 16 MiB breaks
+  the connection.
+- The comment of `query.Batch`: its operations run one after the other.
+- `OutcomeUnknown` advises no more to send what is missing: it may still come.

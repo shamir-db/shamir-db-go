@@ -1,59 +1,72 @@
-// Package live_test runs the client against a real shamir-server, see package server.
 package live_test
 
 import (
 	"context"
-	"os"
+	"errors"
 	"slices"
 	"testing"
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
-	"github.com/shamir-db/shamir-db-go/tests/live/server"
-	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
-const (
-	superuser     = server.Superuser
-	adminPassword = server.Password
-	patience      = server.Patience
-)
-
-func TestMain(m *testing.M) { os.Exit(server.Main(m)) }
-
-// theServer is the one of all tests.
-func theServer(t *testing.T) *server.Server {
-	t.Helper()
-	return server.Shared(t)
-}
+func TestNoneOfTheseGoesWithoutAServer(t *testing.T) { livetest.NoneWithoutServer(t) }
 
 // wayToStop ends a server.
 type wayToStop struct {
-	stop func(own *server.Server) error
+	stop func(own *livetest.Server) error
 	// inOrder: the server has time to write down how far its journals are complete.
 	inOrder bool
 }
 
 func overWaysToStop(t *testing.T, test func(t *testing.T, way wayToStop)) {
 	theServer(t)
-	ways := map[string]wayToStop{
-		"killed": {stop: (*server.Server).Kill},
-	}
-	if server.CanInterrupt {
-		ways["in order"] = wayToStop{stop: (*server.Server).Interrupt, inOrder: true}
-	}
-	for name, way := range ways {
+	for name, way := range map[string]wayToStop{
+		"killed":   {stop: (*livetest.Server).Kill},
+		"in order": {stop: (*livetest.Server).Interrupt, inOrder: true},
+	} {
 		t.Run(name, func(t *testing.T) { test(t, way) })
 	}
 }
 
-// openOwn opens a client of a server that may not be there any more when the client closes.
-func openOwn(t *testing.T, own *server.Server, transport string) *shamir.Client {
+// startOwn starts a server for this test alone.
+func startOwn(t *testing.T) *livetest.Server {
 	t.Helper()
-	client, err := shamir.Open(patient(t), own.Endpoints[transport].String(), shamir.Password(superuser, adminPassword),
+	return livetest.Own(t, livetest.Standard)
+}
+
+// ended waits for the end of a server that was stopped in this way.
+func ended(t *testing.T, own *livetest.Server, way wayToStop) {
+	t.Helper()
+	if err := own.WaitExit(); err != nil {
+		t.Fatal(err)
+	}
+	if way.inOrder && !own.Log().Has("shutting down") {
+		t.Errorf("the server did not hear that it has to stop, and has ended with the code %d", own.ExitCode())
+	}
+}
+
+// startAgain stops the server in this way and starts it once more on the same data.
+func startAgain(t *testing.T, own *livetest.Server, way wayToStop) {
+	t.Helper()
+	if err := way.stop(own); err != nil {
+		t.Fatal(err)
+	}
+	ended(t, own, way)
+	if err := own.Run(); err != nil {
+		t.Fatal(err)
+	}
+	livetest.ShowLog(t, own)
+}
+
+// openOwn opens a client of a server that may not be there any more when the client closes.
+func openOwn(t *testing.T, own *livetest.Server, transport string) *shamir.Client {
+	t.Helper()
+	client, err := shamir.Open(patient(t), own.Endpoints()[transport].String(), shamir.Password(superuser, adminPassword),
 		shamir.WithPins(&pinMemory{}), shamir.TrustNewServer())
 	if err != nil {
 		t.Fatal(err)
@@ -75,7 +88,7 @@ func endOf(t *testing.T, s *shamir.Subscription) (last error) {
 func TestServerThatStops(t *testing.T) { overWaysToStop(t, stopWhileOpen) }
 
 func stopWhileOpen(t *testing.T, way wayToStop) {
-	own := server.Own(t)
+	own := startOwn(t)
 	client := openOwn(t, own, "tls")
 	db := newDatabase(t, client, "users")
 	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada"}, map[string]any{"name": "Bo"}))
@@ -104,7 +117,7 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 	wantRefusal(t, "the subscription", endOf(t, users), shamir.ErrConnection, shamir.NotApplied)
 	_, err = tx.Commit(patient(t))
 	wantRefusal(t, "the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
-	peer.Soon(t, "the end of the server", own.Exited)
+	ended(t, own, way)
 	// The client tries to connect as long as the context lets it.
 	soon, cancel := context.WithTimeout(patient(t), time.Second)
 	defer cancel()
@@ -126,7 +139,7 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 func TestServerThatStartsAgain(t *testing.T) { overWaysToStop(t, goOnAfterRestart) }
 
 func goOnAfterRestart(t *testing.T, way wayToStop) {
-	own := server.Own(t)
+	own := startOwn(t)
 	// The ports of the other listeners are new each time.
 	client := openOwn(t, own, "local")
 	db := newDatabase(t, client, "users")
@@ -157,15 +170,8 @@ func goOnAfterRestart(t *testing.T, way wayToStop) {
 	want("the subscription", nextEvents(t, users, 1), "put Bo <nil>")
 	before, end := history(), journal.Position()
 
-	if err := way.stop(own); err != nil {
-		t.Fatal(err)
-	}
-	peer.Soon(t, "the end of the server", own.Exited)
+	startAgain(t, own, way)
 	wantRefusal(t, "the subscription", endOf(t, users), shamir.ErrConnection, shamir.NotApplied)
-	if err := own.Run(); err != nil {
-		t.Fatal(err)
-	}
-	own.ShowLog(t)
 
 	insert("Kim")
 	want("the same journal", journalOf(t, journal, 1), "put Kim <nil>")
@@ -181,5 +187,119 @@ func goOnAfterRestart(t *testing.T, way wayToStop) {
 	}
 	if after := history(); after.LineageID != before.LineageID || *after.HistoryEpoch != *before.HistoryEpoch {
 		t.Errorf("the history was %s %d, and is %s %d", before.LineageID, *before.HistoryEpoch, after.LineageID, *after.HistoryEpoch)
+	}
+}
+
+// A server is started again while a transaction is open and two loops are at work. Each of them
+// hears of it, none goes on in silence, and what begins anew finds all that was committed.
+func TestRestartInTheMiddleOfALoop(t *testing.T) { overWaysToStop(t, restartInTheMiddle) }
+
+func restartInTheMiddle(t *testing.T, way wayToStop) {
+	own := startOwn(t)
+	// The ports of the other listeners are new each time.
+	client := openOwn(t, own, "local")
+	db := newDatabase(t, client, "users")
+	insert := func(names ...string) query.InsertOp {
+		records := make([]map[string]any, len(names))
+		for i, name := range names {
+			records[i] = map[string]any{"name": name}
+		}
+		return query.Insert("users", records...)
+	}
+	mustRun(t, client, db, insert("Ada", "Bo", "Cy", "Di", "Ed"))
+	watch := query.Subscribe(query.Watch("users"))
+	users := subscribe(t, client, db, watch)
+	cursor, err := client.Cursor(patient(t), db, byName("users"), shamir.PageSize(2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := client.Begin(patient(t), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Run(patient(t), insert("nobody")); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, client, db, insert("Fay"))
+
+	var changes, rows []string
+	var noEvents, noRows error
+	for event, err := range users.Events(patient(t)) {
+		if noEvents = err; err != nil {
+			continue
+		}
+		changes = append(changes, event.Change.Fields["name"].(string))
+		if len(changes) > 1 {
+			continue
+		}
+		for row, err := range cursor.Rows(patient(t)) {
+			if noRows = err; err != nil {
+				continue
+			}
+			if rows = append(rows, row.Fields["name"].(string)); len(rows) == 1 {
+				startAgain(t, own, way)
+			}
+		}
+	}
+	// The rest of the page was here already.
+	if want := []string{"Ada", "Bo"}; !slices.Equal(rows, want) {
+		t.Errorf("the cursor has given %q, want %q", rows, want)
+	}
+	wantRefusal(t, "the cursor", noRows, shamir.ErrCursorNotFound, shamir.NotApplied)
+	if want := []string{"Fay"}; !slices.Equal(changes, want) {
+		t.Errorf("the subscription has given %q, want %q", changes, want)
+	}
+	wantRefusal(t, "the subscription", noEvents, shamir.ErrConnection, shamir.NotApplied)
+	_, err = tx.Run(patient(t), query.From("users"))
+	wantRefusal(t, "a request of the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	_, err = tx.Commit(patient(t))
+	wantRefusal(t, "the commit of the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Errorf("the rollback of a transaction that is gone: %v", err)
+	}
+
+	if _, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := tx.Run(ctx, insert("Gus"))
+		return err
+	}); err != nil {
+		t.Errorf("another transaction: %v", err)
+	}
+	if cursor, err = client.Cursor(patient(t), db, byName("users"), shamir.PageSize(2)); err != nil {
+		t.Fatal(err)
+	}
+	rows = nil
+	for row, err := range cursor.Rows(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		rows = append(rows, row.Fields["name"].(string))
+	}
+	if want := []string{"Ada", "Bo", "Cy", "Di", "Ed", "Fay", "Gus"}; !slices.Equal(rows, want) {
+		t.Errorf("another cursor has given %q, want %q", rows, want)
+	}
+	position, known := users.Position()
+	if !known {
+		t.Fatal("the position of the subscription is lost")
+	}
+	again, err := client.Subscribe(patient(t), db, watch.FromVersion(position))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = again.Close(context.Background()) })
+	changes = nil
+	for event, err := range again.Events(patient(t)) {
+		if !way.inOrder && errors.Is(err, shamir.ErrJournalGap) {
+			// After a kill the server may take its last versions for a gap, and says so.
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if changes = append(changes, event.Change.Fields["name"].(string)); len(changes) == 2 {
+			break
+		}
+	}
+	if want := []string{"Fay", "Gus"}; !slices.Equal(changes, want) {
+		t.Errorf("another subscription has given %q, want %q", changes, want)
 	}
 }

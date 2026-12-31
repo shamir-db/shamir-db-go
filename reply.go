@@ -119,7 +119,7 @@ type Result struct {
 	returned bool
 }
 
-// Row is one record.
+// Row is one record, or one row of what Select asks for. Decode makes a value of a type of it.
 type Row struct {
 	// ID is the id of the record. It is zero for a row that is no stored record, such as a
 	// group. It is no field, and no filter finds a record by it: query.GetRecordRequest reads
@@ -143,16 +143,19 @@ type CorruptRecord struct {
 
 // Stats is the cost of an operation.
 type Stats struct {
-	// Index is the index that was used, empty for none.
+	// Index is the index that was used, empty for none. It is a word of the server such as
+	// `idx_3`, not the name that ddl.CreateIndex has given.
 	Index             string
 	Scanned, Returned uint64
 	Duration          time.Duration
 }
 
-// Explain is how a query was run.
+// Explain is how the server would run a query, see query.Query.Explain.
 type Explain struct {
-	// Plan is the kind of the plan: "FullScan", "IndexScan".
-	Plan  string
+	// Plan is the kind of the plan: "FullScan" reads the whole table, "IndexScan" and
+	// "SortedIndexScan" ask an index, "Index2" one for texts, vectors or a function.
+	Plan string
+	// Index is the one that would be used, in the words of Stats.Index.
 	Index string
 	// Rows is how many records the server expected, nil when it does not say.
 	Rows *uint64

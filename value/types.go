@@ -1,4 +1,13 @@
-// Package value defines exact public database values and their wire conversion.
+// Package value has the values of a database that Go has no type for.
+//
+//	RecordID    the id of a record; ParseRecordID reads its text again
+//	Decimal     a decimal with all of its digits; ParseDecimal makes one of a text
+//	Object      an object whose members have an order, where a map[string]any has none
+//	List        a list; query.List makes one of a slice of any type
+//
+// A program needs no more than these. The other types, and the functions with Wire in their
+// names, are the way of values to the bytes of the protocol and back. They are here for the
+// packages of this module, and may change with the protocol.
 package value
 
 import (
@@ -9,9 +18,9 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/ids"
 )
 
-// Decimal is an exact base-10 value represented by its validated lexical form.
-// It crosses the current MessagePack value boundary as a string, like the Rust
-// Decimal value serializer. Use WireSchema to retain its type across decoding.
+// Decimal is a decimal with all of its digits, "19.90". ParseDecimal checks a text that comes
+// from outside. The server has no decimals: it stores the text, and compares it as a text. A
+// field of this type in a struct reads it again.
 type Decimal string
 
 // WireKind identifies the exact public value shape described by a WireSchema.
@@ -74,7 +83,7 @@ type WireSchemaEntry struct {
 	Value WireSchema
 }
 
-// List is an ordered database list.
+// List is a list whose items may have different types.
 type List []any
 
 // Set is an unordered database set. It is encoded as an array; use the schema
@@ -110,13 +119,20 @@ type FieldID uint64
 // FieldMap is a map keyed by numeric repository field identifiers.
 type FieldMap map[FieldID]any
 
-// RecordID is the fixed 16-byte database record identifier.
+// RecordID is the id of a record, which the server gives when the record is inserted. It can be
+// compared with == and be the key of a map; the zero value is none. String gives the text that
+// the server and the other clients write.
 type RecordID [16]byte
 
+// What the functions of this package refuse.
 var (
+	// ErrUnsupportedValue: the protocol has no form for a value of this type, or none that is
+	// exact.
 	ErrUnsupportedValue = errors.New("value: unsupported or inexact value")
-	ErrInvalidDecimal   = errors.New("value: invalid exact decimal")
-	ErrInvalidRecordID  = errors.New("value: invalid canonical record id")
+	// ErrInvalidDecimal: the text is no decimal, see ParseDecimal.
+	ErrInvalidDecimal = errors.New("value: invalid exact decimal")
+	// ErrInvalidRecordID: the text is not one that RecordID.String writes.
+	ErrInvalidRecordID = errors.New("value: invalid canonical record id")
 )
 
 // ParseDecimal validates and retains an exact decimal's spelling. It accepts

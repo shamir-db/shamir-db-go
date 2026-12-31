@@ -240,9 +240,12 @@ jobs:
         with:
           go-version: '1.27.x'
           cache: false
-      # Those of the main module, and those over QUIC of the other one. A test that was
-      # skipped or did not run fails the job.
-      - name: Live tests
+      # Those of the main module with the examples of its guide, and those over QUIC of the other
+      # module. Each test and each example that the sources have, also in a file that go does not
+      # take for one of tests, is among those that passed, by its name; a skipped one, also a part
+      # of a test, fails the job. The examples stand in files of tests, so that nobody can import
+      # them. One package after the other: each starts servers of its own.
+      - name: Live tests and the examples of the guide
         env:
           SHAMIR_LIVE_REQUIRED: '1'
           PROGRAM: ${{ steps.server.outputs.program }}
@@ -254,19 +257,24 @@ jobs:
           sha256sum "$SHAMIR_SERVER_BIN"
           log="$RUNNER_TEMP/live.log"
           status=0
-          for module in . quic; do
-            go -C "$module" test -race -count=1 -timeout 10m -v ./tests/live 2>&1 | tee "$log" || status=1
+          # live MODULE FOLDER... runs the packages in these folders and below them.
+          live() {
+            local module="$1"; shift
+            go -C "$module" test -race -count=1 -p 1 -timeout 15m -v "${@/%//...}" 2>&1 | tee "$log" || status=1
             if grep -E '^[[:space:]]*--- SKIP' "$log"; then
               echo "$module: a live test was skipped" >&2
               status=1
             fi
-            expected="$(cat "$module"/tests/live/*_test.go | grep -Ec '^func Test[A-Za-z]+\(t \*testing\.T\)' || true)"
-            passed="$(grep -Ec '^--- PASS' "$log" || true)"
-            if [ "$expected" -eq 0 ] || [ "$passed" -ne "$expected" ]; then
-              echo "$module: $passed live tests passed, the sources have $expected" >&2
+            (cd "$module" && git ls-files -- "${@/%//*.go}" | xargs cat) |
+              sed -nE 's/^func ((Test|Example)[A-Za-z0-9_]*)\(.*/\1/p' | grep -vx TestMain | sort > "$RUNNER_TEMP/expected"
+            sed -nE 's/^--- PASS: ((Test|Example)[A-Za-z0-9_]*) .*/\1/p' "$log" | sort > "$RUNNER_TEMP/passed"
+            if ! [ -s "$RUNNER_TEMP/expected" ] || ! diff "$RUNNER_TEMP/expected" "$RUNNER_TEMP/passed"; then
+              echo "$module: the tests that passed (>) are not those of the sources (<)" >&2
               status=1
             fi
-          done
+          }
+          live . ./tests/live ./docs/examples
+          live quic ./tests/live
           exit "$status"
 
   merge-gate:

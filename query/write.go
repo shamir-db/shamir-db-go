@@ -19,7 +19,7 @@ type Change interface {
 	map[string]any | value.Object | Expr
 }
 
-// InsertOp adds records.
+// InsertOp is the operation that Insert makes. Its answer has the new records.
 type InsertOp struct {
 	first    form.First
 	table    form.Table
@@ -145,7 +145,8 @@ const (
 	ReturnAll ReturnMode = "all"
 )
 
-// UpdateOp changes records.
+// UpdateOp is the operation that Update and UpdateAll make. Its answer has no records unless
+// Returning asks for them.
 type UpdateOp struct {
 	first   form.First
 	table   form.Table
@@ -228,7 +229,7 @@ func (op UpdateOp) Operation() form.Part {
 	return o.Part()
 }
 
-// UpsertOp changes the record of a key, or adds it.
+// UpsertOp is the operation that Upsert makes: it changes the record of a key, or adds it.
 type UpsertOp struct {
 	first       form.First
 	table       form.Table
@@ -272,7 +273,8 @@ func (op UpsertOp) Operation() form.Part {
 	return o.Part()
 }
 
-// DeleteOp removes records.
+// DeleteOp is the operation that Delete and DeleteAll make. Its answer has no records unless
+// Returning asks for them.
 type DeleteOp struct {
 	first   form.First
 	table   form.Table
@@ -334,7 +336,8 @@ func (op DeleteOp) Operation() form.Part {
 	return o.Part()
 }
 
-// CallOp calls a stored function.
+// CallOp is the operation that Call makes. What the function returns is the Value of the
+// result.
 type CallOp struct {
 	first form.First
 	name  string

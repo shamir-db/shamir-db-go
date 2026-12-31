@@ -16,6 +16,7 @@ type Error struct {
 	Reason string
 }
 
+// Error gives the place and the reason.
 func (e *Error) Error() string {
 	if e.Place == "" {
 		return "query: " + e.Reason

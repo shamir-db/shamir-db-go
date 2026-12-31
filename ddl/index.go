@@ -12,7 +12,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// CreateIndexOp makes an index.
+// CreateIndexOp is the operation that CreateIndex makes. Its answer comes when the index is ready.
 type CreateIndexOp struct {
 	operation
 	step
@@ -297,7 +297,7 @@ func (i VectorIndex) Quantized(quantization Quantization) VectorIndex {
 	return i
 }
 
-// DropIndexOp removes an index.
+// DropIndexOp is the operation that DropIndex makes. It needs Confirm.
 type DropIndexOp struct{ operation }
 
 // DropIndex removes an index of a table. It needs Confirm. What the index has answered
@@ -336,7 +336,7 @@ func (op DropIndexOp) Confirm() DropIndexOp {
 	return op
 }
 
-// RenameIndexOp gives an index another name.
+// RenameIndexOp is the operation that RenameIndex makes.
 type RenameIndexOp struct {
 	operation
 	step

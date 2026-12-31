@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,7 +54,7 @@ func (m *pinMemory) Save(_ context.Context, server string, previous *shamir.Pin,
 // openClient opens the public client over one of the listeners. The test closes it.
 func openClient(t *testing.T, transport, account, password string) *shamir.Client {
 	t.Helper()
-	endpoint := theServer(t).Endpoints[transport]
+	endpoint := theServer(t).Endpoints()[transport]
 	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
 		shamir.WithPins(&knownServers), shamir.TrustNewServer())
 	if err != nil {
@@ -128,7 +129,7 @@ func byName(table string) query.Query { return query.From(table).OrderBy(query.F
 
 // Tables, records and their types over every transport.
 func TestClientOnEveryTransport(t *testing.T) {
-	for transport := range theServer(t).Endpoints {
+	for transport := range theServer(t).Endpoints() {
 		t.Run(transport, func(t *testing.T) {
 			client := openClient(t, transport, superuser, adminPassword)
 			db := newDatabase(t, client, "users")
@@ -315,6 +316,22 @@ func TestTwoUsersWithDifferentRights(t *testing.T) {
 	mustRun(t, bob, db, query.Insert("secrets", map[string]any{"text": "mine"}))
 	if rows := mustRun(t, owner, db, query.From("secrets")).Rows; len(rows) != 2 {
 		t.Errorf("the owner reads %+v", rows)
+	}
+
+	// The journal of the repository, its history and its tables are for a superuser, whatever the
+	// rights say. A subscription reads the journal too, under the rights of the table.
+	for _, op := range []query.Operation{ddl.DescribeRepo("main"), ddl.CreateTable("more"), ddl.DropTable("secrets").Confirm()} {
+		_, err := bob.Run(patient(t), db, op)
+		wantRefusal(t, fmt.Sprintf("%v of somebody who is no superuser", op), err, shamir.ErrPermissionDenied, shamir.NotApplied)
+	}
+	var refusal error
+	for _, err := range bob.ChangesSince(db, 0).Commits(patient(t)) {
+		refusal = err
+	}
+	wantRefusal(t, "the journal for somebody who is no superuser", refusal, shamir.ErrPermissionDenied, shamir.NotApplied)
+	secrets := subscribe(t, bob, db, query.Subscribe(query.Watch("secrets")).FromVersion(0))
+	if got, want := nextEvents(t, secrets, 2), []string{"put <nil> <nil>", "put <nil> <nil>"}; !slices.Equal(got, want) {
+		t.Errorf("bob hears %q, want %q", got, want)
 	}
 }
 

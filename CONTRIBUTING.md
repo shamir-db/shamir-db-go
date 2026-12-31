@@ -34,7 +34,7 @@ CI the job `quic` has all checks of the main module for it, the job `test` fails
 module depends on `quic-go`, and `live` runs `tests/live` of both. The main module must never
 import `quic`, its tests neither, so the rows of QUIC are in `quic/tests`; they use the server
 within a test (`tests/transport/peer`) with the listener of `quic/tests/listen`, and the harness
-of the live tests (`tests/live/server`).
+of the live tests (`internal/transport/livetest`).
 
 The code that others build uses the public API of the main module only: `shamir.WithQUIC`,
 `QUICDialer` and `QUICConn`. Go would let it import `internal/` as well, but then a program with a
@@ -66,23 +66,88 @@ watches over the order: look at it first when a new version of `quic-go` fails. 
 
 ## Tests against a server
 
-`tests/live` and `quic/tests/live` run against a real `shamir-server`, which package
-`tests/live/server` starts for both. `SHAMIR_SERVER_BIN` names the program; it gets a
-configuration and a data directory of its own. Without the variable the tests are
-skipped, which `go test -v` says.
-
-One test does nothing on Windows and passes, which CI does not notice:
-`TestReplyOfAServerThatStops` in `quic/tests/live` has to stop the server in
-order, and it hears only Ctrl+C there, which goes to every program of a console.
-Branch `g7-guide` has found a way, a console for the server alone
-(`internal/transport/livetest`). Once both are merged the test has to use it.
+`tests/live` of both modules and the examples of the guide run against a real
+`shamir-server`. `SHAMIR_SERVER_BIN` names the program;
+`internal/transport/livetest` starts it for all of them with a configuration and
+a data directory of its own, stops it in order or kills it, and starts it again.
+The configuration `livetest.QUIC` has two listeners more, one for the module
+`quic` and one for browsers. Without the variable the tests do not run, which
+`go test -v` says.
 
 The CI job `live` builds the server on Linux and Windows from the commit that
-`testdata/contract/manifest.json` records, keeps the program by that commit, and
-fails when a live test is skipped or does not run. A manual run of the workflow
-takes another commit in `server_commit`: so a change of the server is tried
-against this client before it is merged. The gate of such a run fails, whatever
-its tests say, because it says nothing about the contract of the commit.
+`testdata/contract/manifest.json` records and keeps the program by that commit.
+None of its tests can go missing in silence:
+
+- The job sets `SHAMIR_LIVE_REQUIRED`, which turns every skip for want of a
+  server into a failure. `TestNoneOfTheseGoesWithoutAServer`, in `tests/live` of
+  both modules, runs all tests of its package without a server, each new one too,
+  and wants a failure of every one. It also refuses `t.Log` and `runtime.GOOS` in
+  their sources: a test that finds that it can not run here, says so and returns
+  would have passed.
+- The job refuses a log with a skipped test or a skipped part of one.
+- It compares, for each module, the names of all tests and examples in the
+  sources, whatever their files are called, with the names of those that passed.
+
+A manual run of the workflow takes another commit in `server_commit`: so a change
+of the server is tried against this client before it is merged. The gate of such
+a run fails, whatever its tests say, because it says nothing about the contract
+of the commit.
+
+A package of live tests has `livetest.Main` as its `TestMain`. `livetest.Shared`
+is the server of all its tests, and `livetest.Own` one for a test that stops it.
+
+On Windows the server hears only Ctrl+C, which goes to every program of a
+console. `livetest` gives it a console of its own and presses the keys there, by
+a helper: the test program itself, started once more. `Main` is prepared for
+that; a `TestMain` of another kind calls `livetest.Helper` first, and
+`Server.Interrupt` refuses to work without. In a console of its own the server
+does not hear the Ctrl+C that ends the tests, so it is in a job of the test
+program, with which Windows ends it (`TestServerEndsWithItsTests`).
+
+Two things may stay behind when a test program ends in the middle, by a panic,
+its `-timeout` or a kill: on Linux the server, which nobody ends then, and on both
+systems its directory `shamir-go…` in the one for temporary files.
+
+## The guide
+
+The pages are in `docs`, their examples in `docs/examples`, in a folder of the
+same name. An example is a function `Example_…` with an `// Output:`; its body
+runs by `guide.Run` in a database of its own with the shop that `docs/README.md`
+describes. What needs no server stands in `docs/examples/named_test.go`. All of
+them are in files of tests, so that nobody imports them.
+
+No example of a page is only text:
+
+- `TestPages` wants each block of Go word by word in one of the sources, each
+  output from the example before it, and each example in a page. A line
+  `// ...` in a block leaves out lines of the source; what is around it stands in
+  one function, in the same order. What a page shows of the module `quic` stands
+  in `quic/tests/live`, because the main module must not import it.
+- `TestNames` wants each name in the text, such as `query.Field` or
+  `Client.Run`, in its package, a name alone, such as `OrderBy`, in one of them,
+  and each code among those of the server. `TestLinks` wants a file and a heading
+  for each link.
+- `TestDefaults` compares the defaults in `docs/program/limits.md` with the
+  comments of `shamir.Limits`, and `TestShop` the shop in `docs/README.md` with
+  the records of the examples.
+- `TestFirstSteps` goes through `docs/first-steps.md` from top to bottom in the
+  live job: with its configuration, its password and its two starts of the
+  server. It makes the module of the reader, saves the two programs there and
+  runs them, and compares what the page says that they print.
+- The digits in `docs/server/users.md` and the numbers in the tables of
+  `docs/program/limits.md` are tried on the server: so much goes, and one more
+  does not. A new row needs a check, or a reason in `numbers_test.go` why it has
+  none.
+
+Not tried on the server are, in `limits.md`, the time that a batch may take, and
+in the column "Most" the operations and the bytes, because a server as it is
+delivered allows less; of that only the 100 operations are tried, not the 60
+seconds and the 64 MiB. That a request has 16 MiB at most is compared with a
+constant of the client, an answer of that size is tried. The defaults of a client
+are compared with the comments of `shamir.Limits`, not with the constants behind
+them. And nobody checks what the text says beside these tables.
+
+So write the example first, then copy it into the page.
 
 ## Repository layout
 
@@ -243,6 +308,9 @@ of truth for protocol and client-facing contracts.
 - Without `--repo`, update reads from the canonical upstream repository
   `https://github.com/shamir-db/shamir-db`; other GitHub repositories are
   rejected. `--commit SHA` selects the requested upstream commit.
+- After an update change the line `git checkout` in `docs/first-steps.md` to the
+  same commit: `TestFirstSteps` compares it with the manifest, so that the page
+  builds the server that is tested.
 - `python3 -B scripts/contract.py check --repo ../..` checks the snapshot
   against the commit recorded in its manifest using committed blobs only;
   `check` also accepts `--commit SHA`, but refuses if it differs from that
