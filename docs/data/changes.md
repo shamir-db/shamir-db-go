@@ -126,7 +126,7 @@ when the server is away for an hour:
 // server is away for longer than a request waits for it, or it has too much to do.
 var losses = []shamir.Code{
 	shamir.ErrConnection, shamir.ErrCanceled, shamir.ErrSessionExpired, "session_invalidated",
-	shamir.ErrJournalGap, shamir.ErrServerBusy, shamir.ErrRateLimited,
+	shamir.ErrJournalGap, shamir.ErrServerBusy,
 }
 
 // follow gives every user to put and every removed one to remove, until ctx ends or something is

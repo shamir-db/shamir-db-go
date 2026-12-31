@@ -177,7 +177,8 @@ type Limits struct {
 	// Retries is how often a request is sent again that certainly was not carried out and
 	// can succeed later, see Error.Retryable: 0 by default, and the caller decides. The
 	// pauses begin with a tenth of a second and grow. A request that may have run is never
-	// repeated.
+	// repeated. What the server refuses because the session sends more requests than it takes in
+	// a second is not counted: that is sent again in any case, until the context ends.
 	Retries int
 }
 

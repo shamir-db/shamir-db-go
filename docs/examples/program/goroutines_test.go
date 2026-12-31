@@ -34,7 +34,7 @@ func (s Shop) Orders(w http.ResponseWriter, r *http.Request) {
 	case r.Context().Err() != nil:
 		return // The visitor has gone.
 	case errors.Is(err, shamir.ErrConnection), errors.Is(err, shamir.ErrServerBusy),
-		errors.Is(err, shamir.ErrRateLimited), errors.Is(err, shamir.ErrCanceled):
+		errors.Is(err, shamir.ErrCanceled):
 		http.Error(w, "please try again later", http.StatusServiceUnavailable)
 		return
 	case err != nil:

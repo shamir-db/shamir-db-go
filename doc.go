@@ -36,8 +36,9 @@
 //	                only what does no harm twice
 //
 // The client sends a request a second time only when it certainly has not run: by itself
-// when the field names it was written with were out of date, and otherwise only when
-// Limits.Retries asks for it.
+// when the field names it was written with were out of date, and when the server had more
+// requests than it takes from a session in a second; otherwise only when Limits.Retries asks
+// for it.
 //
 // # What belongs to a session
 //

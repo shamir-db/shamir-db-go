@@ -70,9 +70,11 @@ type Config struct {
 	Farewell time.Duration
 	InFlight int
 
-	// Now is the clock of the login, time.Now when nil. Random is crypto/rand when nil.
+	// Now is the clock of the login, time.Now when nil. Random is crypto/rand when nil. After ends
+	// a pause of the requests, for tests; it is time.After when nil.
 	Now    func() time.Time
 	Random io.Reader
+	After  func(d time.Duration) <-chan time.Time
 }
 
 // Trust says which server is accepted and where its pin is kept.
@@ -109,6 +111,9 @@ func (c Config) withDefaults() (Config, error) {
 	}
 	if c.Now == nil {
 		c.Now = time.Now
+	}
+	if c.After == nil {
+		c.After = time.After
 	}
 	return c, nil
 }

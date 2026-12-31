@@ -258,6 +258,8 @@ func TestRefusedReads(t *testing.T) {
 	}
 	var nilField *query.FieldPath
 	const vectors = where + `field "tags": VectorSimilarity`
+	const after, oneRow = `operation "a": After`, "it goes on behind a record, and an aggregate makes one row of all"
+	const ofHistory = "it goes on in the order of OrderBy, and History has an order of its own"
 	check(t, []refused{
 		{"table without a name", in(query.From("")), from, "a table has no name"},
 		{"query without a table", in(query.Query{}), from, "no table is named"},
@@ -324,6 +326,18 @@ func TestRefusedReads(t *testing.T) {
 		{"map as a key", in(users.After(map[string]any{"x": 1})), `operation "a": After: item 0`, "a key has plain values, no lists and no maps; a slice is spread, After(values...)"},
 		{"key of nothing", in(users.After()), `operation "a": After`, "the key is empty: it has the values that the last row has for OrderBy"},
 		{"record id without a key", in(users.AfterID(recordID)), `operation "a": AfterID`, "it needs the key of the same row, see After"},
+		{"key without an order", in(users.After(1).Limit(1)), after, "it goes on in an order, so the query needs OrderBy"},
+		{"key with too much", in(users.OrderBy(age.Asc()).After(1, 2)), after, "the key has one value for each field of OrderBy, not 2 for 1"},
+		{"key with too little", in(users.After(1).OrderBy(age.Asc()).OrderBy(name.Asc())), after, "the key has one value for each field of OrderBy, not 1 for 2"},
+		{"key and groups", in(users.Select(age).OrderBy(age.Asc()).After(1).GroupBy(age)), after, "it goes on behind a record, and GroupBy makes groups of them"},
+		{"key and distinct rows", in(users.OrderBy(age.Asc()).After(1).Distinct()), after, "it goes on behind a record, and Distinct makes one row of several"},
+		{"key and an aggregate", in(users.Select(age, query.Max(age)).OrderBy(age.Asc()).After(1)), after, oneRow},
+		{"key and a count", in(users.OrderBy(age.Asc()).After(1).Select(query.CountAll())), after, oneRow},
+		{"key and an aggregate of the library", in(users.Select(query.AggregateFn("median", age)).OrderBy(age.Asc()).After(1)), after, oneRow},
+		{"key and a history", in(users.OrderBy(age.Asc()).After(1).History()), after, ofHistory},
+		{"key and a history without an order", in(users.History().After(1)), after, ofHistory},
+		{"key and a condition at an earlier moment", in(users.Where(name.Eq("Ada")).AsOf(query.AtVersion(1)).OrderBy(age.Asc()).After(1)), after,
+			"beside AsOf it takes no Where"},
 		{"moment that nobody made", in(users.AsOf(query.At{})), `operation "a": AsOf`, "the moment is empty: an At is made by AtVersion or AtTime"},
 		{"moment before the first one", in(users.History(query.Since(query.AtTime(time.Unix(-1, 0))))), `operation "a": History: Since`,
 			"the time 1969-12-31T23:59:59Z is before 1970"},

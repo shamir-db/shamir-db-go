@@ -19,7 +19,8 @@ import (
 )
 
 // Client is a session with a server. It is for many goroutines, whose requests share one
-// connection and wait for each other only when the server has enough to do.
+// connection and wait for each other only when the server has enough to do, or has got more of
+// them than it takes from a session in a second. How long, the context of each says.
 //
 // When the connection breaks, requests at work fail with an *Error that says what is known
 // about them, and the next request opens another connection: it continues the session, or logs

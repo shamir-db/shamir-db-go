@@ -55,6 +55,10 @@ The same holds while the server is away: a request ends with its context, or aft
 see [When the connection breaks](goroutines.md#when-the-connection-breaks). A program that would
 rather fail fast gives its calls short deadlines.
 
+`Retries` does not count what the server refuses because the client sends more requests than it
+takes in a second. The client waits then and sends them again, until their contexts end:
+[Many at once](goroutines.md#many-at-once).
+
 ## The limits of a batch
 
 The server stops a batch that takes too much. The batch may ask for other limits than the usual
@@ -106,7 +110,7 @@ that the answer is too large shows only after the commit, so its outcome is unkn
 | age of a session, after which the client logs in again | 8 hours |
 | one request or one answer | 16 MiB |
 
-[Many requests at once](goroutines.md#many-at-once) need some care.
+Requests beyond those of a second [wait a moment](goroutines.md#many-at-once) by themselves.
 
 The login of a 17th session ends the one that has asked for nothing for the longest time, when
 that is a minute or more: mostly one whose program has gone without `Client.Close`. A client that

@@ -558,6 +558,45 @@ func TestKeeperLeavesALinkAtWork(t *testing.T) {
 	})
 }
 
+// A pause belongs to its link: the one after a loss begins without.
+func TestLossDuringAPause(t *testing.T) {
+	noGoroutinesLeft(t, "pause", func(t *testing.T) {
+		server, c := served(t, address.Plain, func(s *peer.Session, r peer.Request) error {
+			if string(r.Body) == "one too many" {
+				return s.Refuse(r.ID, "rate_limited")
+			}
+			return cutOn(s, r)
+		})
+		// Nobody ends a pause here.
+		paused := make(chan struct{}, 8)
+		c.After = func(time.Duration) <-chan time.Time {
+			paused <- struct{}{}
+			return nil
+		}
+		k, _ := kept(t, server, c, 0)
+		l := mustLink(t, k)
+		ended := make(chan error, 1)
+		limit := patient(t)
+		go func() {
+			_, err := l.Do(limit, []byte("one too many"))
+			ended <- err
+		}()
+		peer.Soon(t, "the pause", paused)
+		_, err := l.Ping(patient(t), []byte("cut"))
+		wantOutcome(t, "the ping that is cut", err, link.Unknown, fault.ErrTransport)
+		wantTold(t, "the request that has waited", peer.Soon(t, "the end of the request", ended), fault.ErrTransport)
+
+		next := mustLink(t, k)
+		if next == l || !next.Resumed() {
+			t.Error("the session does not go on over another link")
+		}
+		mustEcho(t, next, "at once")
+		if next.Refused(next.Rested()) != nil || len(paused) > 0 {
+			t.Error("the next link has a pause of its own")
+		}
+	})
+}
+
 func TestKeeperIsClosed(t *testing.T) {
 	noGoroutinesLeft(t, "with a link", func(t *testing.T) {
 		server, c := served(t, address.TLS, cutOn)

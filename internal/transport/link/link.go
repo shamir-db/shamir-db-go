@@ -1,6 +1,7 @@
 // Package link is one connection with a session: it opens the channel, logs in or
 // continues a session, writes signed requests, and hands the replies to those who
-// asked. It sends nothing twice and knows no names, no types of requests and no
+// asked. It sends a request a second time only when the server has refused it for the
+// number of requests, unread. It knows no names, no types of requests and no
 // reconnect; package keeper has the last one.
 package link
 
@@ -40,7 +41,7 @@ type Link struct {
 	gone chan struct{}
 	// wrote is closed when the writer has left.
 	wrote chan struct{}
-	// late counts those who hear a reply that nobody waits for.
+	// late counts those who hear a reply that nobody waits for, and who ends a pause.
 	late sync.WaitGroup
 
 	// sessionOver says that the session has ended with the link.
@@ -48,6 +49,8 @@ type Link struct {
 	// lastRead and lastAccepted are Unix nanoseconds.
 	lastRead     atomic.Int64
 	lastAccepted atomic.Int64
+	// rested counts the pauses that are over.
+	rested atomic.Uint64
 
 	mu      sync.Mutex
 	waiting map[uint32]*request
@@ -58,22 +61,45 @@ type Link struct {
 	// closed when that is known.
 	unsure chan struct{}
 	doubts int
+	pace   pace
 }
 
 // request waits for its reply. One that nobody waits for any more stays until the
 // reply comes: its number is in use, and the server still works on it.
 type request struct {
 	id    uint32
-	body  []byte
+	body  *content
 	reply chan reply
 	// place is where it stands, slots or kept.
 	place chan struct{}
 	heard hearing
+	// sent is its round, see pace.
+	sent uint64
+	// left: nobody waits for it any more. The mutex of the link is for it.
+	left bool
 }
 
 type reply struct {
 	body []byte
 	err  error
+	// again: err is the refusal of a request that still has its place and is to be sent again.
+	// cut: the link has ended before a reply.
+	again, cut bool
+}
+
+// content is the body of a request. It may hold a password, so it is cleared by the last of those
+// who hold it: the caller, who may have to send it again, and the writer.
+type content struct {
+	bytes   []byte
+	holders atomic.Int32
+}
+
+func (c *content) hold() { c.holders.Add(1) }
+
+func (c *content) drop() {
+	if c.holders.Add(-1) == 0 {
+		clear(c.bytes)
+	}
 }
 
 // Outcome says what is known about a request without a reply.
@@ -98,10 +124,22 @@ func (o Outcome) String() string {
 type RequestError struct {
 	Outcome Outcome
 	Err     error
+	// Refusal is set when the request was waiting because the server had too many of them: it is
+	// the last word of the server about that, and Err is what has ended the waiting.
+	Refusal error
+	// UnderWay: only its caller has gone, and the reply may still come. When the request was one
+	// of DoLate, late is told of it, unless the link ends before.
+	UnderWay bool
 }
 
 // Error describes the cause and the outcome.
-func (e *RequestError) Error() string { return e.Err.Error() + " (" + e.Outcome.String() + ")" }
+func (e *RequestError) Error() string {
+	text := e.Err.Error() + " (" + e.Outcome.String() + ")"
+	if e.Refusal != nil {
+		text += "; before that: " + e.Refusal.Error()
+	}
+	return text
+}
 
 // Unwrap returns the cause.
 func (e *RequestError) Unwrap() error { return e.Err }
@@ -159,7 +197,8 @@ func (l *Link) SessionOver() bool { return l.sessionOver.Load() }
 func (l *Link) LastRead() time.Time { return time.Unix(0, l.lastRead.Load()) }
 
 // LastAccepted is when the server last answered a request, or opened the session:
-// it ends a session that has made none for 15 minutes.
+// it ends a session that has made none for 15 minutes. One that it has refused for the number
+// of requests counts too.
 func (l *Link) LastAccepted() time.Time { return time.Unix(0, l.lastAccepted.Load()) }
 
 // Err is the first cause of the end, ErrClosed after Close, and nil while the link
@@ -172,6 +211,12 @@ func (l *Link) Err() error {
 
 // Do sends body as one request and returns the body of its reply. It waits while
 // the server works on as many requests as it takes at once.
+//
+// When the server refuses a request because the session has sent too many in a short
+// time, it has not looked at it. Then all requests of the link wait for a tenth of a
+// second, and those that were refused are sent again before any other. The pause grows up
+// to a second as long as no answer shows that the server takes some. Only ctx bounds how
+// often that is done, see RequestError.Refusal.
 //
 // Do takes body: it belongs to the link from now on, whatever Do returns, and is
 // cleared, because it may hold a password. Whoever tries again after NotApplied
@@ -187,19 +232,23 @@ func (l *Link) Do(ctx context.Context, body []byte) ([]byte, error) {
 
 // hearing is what a request does with its reply beside handing it to its caller.
 type hearing struct {
-	// late gets it when nobody waits any more. ends and doubts look at it: whether it has
-	// ended the session, or may have.
-	late         func(reply []byte)
+	// late gets it when nobody waits any more, or why there is none. ends and doubts look at it:
+	// whether it has ended the session, or may have.
+	late         func(reply []byte, err error)
 	ends, doubts func(reply []byte) bool
 	// ping settles a doubt, and answer is how long that may take.
 	ping   []byte
 	answer time.Duration
+	// once: a refusal for the number of requests is an answer like another one.
+	once bool
 }
 
-// DoLate is Do for a request whose reply matters also when nobody waits for it any more:
-// late gets it then, on a goroutine of its own, unless the link has ended before. late must
-// not call Close, LogOut or EndSession of l.
-func (l *Link) DoLate(ctx context.Context, body []byte, late func(reply []byte)) ([]byte, error) {
+// DoLate is Do for a request whose reply matters also when nobody waits for it any more, which
+// RequestError.UnderWay says: late gets it then, on a goroutine of its own. When the server has
+// refused the request, late gets the *RequestError that Do would have given; it is not sent again.
+// Only when the link ends before, late is not called. late must not call Close, LogOut or
+// EndSession of l.
+func (l *Link) DoLate(ctx context.Context, body []byte, late func(reply []byte, err error)) ([]byte, error) {
 	return l.do(ctx, l.slots, body, hearing{late: late})
 }
 
@@ -255,57 +304,93 @@ func (l *Link) doubt(ping []byte, answer time.Duration) {
 }
 
 // Ping is Do for a request that the server answers at once. It has a place of its own, so
-// only a ping without an answer keeps it waiting.
+// only a ping without an answer keeps it waiting, no pause. It asks whether the server and the
+// session are there, and a refusal for the number of requests says so too, so it is not sent
+// again then.
 func (l *Link) Ping(ctx context.Context, body []byte) ([]byte, error) {
-	return l.do(ctx, l.kept, body, hearing{})
+	return l.do(ctx, l.kept, body, hearing{once: true})
 }
 
 func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, heard hearing) ([]byte, error) {
-	given := false
-	defer func() {
-		if !given {
-			clear(body)
-		}
-	}()
+	held := &content{bytes: body}
+	held.hold()
+	defer held.drop()
 	if err := ctx.Err(); err != nil {
 		return nil, notApplied(canceled(err))
 	}
-	var r *request
-	for r == nil {
-		select {
-		case place <- struct{}{}:
-		case <-l.over:
-			return nil, notApplied(l.Err())
-		case <-ctx.Done():
-			return nil, notApplied(canceled(ctx.Err()))
-		}
-		var unsure <-chan struct{}
-		var err error
-		if r, unsure, err = l.register(body, place, heard); r != nil {
-			break
-		}
-		<-place
-		if err != nil {
-			return nil, notApplied(err)
-		}
-		select {
-		case <-unsure:
-		case <-ctx.Done():
-			return nil, notApplied(canceled(ctx.Err()))
+	since := l.Rested()
+	// refusal is the last one of the server that had too many requests. isBack: this one was
+	// refused and is not on its way again, so all others wait for it.
+	var refusal error
+	isBack := false
+	goesOn := func() {
+		if isBack {
+			isBack = false
+			l.goesOn()
 		}
 	}
+	defer goesOn()
+	unsent := func(err error) error { return &RequestError{Outcome: NotApplied, Err: err, Refusal: refusal} }
+	givenUp := func() error {
+		if refusal == nil {
+			// It may have waited for a pause that others have caused.
+			refusal = l.Refused(since)
+		}
+		return unsent(canceled(ctx.Err()))
+	}
 	select {
-	case l.queue <- r:
-		given = true
+	case place <- struct{}{}:
 	case <-l.over:
-		l.withdraw(r)
-		return nil, notApplied(l.Err())
+		return nil, unsent(l.Err())
 	case <-ctx.Done():
-		l.withdraw(r)
-		return nil, notApplied(canceled(ctx.Err()))
+		return nil, givenUp()
 	}
-	select {
-	case got := <-r.reply:
+	// From here on the place is that of this call, but for a request that is under way.
+	for {
+		if ctx.Err() != nil {
+			<-place
+			return nil, givenUp()
+		}
+		r, wait, err := l.register(held, place, heard, isBack)
+		switch {
+		case err != nil:
+			<-place
+			return nil, unsent(err)
+		case r == nil:
+			select {
+			case <-wait:
+			case <-l.over:
+			case <-ctx.Done():
+			}
+			continue
+		}
+		held.hold()
+		select {
+		case l.queue <- r:
+		case <-l.over:
+			held.drop()
+			l.withdraw(r)
+			return nil, unsent(l.Err())
+		case <-ctx.Done():
+			held.drop()
+			l.withdraw(r)
+			return nil, givenUp()
+		}
+		goesOn()
+		var got reply
+		select {
+		case got = <-r.reply:
+		case <-ctx.Done():
+			if l.leave(r) {
+				return nil, &RequestError{Outcome: Unknown, Err: canceled(ctx.Err()), UnderWay: true}
+			}
+			// A reply that is there counts more than a deadline that has passed.
+			got = <-r.reply
+		}
+		if got.again {
+			refusal, isBack = got.err, true
+			continue
+		}
 		if unsure := l.Unsure(); heard.doubts != nil && unsure != nil {
 			select {
 			case <-unsure:
@@ -313,44 +398,65 @@ func (l *Link) do(ctx context.Context, place chan struct{}, body []byte, heard h
 			}
 		}
 		return got.body, got.err
-	case <-ctx.Done():
 	}
-	// A reply that is there counts more than a deadline that has passed.
-	select {
-	case got := <-r.reply:
-		return got.body, got.err
-	default:
-	}
-	if heard.late != nil {
-		l.hearLate(r, heard.late)
-	}
-	return nil, &RequestError{Outcome: Unknown, Err: canceled(ctx.Err())}
 }
 
-func (l *Link) hearLate(r *request, late func(reply []byte)) {
+// Rested counts the pauses of the link that are over, see Refused.
+func (l *Link) Rested() uint64 { return l.rested.Load() }
+
+// Refused tells why somebody may have waited who has seen so many pauses end before: it is the
+// last refusal for the number of requests, or nil when there was no pause since.
+func (l *Link) Refused(rested uint64) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.err != nil {
-		// What the reply grants ends with the session.
-		return
+	if l.pace.pauses == rested {
+		return nil
 	}
-	l.late.Go(func() {
-		if got := <-r.reply; got.err == nil {
-			late(got.body)
-		}
-	})
+	return l.pace.refusal
 }
 
-// register gives the request a number that no other one has. While it is not known whether the
-// session still lives, only a ping or a logout gets one; for all others there is unsure.
-func (l *Link) register(body []byte, place chan struct{}, heard hearing) (r *request, unsure <-chan struct{}, err error) {
+// goesOn lets the others go when this was the last refused request that was to be sent again.
+func (l *Link) goesOn() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	switch {
+	l.pace.goesOn()
+}
+
+// leave gives up a request that the server may work on. It is false when the reply is there, or
+// just being handed over.
+func (l *Link) leave(r *request) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.waiting[r.id] != r {
+		return false
+	}
+	r.left = true
+	if r.heard.late != nil && l.err == nil {
+		// Otherwise what the reply grants ends with the session.
+		l.late.Go(func() {
+			if got := <-r.reply; !got.cut {
+				r.heard.late(got.body, got.err)
+			}
+		})
+	}
+	return true
+}
+
+// register gives the request a number that no other one has. A ping and a logout get one at once,
+// unless they were refused before, which isBack says. The others wait while it is not known
+// whether the session still lives, during a pause, and after it for those that were refused.
+func (l *Link) register(body *content, place chan struct{}, heard hearing, isBack bool) (r *request, wait <-chan struct{}, err error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch isKept := place == l.kept; {
 	case l.err != nil:
 		return nil, nil, l.err
-	case l.unsure != nil && place != l.kept:
+	case l.unsure != nil && !isKept:
 		return nil, l.unsure, nil
+	case l.pace.calm != nil && (!isKept || isBack):
+		return nil, l.pace.calm, nil
+	case l.pace.turn != nil && !isKept && !isBack:
+		return nil, l.pace.turn, nil
 	}
 	for {
 		l.lastID++
@@ -358,30 +464,68 @@ func (l *Link) register(body []byte, place chan struct{}, heard hearing) (r *req
 			break
 		}
 	}
-	r = &request{id: l.lastID, body: body, reply: make(chan reply, 1), place: place, heard: heard}
+	r = &request{id: l.lastID, body: body, reply: make(chan reply, 1), place: place, heard: heard, sent: l.pace.pauses}
 	l.waiting[r.id] = r
 	return r, nil, nil
 }
 
 // withdraw takes a request back that the writer has not got.
 func (l *Link) withdraw(r *request) {
-	l.take(r.id)
+	l.take(r.id, false)
 	if err := l.Err(); err != nil && l.sessionOver.Load() && l.idle() {
 		// The reader waits for replies to others, and there are none.
 		l.end(err)
 	}
 }
 
-// take removes a request and makes room for another one.
-func (l *Link) take(id uint32) *request {
+// take removes a request and makes room for another one. answered: the server has let it pass.
+func (l *Link) take(id uint32, answered bool) *request {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	r := l.waiting[id]
 	if r != nil {
 		delete(l.waiting, id)
 		<-r.place
+		if answered {
+			l.pace.taken(r.sent)
+		}
 	}
 	return r
+}
+
+// refuse gives a request back to its caller, with its place, because the server had too many, and
+// keeps the link quiet for a while. It is false when there is no such request. It runs on the
+// goroutine that reads.
+func (l *Link) refuse(id uint32, refusal error) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	r := l.waiting[id]
+	if r == nil {
+		return false
+	}
+	delete(l.waiting, id)
+	// The server has looked for the session first, and noted that it is in use.
+	l.lastAccepted.Store(l.lastRead.Load())
+	if length := l.pace.refused(r.sent, refusal); length > 0 {
+		l.late.Go(func() {
+			select {
+			case <-l.config.After(length):
+			case <-l.over:
+			}
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.pace.goOn()
+			l.rested.Add(1)
+		})
+	}
+	if r.left || r.heard.once {
+		<-r.place
+		r.reply <- reply{err: notApplied(refusal)}
+		return true
+	}
+	l.pace.comesBack()
+	r.reply <- reply{err: refusal, again: true}
+	return true
 }
 
 // Close ends the link and waits for its goroutines. The session stays on the
@@ -403,7 +547,8 @@ func (l *Link) EndSession() {
 
 // LogOut ends the session on the server and then the link, whatever comes of the
 // request. ctx should end soon. After an error the server may keep the session
-// until it runs out.
+// until it runs out. It does not wait for the end of a pause, see Do, unless it was
+// refused itself.
 func (l *Link) LogOut(ctx context.Context) error {
 	body, err := frame.LogoutRequest()
 	if err == nil {
@@ -438,7 +583,7 @@ func (l *Link) end(err error) {
 	l.waiting = nil
 	l.mu.Unlock()
 	for _, r := range waiting {
-		r.reply <- reply{err: &RequestError{Outcome: Unknown, Err: first}}
+		r.reply <- reply{err: &RequestError{Outcome: Unknown, Err: first}, cut: true}
 	}
 	farewell := time.Duration(0)
 	if err == ErrClosed {
@@ -509,8 +654,10 @@ func (l *Link) handle(payload []byte) error {
 			return got.Refusal.Err()
 		}
 		return fault.New(fault.Protocol, fault.CodeMismatch, "reply", "the server sent a reply without the number of its request")
+	case got.Refusal != nil && got.Refusal.Code == codeRateLimited && l.refuse(got.ID.Value, got.Refusal.Err()):
+		return nil
 	}
-	r := l.take(got.ID.Value)
+	r := l.take(got.ID.Value, got.Refusal == nil)
 	if r == nil {
 		if err := l.Err(); err != nil {
 			return err
@@ -530,8 +677,6 @@ func (l *Link) handle(payload []byte) error {
 	}
 	refusal := got.Refusal.Err()
 	switch got.Refusal.Code {
-	case codeRateLimited:
-		r.reply <- reply{err: notApplied(refusal)}
 	case codeSessionExpired, codeSessionInvalidated:
 		// Only this request is refused. Others may be at work, the one that has ended
 		// the session among them: the server answers them before it closes. First
@@ -587,15 +732,16 @@ func (l *Link) write() {
 
 // send writes one request. An error ends the link.
 func (l *Link) send(r *request) error {
-	defer clear(r.body)
+	defer r.body.drop()
+	body := r.body.bytes
 	limit := l.config.WriteTimeout
 	if l.config.Endpoint.Kind() == address.WebSocket {
-		limit += time.Duration(len(r.body)/bytesPerSecond) * time.Second
+		limit += time.Duration(len(body)/bytesPerSecond) * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), limit)
 	defer cancel()
 	begun := false
-	err := l.session.Send(r.id, r.body, func(payload []byte) error {
+	err := l.session.Send(r.id, body, func(payload []byte) error {
 		begun = true
 		return l.channel.Write(ctx, payload)
 	})
@@ -606,7 +752,7 @@ func (l *Link) send(r *request) error {
 		// Its outcome is unknown, like that of the others.
 		return err
 	}
-	if waiting := l.take(r.id); waiting != nil {
+	if waiting := l.take(r.id, false); waiting != nil {
 		waiting.reply <- reply{err: notApplied(err)}
 	}
 	if errors.Is(err, fault.ErrTooLarge) {

@@ -74,7 +74,8 @@ func (c *Client) runBy(ctx context.Context, request *named.Request, form naming.
 	}
 }
 
-// sendable refuses what the server takes and this client can not carry out.
+// sendable refuses what the server takes and this client can not carry out, and a read that the
+// server is certain to refuse in the middle of its batch.
 func sendable(request *named.Request) error {
 	created := createdBy(request)
 	if page := request.Get("query", "pagination"); request.Op() == "create_cursor" && page != nil {
@@ -94,7 +95,7 @@ func sendable(request *named.Request) error {
 				"do that in a batch before", repo.Repo), nil)
 		}
 	}
-	return nil
+	return afterAnIndex(request)
 }
 
 // createdBy are the repositories that a request makes, or renames to. What the client knows
@@ -219,19 +220,24 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	}
 	fail := func(err error) (answer, error) { return got, failed(err, effects, NotApplied) }
 	// First, because its session may bring dictionaries.
-	if _, err := c.exchange.Link(ctx); err != nil {
+	l, err := c.exchange.Link(ctx)
+	if err != nil {
 		return fail(err)
 	}
 	db, _ := request.DB()
 	created := createdBy(request)
 	wanted := slices.DeleteFunc(slices.Clone(request.Wanted()), func(repo named.WantedRepo) bool { return created[repo.Repo] })
+	rested := l.Rested()
 	scope, err := c.names.Resolve(ctx, db, wanted)
 	if err != nil {
-		return fail(err)
+		failure := failed(err, effects, NotApplied)
+		if ctx.Err() != nil && l.Refused(rested) != nil {
+			holdCanceledNameFailure(failure)
+		}
+		return got, failure
 	}
 	// Learning takes a while, and the link may be another one by now.
-	l, err := c.exchange.Link(ctx)
-	if err != nil {
+	if l, err = c.exchange.Link(ctx); err != nil {
 		return fail(err)
 	}
 	// The tags belong to the session of the link that the request goes over.
@@ -287,6 +293,12 @@ func (c *Client) once(ctx context.Context, request *named.Request, effects outco
 	}
 	c.keepCursor(cursor, got)
 	return got, nil
+}
+
+func holdCanceledNameFailure(failure *Error) {
+	if failure.Code == ErrCanceled {
+		failure.held()
+	}
 }
 
 // name reads the reply to a request and gives it its names. By then the request has run, and

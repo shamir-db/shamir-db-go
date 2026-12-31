@@ -440,21 +440,38 @@ func clauseCases() []testCase {
 		clause("go: limit alone", users.Limit(0), `"pagination": {"mode": "LimitOffset", "offset": 0, "limit": 0}`),
 		clause("go: offset alone", users.Offset(5), `"pagination": {"mode": "LimitOffset", "offset": 5}`),
 		clause("read page", users.Page(2, 25), `"pagination": {"mode": "Page", "page": 2, "page_size": 25}`),
-		refusedByServer("a key has one value for each key of the order", clause("read after a key", users.
-			OrderBy(age.Asc()).
+		clause("go: after a key of every kind", users.
+			OrderBy(age.Asc(), name.Desc()).
 			After(30, "Ada", nil, 1.5, int64(1<<53+1)).
 			AfterID(recordID).
+			OrderBy(email.Asc(), score.Asc(), query.Identity().Asc()).
 			Limit(10), `
-			"order_by": {"items": [{"field": ["age"], "direction": "asc"}]},
+			"order_by": {"items": [
+				{"field": ["age"], "direction": "asc"},
+				{"field": ["name"], "direction": "desc"},
+				{"field": ["email"], "direction": "asc"},
+				{"field": ["score"], "direction": "asc"},
+				{"field": {"identity": true}, "direction": "asc"}
+			]},
 			"pagination": {
 				"mode": "After",
 				"key": [30, "Ada", null, 1.5, {"$i64": "9007199254740993"}],
 				"limit": 10,
 				"after_id": "`+recordText+`"
-			}`)),
+			}`),
 		clause("go: after a key alone", users.OrderBy(age.Asc()).After(uint64(1<<63)), `
 			"order_by": {"items": [{"field": ["age"], "direction": "asc"}]},
 			"pagination": {"mode": "After", "key": [{"$u64": "9223372036854775808"}]}`),
+		clause("go: after a key with a condition and a count", users.Where(name.Eq("Ada")).OrderBy(age.Asc()).After(1).CountTotal(), `
+			"where": {"op": "eq", "field": ["name"], "value": "Ada"},
+			"order_by": {"items": [{"field": ["age"], "direction": "asc"}]},
+			"pagination": {"mode": "After", "key": [1]},
+			"count_total": true`),
+		clause("go: after a key at an earlier moment", users.Select(age).AsOf(query.AtVersion(7)).OrderBy(age.Asc()).After(1), `
+			"select": {"items": [{"type": "field", "path": ["age"]}], "distinct": false},
+			"order_by": {"items": [{"field": ["age"], "direction": "asc"}]},
+			"pagination": {"mode": "After", "key": [1]},
+			"temporal": {"kind": "as_of", "at": {"version": 7}}`),
 		clause("read as of a version", users.AsOf(query.AtVersion(1<<53+1)),
 			`"temporal": {"kind": "as_of", "at": {"version": {"$i64": "9007199254740993"}}}`),
 		clause("read as of a time", users.AsOf(query.AtTime(moment)), `"temporal": {"kind": "as_of", "at": {"timestamp": 1700000000000}}`),

@@ -76,6 +76,10 @@ func unbuilt(err error) *Error {
 // An operator can end a batch by the number that the list of activities shows. A ctx without a
 // deadline gets the one of Limits.Request.
 //
+// When the session sends more requests than the server takes in a second, some of them wait a
+// moment, as long as their ctx lets them. A request that was only waiting when it ended is
+// NotApplied, and errors.Is finds ErrRateLimited.
+//
 // The client learns the ids of the field names by itself. A request that only reads never
 // makes new names; one that writes registers those that are new, under the rights of the
 // user, and they stay although the write is refused afterwards. One read registers names: a

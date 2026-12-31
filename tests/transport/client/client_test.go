@@ -273,21 +273,38 @@ const waitsForNames = "dictionary.(*question).wait"
 
 // wantWaiting waits until so many goroutines are in a function: only then a test knows that
 // they wait there.
-func wantWaiting(t *testing.T, function string, count int) {
+func wantWaiting(t *testing.T, function string, count int, onlySelect ...bool) {
 	t.Helper()
+	selectOnly := len(onlySelect) > 0 && onlySelect[0]
 	for end := time.Now().Add(patience); ; time.Sleep(time.Millisecond) {
-		waiting := 0
-		for stack := range strings.SplitSeq(stacks(), "\n\n") {
-			if strings.Contains(stack, function+"(") {
-				waiting++
-			}
-		}
+		waiting := countWaiting(stacks(), function, selectOnly)
 		switch {
 		case waiting == count:
 			return
 		case time.Now().After(end):
 			t.Fatalf("%d goroutines are in %s, want %d", waiting, function, count)
 		}
+	}
+}
+
+func countWaiting(stacks, function string, onlySelect bool) int {
+	waiting := 0
+	for stack := range strings.SplitSeq(stacks, "\n\n") {
+		header, _, _ := strings.Cut(stack, "\n")
+		if onlySelect && !strings.Contains(header, "[select") {
+			continue
+		}
+		if strings.Contains(stack, function+"(") {
+			waiting++
+		}
+	}
+	return waiting
+}
+
+func TestCountWaitingOnlySelects(t *testing.T) {
+	stack := "goroutine 1 [select]:\nlink.(*Link).do()\n\ngoroutine 2 [runnable]:\nlink.(*Link).do()"
+	if got := countWaiting(stack, "link.(*Link).do", true); got != 1 {
+		t.Errorf("selecting goroutines = %d, want 1", got)
 	}
 }
 
