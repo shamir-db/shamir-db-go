@@ -65,7 +65,7 @@ func TestWriteValues(t *testing.T) {
 		{"\" \\ / \b\f\n\r\t \x00\x1f\x7f <&> \u2028 Ада \U0001f600", `"\" \\ / \b\f\n\r\t \u0000\u001f` + "\x7f <&> \u2028 Ада \U0001f600" + `"`},
 		{[]any{}, `[]`},
 		{value.List{int64(1), nil}, `[1,null]`},
-		{value.Set{int64(1), "x"}, `{"$set":[1,"x"]}`},
+		{tree.SetValue{int64(1), "x"}, `{"$set":[1,"x"]}`},
 		{value.Object{}, `{}`},
 		{value.Object{{Name: "$fn", Value: "NOW"}}, `{"$fn":"NOW"}`},
 		{map[string]any{"b": int64(1), "a": int64(2)}, `{"a":2,"b":1}`},

@@ -90,7 +90,7 @@ func (w *writer) value(node any) {
 		w.items(node)
 	case value.List:
 		w.items(node)
-	case value.Set:
+	case SetValue:
 		w.raw(`{"$set":`)
 		w.items(node)
 		w.raw("}")

@@ -394,6 +394,30 @@ func TestTransactionOutcomeIsLiveForResultsAndCopiedRows(t *testing.T) {
 	}
 }
 
+func TestAReceiptWithATimeInATransactionIsApplied(t *testing.T) {
+	request := txRequestOf(t, `{"admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}, "read": {"from": "users"}}`)
+	records := []naming.Record{{Fields: object{"created_at_ns": "wrong"}}}
+	results := replyOf(batchReply(object{"admin": object{"records": []naming.Record{}}, "read": object{"records": records}}), request, nil).Results
+	state := &transactionOutcome{}
+	state.store(NotApplied)
+	results.setTransactionOutcome(state, outcome.Of(request))
+	receipt := results.Get("admin")
+	receipt.Receipt = object{"created_at_ns": uint64(1_700_000_000_000_000_001)}
+	if got, err := Decode[struct {
+		At time.Time `shamir:"created_at_ns"`
+	}](receipt); err != nil || got.At.UnixNano() != 1_700_000_000_000_000_001 {
+		t.Errorf("the time of the receipt is %v, %v", got.At, err)
+	}
+	for alias, want := range map[string]Outcome{"admin": Applied, "read": NotApplied} {
+		_, err := Decode[struct {
+			At bool `shamir:"created_at_ns"`
+		}](results.Get(alias))
+		if failure := new(Error); !errors.As(err, &failure) || failure.Code != ErrDecode || failure.Outcome != want {
+			t.Errorf("%s: got %+v, want %v", alias, err, want)
+		}
+	}
+}
+
 func TestNestedAndLoopResultsKeepIndividualOutcomes(t *testing.T) {
 	write := `{"insert_into": "users", "values": [{"count": "wrong"}]}`
 	admin := `{"create_index": "by_name", "table": "users", "fields": [["name"]]}`

@@ -27,7 +27,7 @@ func TestTransactionOfTwoTables(t *testing.T) {
 	db := newDatabase(t, client, "accounts", "orders")
 	mustRun(t, client, db, query.Insert("accounts", map[string]any{"name": "Ada", "left": 100}))
 
-	done, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	done, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		if _, err := tx.Execute(ctx, query.NewBatch().
 			Add("order", query.Insert("orders", map[string]any{"of": "Ada", "sum": 30})).
 			Add("account", query.Update("accounts", map[string]any{"left": 70}, isNamed("Ada")))); err != nil {
@@ -76,7 +76,7 @@ func TestRolledBackTransaction(t *testing.T) {
 	// A refused batch that has written before leaves nothing but the rollback.
 	mustRun(t, client, db, ddl.SetTableSchema("users", ddl.Rule(query.Field("name"), ddl.String).Required()))
 	var refused error
-	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		_, refused = tx.Execute(ctx, query.NewBatch().
 			Add("right", query.Insert("users", map[string]any{"name": "Bo"})).
 			Add("wrong", query.Insert("users", map[string]any{"name": 7}), query.DependsOn("right")))
@@ -129,7 +129,7 @@ func TestConflictOfTwoClients(t *testing.T) {
 	for _, client := range clients {
 		go func() {
 			for range each {
-				_, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+				_, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 					result, err := tx.Run(ctx, query.From("counters").Where(isNamed("a")))
 					if err != nil {
 						return err
@@ -169,7 +169,7 @@ func TestNewRecordsWhereATransactionHasLooked(t *testing.T) {
 	age := query.Field("age")
 	inTransaction := func(isolation query.Isolation) func(db string, op query.Operation) error {
 		return func(db string, op query.Operation) error {
-			_, err := shamir.Transact(patient(t), other, db, func(ctx context.Context, tx *shamir.Tx) error {
+			_, err := other.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 				_, err := tx.Run(ctx, op)
 				return err
 			}, shamir.TxIsolation(isolation))

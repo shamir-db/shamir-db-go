@@ -1,7 +1,6 @@
 package admin
 
 import (
-	"crypto/ed25519"
 	"fmt"
 	"strings"
 	"time"
@@ -166,53 +165,15 @@ func keyRequest(call, op string, options []KeyOption, members ...string) draft.O
 	return k.made
 }
 
-// ListAuthKeysRequest asks for the login keys of a user, those too that were revoked.
-//
-// This request and the other three about login keys are refused with `permission_denied`
-// when the login of the session is older than five minutes, or when the connection is one of
-// the browser profile. A session that was resumed counts from its first login.
+// ListAuthKeysRequest asks for the login keys of a user, those too that were revoked. Like
+// RevokeAuthKeyRequest, it needs a login from the last five minutes and is not for the browser
+// profile. A session that was resumed counts from its first login.
 func ListAuthKeysRequest(options ...KeyOption) Request {
 	return Request{keyRequest("ListAuthKeysRequest", "list_auth_keys", options)}
 }
 
-// The limits of what names a key.
-const (
-	maxLabelBytes = 128
-	maxKeyIDBytes = 64
-)
-
-// BeginAuthKeyEnrollmentRequest begins to give a user a login key: the reply is a challenge
-// that the new key signs, and AddAuthKeyRequest ends it. Client.EnrollKey does both. The label
-// is for people. The login must be fresh, see ListAuthKeysRequest.
-func BeginAuthKeyEnrollmentRequest(key ed25519.PublicKey, label string, options ...KeyOption) Request {
-	made := keyRequest("BeginAuthKeyEnrollmentRequest", "begin_auth_key_enrollment", options, "algorithm", "public_key", "label")
-	part := form.Part{Tree: label, Err: form.Text(label)}
-	switch {
-	case part.Err != nil:
-	case len(label) > maxLabelBytes:
-		part.Err = form.Refuse("the label has more than %d bytes", maxLabelBytes)
-	case strings.ContainsFunc(label, unicode.IsControl):
-		part.Err = form.Refuse("the label has a control character")
-	}
-	return Request{made.Set("algorithm", "ed25519").Put("public_key", sized(key, ed25519.PublicKeySize), "key").Put("label", part, "label")}
-}
-
-// sized takes bytes of this length.
-func sized(bytes []byte, length int) form.Part {
-	if len(bytes) != length {
-		return form.Part{Err: form.Refuse("it has %d bytes, not %d", length, len(bytes))}
-	}
-	return form.Part{Tree: append([]byte{}, bytes...)}
-}
-
-// AddAuthKeyRequest ends the enrollment that this challenge has begun, by the signature of
-// the new key. The login must be fresh, see ListAuthKeysRequest.
-func AddAuthKeyRequest(challenge string, key ed25519.PublicKey, signature []byte, options ...KeyOption) Request {
-	made := keyRequest("AddAuthKeyRequest", "add_auth_key", options, "challenge_id", "public_key", "signature")
-	return Request{made.Put("challenge_id", draft.Name(challenge, "the challenge"), "challenge").
-		Put("public_key", sized(key, ed25519.PublicKeySize), "key").
-		Put("signature", sized(signature, ed25519.SignatureSize), "signature")}
-}
+// The limit of the id that names a key.
+const maxKeyIDBytes = 64
 
 // RevokeAuthKeyRequest ends the use of a login key, by the id that ListAuthKeysRequest
 // shows, and every session that was opened with it. The login must be fresh, see there. The

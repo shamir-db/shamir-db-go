@@ -1,5 +1,7 @@
 package receipt
 
+import "time"
+
 // Publications is the answer of ListPublications.
 type Publications struct {
 	Publications []Publication `shamir:"publications"`
@@ -163,15 +165,16 @@ type PlannedOperation struct {
 	AffectedDatabaseRegistrations []string `shamir:"affected_database_registrations"`
 }
 
-// MigrationResult is the answer of migration.Apply: what became of the migration.
+// MigrationResult is the answer of migration.Apply: what became of the migration. AppliedAt is a
+// UTC time.Time decoded from Unix microseconds, or nil when absent.
 type MigrationResult struct {
 	ProtocolVersion uint16 `shamir:"protocol_version"`
 	ID              string `shamir:"migration_id"`
 	Ordinal         uint64 `shamir:"ordinal"`
 	Checksum        []byte `shamir:"checksum"`
 	Status          string `shamir:"status"`
-	// AppliedAt is in microseconds since 1970.
-	AppliedAt       *uint64 `shamir:"applied_at_unix_micros"`
-	FenceGeneration *uint64 `shamir:"fence_generation"`
-	Error           string  `shamir:"error,nullzero"`
+	// AppliedAt is the time the migration was applied, if it was applied.
+	AppliedAt       *time.Time `shamir:"applied_at_unix_micros"`
+	FenceGeneration *uint64    `shamir:"fence_generation"`
+	Error           string     `shamir:"error,nullzero"`
 }

@@ -1,0 +1,240 @@
+ddl const ( Arabic Language = "ar" Danish Language = "da" Dutch Language = "nl" English Language = "en" Finnish Language = "fi" French Language = "fr" German Language = "de" Greek Language = "el" Hungarian Language = "hu" Italian Language = "it" Norwegian Language = "no" Portuguese Language = "pt" Romanian Language = "ro" Russian Language = "ru" Spanish Language = "es" Swedish Language = "sv" Tamil Language = "ta" Turkish Language = "tr" )
+ddl const ( Buffered CommitTier = "buffered" Synced CommitTier = "synced" )
+ddl const ( Cosine Metric = "cosine" L2 Metric = "l2" Dot Metric = "dot" )
+ddl const ( Email TextFormat = "email" URL TextFormat = "url" UUID TextFormat = "uuid" Date TextFormat = "date" )
+ddl const ( Fjall Engine = "fjall" Hybrid Engine = "hybrid" InMemory Engine = "in_memory" )
+ddl const ( Inserts WriteKind = "insert" Updates WriteKind = "update" Upserts WriteKind = "upsert" Deletes WriteKind = "delete" )
+ddl const ( Invoker Security = "invoker" Definer Security = "definer" )
+ddl const ( Less Comparison = "<" LessOrEqual Comparison = "<=" Equal Comparison = "==" NotEqual Comparison = "!=" GreaterOrEqual Comparison = ">=" Greater Comparison = ">" )
+ddl const ( OptimizeAuto Optimization = "auto" OptimizeNow Optimization = "now" OptimizeNever Optimization = "never" )
+ddl const ( Private Visibility = "private" Public Visibility = "public" )
+ddl const ( RefuseWrites Overflow = "refuse_writes" DeclareGap Overflow = "declare_gap" )
+ddl const ( Restrict ReferenceAction = "restrict" Cascade ReferenceAction = "cascade" SetNull ReferenceAction = "set_null" NoAction ReferenceAction = "no_action" )
+ddl const ( ServeDurable Serve = "durable" ServeReseed Serve = "completed_reseed" )
+ddl const ( String FieldType = "string" Int FieldType = "int" Float FieldType = "f64" Bool FieldType = "bool" Bytes FieldType = "bin" List FieldType = "list" Map FieldType = "map" Null FieldType = "null" Any FieldType = "any" )
+ddl const ( Whitespace Tokenizer = "whitespace" Unicode Tokenizer = "unicode" )
+ddl const SQ8 Quantization = "sq8"
+ddl func (c Code) Format(state fmt.State, _ rune)
+ddl func (i SortedIndex) Include(fields ...query.FieldPath) SortedIndex
+ddl func (i VectorIndex) Quantized(quantization Quantization) VectorIndex
+ddl func (k indexKind) Format(state fmt.State, _ rune)
+ddl func (op AddSchemaRuleOp) Repo(name string) AddSchemaRuleOp
+ddl func (op BindValidatorOp) Repo(name string) BindValidatorOp
+ddl func (op ChangesSinceOp) Incarnations() ChangesSinceOp
+ddl func (op ChangesSinceOp) Limit(commits uint64) ChangesSinceOp
+ddl func (op ChangesSinceOp) Repo(name string) ChangesSinceOp
+ddl func (op CheckFunctionOp) Optimize(how Optimization) CheckFunctionOp
+ddl func (op CreateDatabaseOp) IfNotExists() CreateDatabaseOp
+ddl func (op CreateFunctionOp) Confirm() CreateFunctionOp
+ddl func (op CreateFunctionOp) NetGrants(hosts ...string) CreateFunctionOp
+ddl func (op CreateFunctionOp) Optimize(how Optimization) CreateFunctionOp
+ddl func (op CreateFunctionOp) Replace() CreateFunctionOp
+ddl func (op CreateFunctionOp) SecretGrants(names ...string) CreateFunctionOp
+ddl func (op CreateFunctionOp) Security(security Security) CreateFunctionOp
+ddl func (op CreateFunctionOp) Visibility(visibility Visibility) CreateFunctionOp
+ddl func (op CreateIndexOp) IfNotExists() CreateIndexOp
+ddl func (op CreateIndexOp) Repo(name string) CreateIndexOp
+ddl func (op CreateRepoOp) Durability(options ...DurabilityOption) CreateRepoOp
+ddl func (op CreateRepoOp) Engine(engine Engine) CreateRepoOp
+ddl func (op CreateRepoOp) IfNotExists() CreateRepoOp
+ddl func (op CreateRepoOp) Tables(names ...string) CreateRepoOp
+ddl func (op CreateTableOp) IfNotExists() CreateTableOp
+ddl func (op CreateTableOp) Repo(name string) CreateTableOp
+ddl func (op CreateTableOp) Retention(retention Retention) CreateTableOp
+ddl func (op CreateTableOp) Schema(rules ...FieldRule) CreateTableOp
+ddl func (op CreateValidatorOp) Confirm() CreateValidatorOp
+ddl func (op CreateValidatorOp) Replace() CreateValidatorOp
+ddl func (op DropDatabaseOp) Cascade() DropDatabaseOp
+ddl func (op DropDatabaseOp) Confirm() DropDatabaseOp
+ddl func (op DropDatabaseOp) IfExists() DropDatabaseOp
+ddl func (op DropFunctionOp) Confirm() DropFunctionOp
+ddl func (op DropFunctionOp) IfExists() DropFunctionOp
+ddl func (op DropIndexOp) Confirm() DropIndexOp
+ddl func (op DropIndexOp) IfExists() DropIndexOp
+ddl func (op DropIndexOp) Repo(name string) DropIndexOp
+ddl func (op DropIndexOp) RequestID(id value.RecordID) DropIndexOp
+ddl func (op DropRepoOp) Cascade() DropRepoOp
+ddl func (op DropRepoOp) Confirm() DropRepoOp
+ddl func (op DropRepoOp) IfExists() DropRepoOp
+ddl func (op DropTableOp) Cascade() DropTableOp
+ddl func (op DropTableOp) Confirm() DropTableOp
+ddl func (op DropTableOp) IfExists() DropTableOp
+ddl func (op DropTableOp) Repo(name string) DropTableOp
+ddl func (op DropValidatorOp) Confirm() DropValidatorOp
+ddl func (op DropValidatorOp) IfExists() DropValidatorOp
+ddl func (op PurgeHistoryOp) Confirm() PurgeHistoryOp
+ddl func (op PurgeHistoryOp) Repo(name string) PurgeHistoryOp
+ddl func (op RemoveSchemaRuleOp) Repo(name string) RemoveSchemaRuleOp
+ddl func (op RenameIndexOp) IfExists() RenameIndexOp
+ddl func (op RenameIndexOp) Repo(name string) RenameIndexOp
+ddl func (op RenameIndexOp) RequestID(id value.RecordID) RenameIndexOp
+ddl func (op RenameTableOp) Repo(name string) RenameTableOp
+ddl func (op ScopedOp) Repo(name string) ScopedOp
+ddl func (op SetRetentionOp) Confirm() SetRetentionOp
+ddl func (op SetRetentionOp) Repo(name string) SetRetentionOp
+ddl func (op SetTableSchemaOp) ExpectedVersion(version uint64) SetTableSchemaOp
+ddl func (op SetTableSchemaOp) Repo(name string) SetTableSchemaOp
+ddl func (op UnbindValidatorOp) Repo(name string) UnbindValidatorOp
+ddl func (op operation) Format(state fmt.State, _ rune)
+ddl func (op operation) Operation() form.Part
+ddl func (r FieldRule) ArrayOf(kind FieldType) FieldRule
+ddl func (r FieldRule) AutoNow() FieldRule
+ddl func (r FieldRule) AutoNowAdd() FieldRule
+ddl func (r FieldRule) Compare(how Comparison, other query.FieldPath) FieldRule
+ddl func (r FieldRule) Default(given any) FieldRule
+ddl func (r FieldRule) ForeignKey(table string, field query.FieldPath, options ...ReferenceOption) FieldRule
+ddl func (r FieldRule) Format(state fmt.State, _ rune)
+ddl func (r FieldRule) Len(length uint64) FieldRule
+ddl func (r FieldRule) Max(most int64) FieldRule
+ddl func (r FieldRule) MaxFloat(most float64) FieldRule
+ddl func (r FieldRule) MaxLen(most uint64) FieldRule
+ddl func (r FieldRule) Min(least int64) FieldRule
+ddl func (r FieldRule) MinFloat(least float64) FieldRule
+ddl func (r FieldRule) MinLen(least uint64) FieldRule
+ddl func (r FieldRule) Nullable() FieldRule
+ddl func (r FieldRule) OneOf(values ...any) FieldRule
+ddl func (r FieldRule) Required() FieldRule
+ddl func (r FieldRule) Scalar(function string) FieldRule
+ddl func (r FieldRule) TextFormat(format TextFormat) FieldRule
+ddl func (r FieldRule) Unique() FieldRule
+ddl func (r FieldRule) Unsigned() FieldRule
+ddl func (r Retention) Format(state fmt.State, _ rune)
+ddl func (step) MigrationStep()
+ddl func AddSchemaRule(table string, rule FieldRule) AddSchemaRuleOp
+ddl func AlterBufferConfig(table string, options ...BufferOption) ScopedOp
+ddl func AlterFunction(name string, how Optimization) AlterFunctionOp
+ddl func AlterRepo(name string, options ...DurabilityOption) Op
+ddl func BindValidator(name, db, table string, priority uint16, writes ...WriteKind) BindValidatorOp
+ddl func ChangelogMaxAge(age time.Duration) DurabilityOption
+ddl func ChangelogMaxBytes(bytes uint64) DurabilityOption
+ddl func ChangesSince(version uint64) ChangesSinceOp
+ddl func CheckFunction(code Code) CheckFunctionOp
+ddl func ClearTableSchema(table string) SetTableSchemaOp
+ddl func CreateDatabase(name string) CreateDatabaseOp
+ddl func CreateFunction(name string, code Code) CreateFunctionOp
+ddl func CreateFunctionFolder(path string) Op
+ddl func CreateIndex(table, name string, kind IndexKind) CreateIndexOp
+ddl func CreateRepo(name string) CreateRepoOp
+ddl func CreateTable(name string) CreateTableOp
+ddl func CreateValidator(name string, code Code) CreateValidatorOp
+ddl func DescribeFunction(name string) Op
+ddl func DescribeRepo(name string) Op
+ddl func DescribeTable(name string) ScopedOp
+ddl func DropDatabase(name string) DropDatabaseOp
+ddl func DropFunction(name string) DropFunctionOp
+ddl func DropIndex(table, name string) DropIndexOp
+ddl func DropRepo(name string) DropRepoOp
+ddl func DropTable(name string) DropTableOp
+ddl func DropValidator(name string) DropValidatorOp
+ddl func ExportFunction(name string) Op
+ddl func FullText(field query.FieldPath, tokenizer Tokenizer) FullTextIndex
+ddl func Functional(field query.FieldPath, function string) FunctionalIndex
+ddl func GetBufferConfig(table string) ScopedOp
+ddl func GetTableSchema(table string) ScopedOp
+ddl func Hash(fields ...query.FieldPath) HashIndex
+ddl func Keep(limits ...RetentionOption) Retention
+ddl func KeepAll() Retention
+ddl func KeepCurrent() Retention
+ddl func ListDatabases() Op
+ddl func ListFunctionFolders() Op
+ddl func ListFunctionFoldersIn(parent string) Op
+ddl func ListFunctions() Op
+ddl func ListFunctionsIn(folder string) Op
+ddl func ListIndexes(table string) ScopedOp
+ddl func ListRepos() Op
+ddl func ListTables() ScopedOp
+ddl func ListValidators() Op
+ddl func ListValidatorsOf(db, table string) ScopedOp
+ddl func MaxAge(age time.Duration) RetentionOption
+ddl func MaxBytes(bytes uint64) BufferOption
+ddl func MaxEntries(records uint64) BufferOption
+ddl func MaxVersions(versions uint64) RetentionOption
+ddl func MinVersions(versions uint64) RetentionOption
+ddl func Module(wasm []byte) Code
+ddl func Ngram(characters int) Tokenizer
+ddl func NoTTL() BufferOption
+ddl func OnDelete(action ReferenceAction) ReferenceOption
+ddl func OnUpdate(action ReferenceAction) ReferenceOption
+ddl func OnWALExceeded(action Overflow) DurabilityOption
+ddl func PurgeAllHistory(table string) PurgeHistoryOp
+ddl func PurgeHistoryBefore(table string, moment time.Time) PurgeHistoryOp
+ddl func PurgeHistoryOlderThan(table string, age time.Duration) PurgeHistoryOp
+ddl func RemoveSchemaRule(table string, field query.FieldPath) RemoveSchemaRuleOp
+ddl func RenameDatabase(from, to string) Op
+ddl func RenameFunction(from, to string) RenameCodeOp
+ddl func RenameFunctionFolder(from, to string) Op
+ddl func RenameIndex(table, from, to string) RenameIndexOp
+ddl func RenameRepo(from, to string) Op
+ddl func RenameTable(from, to string) RenameTableOp
+ddl func RenameValidator(from, to string) RenameCodeOp
+ddl func ReplicationServe(serve Serve) DurabilityOption
+ddl func Rule(field query.FieldPath, kind FieldType) FieldRule
+ddl func SetBufferConfig(table string, options ...BufferOption) ScopedOp
+ddl func SetRetention(table string, retention Retention) SetRetentionOp
+ddl func SetTableSchema(table string, rules ...FieldRule) SetTableSchemaOp
+ddl func Sorted(field query.FieldPath) SortedIndex
+ddl func Source(text string) Code
+ddl func Stemmed(language Language) Tokenizer
+ddl func TTL(life time.Duration) BufferOption
+ddl func UnbindValidator(name, db, table string) UnbindValidatorOp
+ddl func Unique(fields ...query.FieldPath) UniqueIndex
+ddl func Vector(field query.FieldPath, dimensions uint32, metric Metric) VectorIndex
+ddl func WALCommit(tier CommitTier) DurabilityOption
+ddl func WALMaxBytes(bytes uint64) DurabilityOption
+ddl type AddSchemaRuleOp struct {}
+ddl type AlterFunctionOp struct {}
+ddl type BindValidatorOp struct {}
+ddl type BufferOption func(*buffer)
+ddl type ChangesSinceOp struct {}
+ddl type CheckFunctionOp struct {}
+ddl type Code struct {}
+ddl type CommitTier string
+ddl type Comparison string
+ddl type CreateDatabaseOp struct {}
+ddl type CreateFunctionOp struct {}
+ddl type CreateIndexOp struct {}
+ddl type CreateRepoOp struct {}
+ddl type CreateTableOp struct {}
+ddl type CreateValidatorOp struct {}
+ddl type DropDatabaseOp struct {}
+ddl type DropFunctionOp struct {}
+ddl type DropIndexOp struct {}
+ddl type DropRepoOp struct {}
+ddl type DropTableOp struct {}
+ddl type DropValidatorOp struct {}
+ddl type DurabilityOption func(*durability)
+ddl type Engine string
+ddl type FieldRule struct {}
+ddl type FieldType string
+ddl type FullTextIndex struct {}
+ddl type FunctionalIndex struct {}
+ddl type HashIndex struct {}
+ddl type IndexKind interface{ index() indexKind }
+ddl type Language string
+ddl type Metric string
+ddl type Op struct {}
+ddl type Optimization string
+ddl type Overflow string
+ddl type PurgeHistoryOp struct {}
+ddl type Quantization string
+ddl type ReferenceAction string
+ddl type ReferenceOption func(*reference)
+ddl type RemoveSchemaRuleOp struct {}
+ddl type RenameCodeOp struct {}
+ddl type RenameIndexOp struct {}
+ddl type RenameTableOp struct {}
+ddl type Retention struct {}
+ddl type RetentionOption func(*Retention)
+ddl type ScopedOp struct {}
+ddl type Security string
+ddl type Serve string
+ddl type SetRetentionOp struct {}
+ddl type SetTableSchemaOp struct {}
+ddl type SortedIndex struct {}
+ddl type TextFormat string
+ddl type Tokenizer string
+ddl type UnbindValidatorOp struct {}
+ddl type UniqueIndex struct {}
+ddl type VectorIndex struct {}
+ddl type Visibility string
+ddl type WriteKind string

@@ -663,7 +663,7 @@ func TestTransact(t *testing.T) {
 			}
 			client, _ := start(t, d)
 			runs := 0
-			done, err := shamir.Transact(patient(t), client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+			done, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
 				runs++
 				if _, err := tx.Execute(ctx, inBatch["write"]); err != nil {
 					return err
@@ -704,7 +704,7 @@ func TestAPanicInATransaction(t *testing.T) {
 				t.Error("the panic is lost")
 			}
 		}()
-		_, _ = shamir.Transact(patient(t), client, "app", func(context.Context, *shamir.Tx) error { panic("at the disco") })
+		_, _ = client.Transact(patient(t), "app", func(context.Context, *shamir.Tx) error { panic("at the disco") })
 	}()
 	wantSeen(t, d, "begin 1", "rollback 1")
 }
@@ -909,7 +909,7 @@ func TestTransactionsThatAreWrong(t *testing.T) {
 		_, err := client.Begin(patient(t), "app", options...)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
 	}
-	_, err := shamir.Transact(patient(t), client, "app", nil)
+	_, err := client.Transact(patient(t), "app", nil)
 	wantError(t, "no function", err, shamir.ErrInvalid, shamir.NotApplied)
 	wantSeen(t, d)
 

@@ -76,7 +76,7 @@ func Look(node any, at *Place) (View, error) {
 		return lookDecimal(string(node), at)
 	case []byte:
 		return View{Kind: Bytes, Bytes: node}, nil
-	case value.Set:
+	case SetValue:
 		return View{Kind: Set, Items: node}, nil
 	case map[string]any:
 		return View{Kind: Map, Members: membersOfMap(node), At: at}, nil
@@ -213,7 +213,7 @@ func KindOf(node any) string {
 		return "bytes"
 	case value.RecordID:
 		return "a record id"
-	case value.Set:
+	case SetValue:
 		return "a set"
 	case map[string]any:
 		return "a map"

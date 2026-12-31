@@ -1,7 +1,6 @@
 package ddl_test
 
 import (
-	"bytes"
 	"fmt"
 	"math"
 	"strings"
@@ -164,14 +163,6 @@ func observeCases() []testCase {
 }
 
 func rootCases() []testCase {
-	// The bytes 1 to 32 and 1 to 64, as the rows of named_vectors.json have them.
-	const keyBin = `{"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"}`
-	const signatureBin = `{"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8wMTIzNDU2Nzg5Ojs8PT4_QA"}`
-	signature := make([]byte, 64)
-	for i := range signature {
-		signature[i] = byte(i + 1)
-	}
-	key := bytes.Clone(signature[:32])
 	return []testCase{
 		whole("status", admin.StatusRequest(), `{"op": "status"}`),
 		whole("go: get_ddl_op_status", admin.DDLOpStatusRequest("app", "main", "users", recordID),
@@ -217,27 +208,6 @@ func rootCases() []testCase {
 			`{"op": "set_replicator", "user": "carol", "on": true, "hmac": "confirm"}`),
 		whole("list_auth_keys", admin.ListAuthKeysRequest(admin.ForUser("alice")), `{"op": "list_auth_keys", "for_user": "alice"}`),
 		whole("list_auth_keys of the caller", admin.ListAuthKeysRequest(), `{"op": "list_auth_keys", "for_user": null}`),
-		whole("begin_auth_key_enrollment", admin.BeginAuthKeyEnrollmentRequest(key, "laptop", admin.ForUser("alice")), `{
-			"op": "begin_auth_key_enrollment",
-			"for_user": "alice",
-			"algorithm": "ed25519",
-			"public_key": `+keyBin+`,
-			"label": "laptop"
-		}`),
-		whole("add_auth_key", admin.AddAuthKeyRequest("challenge-7", key, signature), `{
-			"op": "add_auth_key",
-			"for_user": null,
-			"challenge_id": "challenge-7",
-			"public_key": `+keyBin+`,
-			"signature": `+signatureBin+`
-		}`),
-		whole("go: add_auth_key for another user", admin.AddAuthKeyRequest("c", key, signature, admin.ForUser("alice")), `{
-			"op": "add_auth_key",
-			"for_user": "alice",
-			"challenge_id": "c",
-			"public_key": `+keyBin+`,
-			"signature": `+signatureBin+`
-		}`),
 		whole("revoke_auth_key", admin.RevokeAuthKeyRequest("key_7", admin.ForUser("alice")), `{"op": "revoke_auth_key", "for_user": "alice", "kid": "key_7"}`),
 		whole("go: revoke_auth_key with the longest id", admin.RevokeAuthKeyRequest(strings.Repeat("Az09_-xy", 8)),
 			`{"op": "revoke_auth_key", "for_user": null, "kid": "`+strings.Repeat("Az09_-xy", 8)+`"}`),

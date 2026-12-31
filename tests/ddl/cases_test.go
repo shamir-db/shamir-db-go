@@ -75,6 +75,8 @@ var notBuilt = map[string]string{
 	"change_password_challenge":               "the client makes it of its secrets",
 	"change_password_verify keep_active":      "the client makes it of its secrets",
 	"change_password_verify revoke_all":       "the client makes it of its secrets",
+	"begin_auth_key_enrollment":               "production coverage is in keys_request_test.go",
+	"add_auth_key":                            "production coverage is in keys_request_test.go",
 }
 
 // whole is a case of a request that is no batch.
@@ -278,21 +280,20 @@ func TestSharedBase(t *testing.T) {
 func TestTheCallerKeepsHisValues(t *testing.T) {
 	names := []string{"a", "b"}
 	module := []byte{1, 2}
-	key := make([]byte, 32)
 	fields := []query.FieldPath{age, name}
 	rules := []ddl.FieldRule{ddl.Rule(age, ddl.Int)}
 	allowed := []any{"open"}
 	requests := []request{
 		alone(ddl.CreateRepo("r").Tables(names...)), alone(admin.CreateUser("u", "p").Roles(names...)),
 		alone(ddl.CreateFunction("f", ddl.Module(module))), alone(ddl.CreateIndex("t", "i", ddl.Hash(fields...))), alone(ddl.CreateTable("t").Schema(rules...)),
-		alone(ddl.AddSchemaRule("t", ddl.Rule(name, ddl.String).OneOf(allowed...))), admin.BeginAuthKeyEnrollmentRequest(key, "l"),
+		alone(ddl.AddSchemaRule("t", ddl.Rule(name, ddl.String).OneOf(allowed...))),
 		alone(migration.Plan(recordID, migration.NoneApplied(), migration.New("m", 1, "").DependsOn("f", names...))),
 	}
 	before := make([]string, len(requests))
 	for i, request := range requests {
 		before[i] = namedText(t, request)
 	}
-	names[0], module[0], key[0], fields[0], rules[0], allowed[0] = "changed", 9, 9, city, ddl.Rule(city, ddl.Any), "changed"
+	names[0], module[0], fields[0], rules[0], allowed[0] = "changed", 9, city, ddl.Rule(city, ddl.Any), "changed"
 	for i, request := range requests {
 		if got := namedText(t, request); got != before[i] {
 			t.Errorf("a request became %s, not %s", got, before[i])

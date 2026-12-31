@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
@@ -196,17 +197,20 @@ func decoded[T any](t *testing.T, operation string, reply any) T {
 func number(n uint64) *uint64     { return &n }
 func fraction(n float64) *float64 { return &n }
 
+func unixNanos(n int64) time.Time { return time.Unix(0, n).UTC() }
+
 // What a Go program gets of the three replies: members that the server leaves out are nil or
 // empty.
 func TestReceiptsOfTheOperator(t *testing.T) {
 	line := func(members ...any) any { return m(append(members, 3, 3, 4, "shamir_server", 5, "full", 6, false)...) }
 	log := decoded[receipt.Log](t, readLog, m(35, m(
-		0, list(line(0, 7, 2, 1_700_000_000_000_000_001), line(1, 512)),
+		0, list(line(0, 7, 2, uint64(1_700_000_000_000_000_001)), line(1, 512)),
 		1, "next", 2, uint64(math.MaxUint64), 3, 2, 4, true, 6, 0, 7, 0, 8, 0, 9, true,
 	)))
+	lineTime := unixNanos(1_700_000_000_000_000_001)
 	if want := (receipt.Log{
 		Lines: []receipt.LogLine{
-			{Seq: number(7), Time: number(1_700_000_000_000_000_001), Level: "warn", Target: "shamir_server", Message: "full"},
+			{Seq: number(7), Time: &lineTime, Level: "warn", Target: "shamir_server", Message: "full"},
 			{Offset: number(512), Level: "warn", Target: "shamir_server", Message: "full"},
 		},
 		Continuation: "next", RingID: number(math.MaxUint64), Lost: 2, Restarted: true, Truncated: true,
@@ -222,7 +226,7 @@ func TestReceiptsOfTheOperator(t *testing.T) {
 	audit := decoded[receipt.Audit](t, readAudit, auditOf(unhex(t, "81a26462a3617070")))
 	if want := (receipt.Audit{
 		Records: []receipt.AuditRecord{{
-			Seq: 1, Time: 2, Event: "alter_repo", Transport: "tcp", User: "alice", Session: []byte{}, Result: "ok",
+			Seq: 1, Time: unixNanos(2), Event: "alter_repo", Transport: "tcp", User: "alice", Session: []byte{}, Result: "ok",
 			Details: map[string]any{"db": "app"},
 		}},
 		DamagedFiles: []string{}, UnreadableFiles: []string{},

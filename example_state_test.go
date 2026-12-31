@@ -18,7 +18,7 @@ import (
 // A transfer reads and writes in one transaction. When another one has changed the same
 // accounts, all of it is done again with their new state. The orders table has a unique index on
 // key, made once before the first attempt, so an uncertain replay cannot debit the account twice.
-func ExampleTransact() {
+func ExampleClient_Transact() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
 	key := value.NewRecordID().String()
@@ -26,12 +26,8 @@ func ExampleTransact() {
 		Left int `shamir:"left"`
 	}
 	of := query.Field("name").Eq("Ada")
-	done, err := shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
-		result, err := tx.Run(ctx, query.From("accounts").Where(of))
-		if err != nil {
-			return err
-		}
-		account, err := shamir.Decode[Account](result)
+	done, err := client.Transact(ctx, "app", func(ctx context.Context, tx *shamir.Tx) error {
+		account, err := shamir.FetchTx[Account](ctx, tx, query.From("accounts").Where(of))
 		if err != nil {
 			return err
 		}

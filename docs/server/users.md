@@ -202,6 +202,8 @@ for _, session := range list.Page.Rows {
 a session of visitor has ended
 ```
 
+[Administrative receipt times](../data/values.md#administrative-receipt-times).
+
 A program that still has the right password or key logs in again. To keep it out, an administrator
 revokes the key, by `admin.RevokeAuthKeyRequest` with `admin.ForUser`, or removes the user, by
 `admin.DropUser`. A user who owns something, such as the database of the first steps, stays until

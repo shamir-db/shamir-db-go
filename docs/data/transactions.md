@@ -5,17 +5,13 @@ page is for the case that your own code decides between two steps.
 
 ## The usual case
 
-`shamir.Transact` begins a transaction, runs a function in it, and commits when the function
+`Client.Transact` begins a transaction, runs a function in it, and commits when the function
 gives no error. Otherwise it rolls back and gives the error of the function.
 
 ```go
 first := query.Field("number").Eq(1)
-done, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
-	result, err := tx.Run(ctx, query.From("orders").Where(first))
-	if err != nil {
-		return err
-	}
-	order, err := shamir.Decode[Order](result)
+done, err := client.Transact(ctx, db, func(ctx context.Context, tx *shamir.Tx) error {
+	order, err := shamir.FetchTx[Order](ctx, tx, query.From("orders").Where(first))
 	if err != nil {
 		return err
 	}
@@ -70,13 +66,9 @@ A conflict is no mistake. The way on is to do all of it again, with the new valu
 ```go
 first := query.Field("number").Eq(1)
 tries := 0
-_, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
+_, err := client.Transact(ctx, db, func(ctx context.Context, tx *shamir.Tx) error {
 	tries++
-	result, err := tx.Run(ctx, query.From("orders").Where(first))
-	if err != nil {
-		return err
-	}
-	order, err := shamir.Decode[Order](result)
+	order, err := shamir.FetchTx[Order](ctx, tx, query.From("orders").Where(first))
 	if err != nil {
 		return err
 	}

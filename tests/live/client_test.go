@@ -271,7 +271,7 @@ func TestStructsAreRecords(t *testing.T) {
 		t.Errorf("after the write-back minus zero is %v", pair[0])
 	}
 
-	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		found, err := tx.Run(ctx, query.From("travellers").Where(isNamed("Ada")))
 		if err != nil {
 			return err
@@ -368,7 +368,7 @@ func TestTransactionErrorOutcomes(t *testing.T) {
 		}
 	}
 
-	_, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		result, err := tx.Run(ctx, query.From("orders").Where(query.Field("number").Eq(999)))
 		if err != nil {
 			return err
@@ -381,13 +381,13 @@ func TestTransactionErrorOutcomes(t *testing.T) {
 	check("missing record through Transact", err, shamir.ErrNotFound)
 
 	callbackReturned := &shamir.Error{Code: shamir.ErrDecode, Message: "callback failed", Outcome: shamir.Applied}
-	_, err = shamir.Transact(patient(t), client, db, func(context.Context, *shamir.Tx) error { return callbackReturned })
+	_, err = client.Transact(patient(t), db, func(context.Context, *shamir.Tx) error { return callbackReturned })
 	var callbackCopy *shamir.Error
 	if err != callbackReturned || !errors.As(err, &callbackCopy) || callbackCopy != callbackReturned || callbackCopy.Outcome != shamir.Applied {
 		t.Errorf("Transact callback error is %+v, original is %+v", callbackCopy, callbackReturned)
 	}
 
-	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		result, err := tx.Run(ctx, query.From("orders"))
 		if err != nil {
 			return err

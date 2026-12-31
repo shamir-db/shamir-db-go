@@ -1,0 +1,150 @@
+admin type Resource struct {}
+admin func Database(name string) Resource
+admin func Repo(db, name string) Resource
+admin func Table(db, repo, name string) Resource
+admin func Function(name string) Resource
+admin func FunctionFolder(path string) Resource
+admin func FunctionNamespace() Resource
+admin func Compiler() Resource
+admin func (r Resource) Format(state fmt.State, _ rune)
+admin func Chmod(resource Resource, mode uint16) GatedOp
+admin func Chown(resource Resource, owner uint64) GatedOp
+admin func ChownSystem(resource Resource) GatedOp
+admin func Chgrp(resource Resource, group uint64) GatedOp
+admin func ChgrpNone(resource Resource) GatedOp
+admin type AccessTreeOp struct {}
+admin func AccessTree() AccessTreeOp
+admin func (op AccessTreeOp) Database(name string) AccessTreeOp
+admin func (op AccessTreeOp) Depth(levels uint32) AccessTreeOp
+admin func (op operation) Format(state fmt.State, _ rune)
+admin func (op operation) Operation() form.Part
+admin type Op struct {}
+admin type GatedOp struct {}
+admin func (op GatedOp) Confirm() GatedOp
+admin type CreateUserOp struct {}
+admin func CreateUser(name, password string) CreateUserOp
+admin func (op CreateUserOp) Roles(roles ...string) CreateUserOp
+admin func (op CreateUserOp) Database(name string) CreateUserOp
+admin func (op CreateUserOp) Confirm() CreateUserOp
+admin type DropOp struct {}
+admin func (op DropOp) IfExists() DropOp
+admin func (op DropOp) Confirm() DropOp
+admin func DropUser(name string) DropOp
+admin func ListUsers() Op
+admin func GrantRole(role, user string) GatedOp
+admin func RevokeRole(role, user string) GatedOp
+admin type Group struct {}
+admin func GroupNamed(name string) Group
+admin func GroupWithID(id uint64) Group
+admin func (g Group) Format(state fmt.State, _ rune)
+admin func CreateGroup(name string) GatedOp
+admin func DropGroup(group Group) DropOp
+admin func RenameGroup(group Group, to string) GatedOp
+admin func AddGroupMember(group Group, user uint64) GatedOp
+admin func RemoveGroupMember(group Group, user uint64) GatedOp
+admin type LogSource string
+admin const ( LogRing LogSource = "ring" LogFile LogSource = "file" )
+admin type LogLevel string
+admin const ( LogTrace LogLevel = "trace" LogDebug LogLevel = "debug" LogInfo LogLevel = "info" LogWarn LogLevel = "warn" LogError LogLevel = "error" )
+admin type ReadLogOp struct {}
+admin func ReadLog() ReadLogOp
+admin func (op ReadLogOp) Source(source LogSource) ReadLogOp
+admin func (op ReadLogOp) MinLevel(level LogLevel) ReadLogOp
+admin func (op ReadLogOp) Target(prefix string) ReadLogOp
+admin func (op ReadLogOp) Containing(text string) ReadLogOp
+admin func (op ReadLogOp) Since(moment time.Time) ReadLogOp
+admin func (op ReadLogOp) Until(moment time.Time) ReadLogOp
+admin func (op ReadLogOp) Limit(lines uint32) ReadLogOp
+admin func (op ReadLogOp) After(continuation string) ReadLogOp
+admin type ReadAuditOp struct {}
+admin func ReadAudit() ReadAuditOp
+admin func (op ReadAuditOp) Since(moment time.Time) ReadAuditOp
+admin func (op ReadAuditOp) Until(moment time.Time) ReadAuditOp
+admin func (op ReadAuditOp) User(name string) ReadAuditOp
+admin func (op ReadAuditOp) Event(name string) ReadAuditOp
+admin func (op ReadAuditOp) Result(result string) ReadAuditOp
+admin func (op ReadAuditOp) Limit(records uint32) ReadAuditOp
+admin func (op ReadAuditOp) After(continuation string) ReadAuditOp
+admin type ServerMetricsOp struct {}
+admin func ServerMetrics() ServerMetricsOp
+admin func (op ServerMetricsOp) NamePrefix(prefix string) ServerMetricsOp
+admin func (op ServerMetricsOp) Limit(samples uint32) ServerMetricsOp
+admin func StartBackup(to string) Op
+admin func BackupStatus() Op
+admin func CancelBackup() Op
+admin type StartExportOp struct {}
+admin func StartExport(scope Scope) StartExportOp
+admin func (op StartExportOp) SchemaOnly() StartExportOp
+admin func ExportStatus() Op
+admin func CancelExport() Op
+admin type ActivityScope string
+admin const ( Own ActivityScope = "own" Everybody ActivityScope = "all" )
+admin type ActivityKind string
+admin const ( Sessions ActivityKind = "sessions" Requests ActivityKind = "requests" Transactions ActivityKind = "transactions" Cursors ActivityKind = "cursors" Everything ActivityKind = "all" )
+admin type ListActivityOp struct {}
+admin func ListActivity(scope ActivityScope, kind ActivityKind) ListActivityOp
+admin func (op ListActivityOp) Limit(rows uint32) ListActivityOp
+admin func (op ListActivityOp) After(continuation string) ListActivityOp
+admin func CancelRequest(id uint64) Op
+admin func CancelTx(handle uint64) Op
+admin func CancelCursor(id uint64) Op
+admin type ListShapeStatsOp struct {}
+admin func ListShapeStats(repo string) ListShapeStatsOp
+admin func (op ListShapeStatsOp) Limit(shapes uint32) ListShapeStatsOp
+admin func ResetShapeStats(repo string) Op
+admin type Scope struct {}
+admin func WholeDatabase(name string) Scope
+admin func WholeRepo(db, name string) Scope
+admin func OneTable(db, repo, name string) Scope
+admin func (s Scope) Format(state fmt.State, _ rune)
+admin type StreamMode string
+admin const ( ReadOnly StreamMode = "read_only" ReadWrite StreamMode = "read_write" )
+admin type Stream struct {}
+admin func StreamOf(scope Scope) Stream
+admin func (s Stream) Mode(mode StreamMode) Stream
+admin func (s Stream) Format(state fmt.State, _ rune)
+admin func CreateReplicationProfile(name string, streams ...Stream) Op
+admin func DropReplicationProfile(name string) GatedOp
+admin func CreatePublication(name string, scopes ...Scope) Op
+admin func DropPublication(name string) GatedOp
+admin func ListPublications() Op
+admin type Subscription struct { Upstream string Publication string Profile string }
+admin func (s Subscription) Format(state fmt.State, _ rune)
+admin type CreateSubscriptionOp struct {}
+admin func CreateSubscription(name string, to Subscription) CreateSubscriptionOp
+admin func (op CreateSubscriptionOp) Paused() CreateSubscriptionOp
+admin func PauseSubscription(name string) Op
+admin func ResumeSubscription(name string) Op
+admin func SetSubscriptionProfile(name, profile string) Op
+admin type DropSubscriptionOp struct {}
+admin func DropSubscription(name string) DropSubscriptionOp
+admin func (op DropSubscriptionOp) ConfirmQuarantine() DropSubscriptionOp
+admin func (op DropSubscriptionOp) Confirm() DropSubscriptionOp
+admin func ListSubscriptions() Op
+admin func ReplicationStatus() Op
+admin func ListJournalHolds(repo string) Op
+admin func CancelJournalHold(repo, id string) Op
+admin type Request struct {}
+admin func (r Request) Confirm() Request
+admin func (r Request) Format(state fmt.State, _ rune)
+admin func (r Request) Named() ([]byte, error)
+admin func StatusRequest() Request
+admin func DDLOpStatusRequest(db, repo, table string, id value.RecordID) Request
+admin func CreateScramUserRequest(name, password string, roles ...string) Request
+admin func GrantSuperuserRequest(user string) Request
+admin func RevokeSuperuserRequest(user string) Request
+admin func GrantReplicatorRequest(user string) Request
+admin func RevokeReplicatorRequest(user string) Request
+admin func LogoutRequest() Request
+admin func LogoutEverywhereRequest() Request
+admin func KickSessionRequest(user string, session uint64) Request
+admin func KickAllSessionsRequest(user string) Request
+admin type KeyOption func(*keyOf)
+admin func ForUser(name string) KeyOption
+admin func ListAuthKeysRequest(options ...KeyOption) Request
+admin func RevokeAuthKeyRequest(id string, options ...KeyOption) Request
+admin func ReplHelloRequest(node string, capabilities ...string) Request
+admin type PullOption func(*pull)
+admin func WaitForChanges(most time.Duration) PullOption
+admin func Capabilities(names ...string) PullOption
+admin func ReplPullRequest(db, repo string, from uint64, limit uint32, options ...PullOption) Request

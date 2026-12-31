@@ -1,0 +1,136 @@
+shamir const ( ChangePut ChangeKind = iota ChangeDelete )
+shamir const ( ErrAccessDenied Code = "access_denied" ErrPermissionDenied Code = "permission_denied" ErrNotFound Code = "not_found" ErrAlreadyExists Code = "exists" ErrUnknownDatabase Code = "unknown_db" ErrUnknownRepo Code = "unknown_repo" ErrUnknownTable Code = "unknown_table" ErrStillReferenced Code = "still_referenced" ErrValidation Code = "validation" ErrInvalidRequest Code = "invalid_request" ErrUniqueViolation Code = "unique_violation" ErrForeignKeyViolation Code = "fk_violation" ErrVersionConflict Code = "version_conflict" ErrTransactionConflict Code = "tx_conflict" ErrTransactionNotFound Code = "tx_not_found" ErrConfirmationRequired Code = "hmac_required" ErrReadOnly Code = "read_only_replica" ErrLockTimeout Code = "lock_timeout" ErrTimeout Code = "timeout" ErrResultTooLarge Code = "result_too_large" ErrServerBusy Code = "server_busy" ErrRateLimited Code = "rate_limited" ErrCursorNotFound Code = "cursor_not_found" ErrCursorExpired Code = "cursor_expired" ErrSessionExpired Code = "session_expired" ErrResyncRequired Code = "resync_required" ErrDictionaryMismatch Code = "dictionary_mismatch" ErrRepositoryReplaced Code = "repository_replaced" ErrTransactionRollbackOnly Code = "tx_rollback_only" )
+shamir const ( ErrInvalid Code = "invalid_input" ErrClosed Code = "closed" ErrCanceled Code = "canceled" ErrConnection Code = "connection_failed" ErrProtocol Code = "protocol_violation" ErrDecode Code = "decode_failed" ErrLoginRefused Code = "login_refused" ErrLoginSilent Code = "login_silent" ErrLoginFull Code = "login_full" ErrInvalidPassword Code = "invalid_password" ErrInvalidUsername Code = "invalid_username" ErrEnvironment Code = "environment" ErrSigner Code = "signer_failed" ErrFrameTooLarge Code = "frame_too_large" ErrChallengeExpired Code = "challenge_expired" ErrQueryVersionIncompatible Code = "query_version_incompatible" ErrPrimaryLoginRequired Code = "primary_login_required" ErrReconnectRefused Code = "reconnect_refused" ErrIdentitySignature Code = "identity_sig_invalid" ErrServerAuthentication Code = "server_authentication_failed" ErrUnknownServer Code = "unknown_server" ErrPinRotated Code = "pin_rotated" ErrPinMismatch Code = "pin_mismatch" ErrCertificate Code = "certificate_rejected" ErrJournalGap Code = "journal_gap" ErrSlowReader Code = "slow_consumer" ErrSubscriptionEnded Code = "subscription_ended" ErrJobFailed Code = "job_failed" )
+shamir const ErrPinChanged Code = "pin_store_changed"
+shamir const ( EventChange EventKind = iota EventReady EventDelivery )
+shamir const ( KeepActiveKeys = ActiveKeys(credential.KeepKeys) RevokeActiveKeys = ActiveKeys(credential.RevokeKeys) )
+shamir const ( OutcomeUnknown Outcome = iota NotApplied Applied )
+shamir func (c *Client) Begin(ctx context.Context, db string, options ...TxOption) (*Tx, error)
+shamir func (c *Client) ChangePassword(ctx context.Context, old, fresh string, keys ActiveKeys) error
+shamir func (c *Client) ChangesSince(db string, version uint64, options ...ChangesOption) *Journal
+shamir func (c *Client) Close(ctx context.Context) error
+shamir func (c *Client) Cursor(ctx context.Context, db string, read query.Query, options ...CursorOption) (*Cursor, error)
+shamir func (c *Client) Do(ctx context.Context, request Request) (*Reply, error)
+shamir func (c *Client) DoNamed(ctx context.Context, request []byte) ([]byte, error)
+shamir func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, options ...admin.KeyOption) (*LoginKey, error)
+shamir func (c *Client) Execute(ctx context.Context, db string, batch query.Batch) (*Results, error)
+shamir func (c *Client) FollowLog(db string, op admin.ReadLogOp, options ...WaitOption) *LogFollower
+shamir func (c *Client) Format(state fmt.State, _ rune)
+shamir func (c *Client) Ping(ctx context.Context) error
+shamir func (c *Client) Run(ctx context.Context, db string, op query.Operation) (*Result, error)
+shamir func (c *Client) Session() Session
+shamir func (c *Client) SetCredentials(credentials Credentials) error
+shamir func (c *Client) Subscribe(ctx context.Context, db string, op query.SubscribeOp) (*Subscription, error)
+shamir func (c *Client) Transact(ctx context.Context, db string, fn func(ctx context.Context, tx *Tx) error, options ...TxOption) (*Transaction, error)
+shamir func (c *Client) WaitBackup(ctx context.Context, db, id string, options ...WaitOption) (*receipt.Backup, error)
+shamir func (c *Client) WaitExport(ctx context.Context, db, id string, options ...WaitOption) (*receipt.Export, error)
+shamir func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id value.RecordID, options ...WaitOption) error
+shamir func (c *Client) WaitIndex(ctx context.Context, db, repo, table, index string, options ...WaitOption) error
+shamir func (c *Client) WaitReplica(ctx context.Context, db, repo string, version uint64, options ...WaitOption) (*receipt.ReplicaState, error)
+shamir func (c *Client) WaitVisible(ctx context.Context, db, repo string, version uint64, options ...WaitOption) error
+shamir func (c Code) Error() string
+shamir func (c Credentials) Format(state fmt.State, _ rune)
+shamir func ChangesIncarnations() ChangesOption
+shamir func ChangesPage(commits uint64) ChangesOption
+shamir func ChangesRepo(name string) ChangesOption
+shamir func (cur *Cursor) Close(ctx context.Context) error
+shamir func (cur *Cursor) Rows(ctx context.Context) iter.Seq2[Row, error]
+shamir func Decode[T any](from Answer) (T, error)
+shamir func (e *Error) Error() string
+shamir func (e *Error) Is(target error) bool
+shamir func (e *Error) Unwrap() error
+shamir func Fetch[T any](ctx context.Context, c *Client, db string, op query.Operation) (T, error)
+shamir func FetchTx[T any](ctx context.Context, tx *Tx, op query.Operation) (T, error)
+shamir func (f *LogFollower) Pages(ctx context.Context) iter.Seq2[receipt.Log, error]
+shamir func (f *LogFollower) Position() string
+shamir func GenerateSigner() (signer Signer, seed []byte, err error)
+shamir func (j *Journal) Commits(ctx context.Context) iter.Seq2[Commit, error]
+shamir func (j *Journal) Position() uint64
+shamir func (k ChangeKind) String() string
+shamir func Key(account, id string, signer Signer) Credentials
+shamir func (k LoginKey) Credentials() Credentials
+shamir func (k LoginKey) Format(state fmt.State, _ rune)
+shamir func NewSigner(seed []byte) (Signer, error)
+shamir func (o Outcome) String() string
+shamir func Open(ctx context.Context, addr string, credentials Credentials, opts ...Option) (*Client, error)
+shamir func PageSize(records uint32) CursorOption
+shamir func ParsePin(text string) (Pin, error)
+shamir func Password(account, password string) Credentials
+shamir func (p Pin) String() string
+shamir func Rows[T any](ctx context.Context, cursor *Cursor) iter.Seq2[T, error]
+shamir func (r *Results) All() iter.Seq[*Result]
+shamir func (r *Results) Get(alias string) *Result
+shamir func (s *Subscription) Close(ctx context.Context) error
+shamir func (s *Subscription) Events(ctx context.Context) iter.Seq2[Event, error]
+shamir func (s *Subscription) Position() (version uint64, known bool)
+shamir func (text NamedJSON) Format(state fmt.State, _ rune)
+shamir func (text NamedJSON) Named() ([]byte, error)
+shamir func TrustNewServer() Option
+shamir func TrustRotation() Option
+shamir func TxIsolation(level query.Isolation) TxOption
+shamir func TxRepeats(times int) TxOption
+shamir func TxRepo(name string) TxOption
+shamir func (tx *Tx) Commit(ctx context.Context) (*Transaction, error)
+shamir func (tx *Tx) Execute(ctx context.Context, batch query.Batch) (*Results, error)
+shamir func (tx *Tx) ID() uint64
+shamir func (tx *Tx) Rollback(ctx context.Context) error
+shamir func (tx *Tx) Run(ctx context.Context, op query.Operation) (*Result, error)
+shamir func (tx *Tx) SnapshotVersion() uint64
+shamir func TxWaitVisibleFor(limit time.Duration) TxOption
+shamir func TxWaitVisible() TxOption
+shamir func WaitEvery(pause time.Duration) WaitOption
+shamir func Wait[T any](ctx context.Context, ask func(ctx context.Context) (state T, done bool, err error), options ...WaitOption) (T, error)
+shamir func WithLimits(limits Limits) Option
+shamir func WithPinFile(path string) Option
+shamir func WithPinFunc(pin func(ctx context.Context, server string) (*Pin, error)) Option
+shamir func WithPin(pin Pin) Option
+shamir func WithPins(store PinStore) Option
+shamir func WithQUIC(dial QUICDialer) Option
+shamir func WithRoots(roots *x509.CertPool) Option
+shamir func WithServerName(name string) Option
+shamir type ActiveKeys uint8
+shamir type Actor struct { Role string ID uint64 }
+shamir type Answer interface { content() (content, error) }
+shamir type ChangeKind uint8
+shamir type ChangesOption func(*changesSettings)
+shamir type Change struct { Kind ChangeKind Table string ID value.RecordID Fields map[string]any Key, Other any Incarnation [16]byte }
+shamir type Client struct {}
+shamir type Code string
+shamir type Commit struct { Repo string Version uint64 Transaction uint64 Actor Actor Time time.Time Changes []Change }
+shamir type CorruptRecord struct { Table string ID value.RecordID }
+shamir type Credentials struct {}
+shamir type CursorOption func(*cursorSettings)
+shamir type Cursor struct {}
+shamir type Error struct { Code Code Message string Place string Outcome Outcome Retryable bool Restart bool Gap *Gap Fault *Fault Transaction *Transaction ServerPin *Pin NotBefore time.Time Err error }
+shamir type EventKind uint8
+shamir type Event struct { Kind EventKind Change Change Version uint64 Results *Results Err error }
+shamir type Explain struct { Plan string Index string Rows *uint64 }
+shamir type Fault struct { Code Code Repo string Path []string PathIDs []uint64 Operations []string Column string Row, Turn, Limit *uint64 Member *uint64 Unnamed string Faults []Fault }
+shamir type Gap struct { At *uint64 VisibleThrough *uint64 }
+shamir type Journal struct {}
+shamir type KeyChange struct { Previous Pin Until time.Time }
+shamir type Limits struct { Connect, Login time.Duration Request time.Duration Write time.Duration Quiet, Answer time.Duration Requests int Retries int }
+shamir type LogFollower struct {}
+shamir type LoginKey struct { receipt.AuthKey Account string }
+shamir type NamedJSON string
+shamir type Option func(*options)
+shamir type Outcome uint8
+shamir type PageInfo struct { Total, Pages, Page, Size *uint64 HasNext, HasPrevious bool }
+shamir type Pin [32]byte
+shamir type PinStore interface { Pin(ctx context.Context, server string) (*Pin, error) Save(ctx context.Context, server string, previous *Pin, pin Pin) error }
+shamir type QUICConn interface { Read(p []byte) (int, error) Write(p []byte) (int, error) ConnectionState() tls.ConnectionState Close() error Abort() }
+shamir type QUICDialer func(ctx context.Context, address string, config *tls.Config) (QUICConn, error)
+shamir type Reply struct { Kind string Results *Results Page *Result Cursor uint64 More bool Members map[string]any Unread []string }
+shamir type Request interface { Named() ([]byte, error) }
+shamir type Results struct { Duration time.Duration Transaction *Transaction Unread []string }
+shamir type Result struct { Alias string Rows []Row Receipt map[string]any Value any Results *Results Turns []*Results Skipped bool Page *PageInfo Versions []uint64 Corrupt []CorruptRecord Unnumbered bool Transaction *Transaction Stats *Stats Explain *Explain OperationID string State string StateFault map[string]any Unread []string }
+shamir type Row struct { ID value.RecordID Fields map[string]any }
+shamir type Session struct { Account string Pin Pin Change *KeyChange QueryVersion int Ends time.Time }
+shamir type Signer interface { PublicKey() [32]byte Sign(ctx context.Context, message []byte) ([]byte, error) }
+shamir type Stats struct { Index string Scanned, Returned uint64 Duration time.Duration }
+shamir type Subscription struct {}
+shamir type Transaction struct { ID uint64 Status string SnapshotVersion, CommitVersion uint64 Pending bool PendingReason string VisibleThrough uint64 Warning Code }
+shamir type TxOption func(*txSettings)
+shamir type Tx struct {}
+shamir type WaitOption func(*waiting)
+shamir values KeepActiveKeys=1 RevokeActiveKeys=2 ChangePut=0 ChangeDelete=1 EventChange=0 EventReady=1 EventDelivery=2 OutcomeUnknown=0 NotApplied=1 Applied=2

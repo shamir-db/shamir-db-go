@@ -41,6 +41,9 @@ default:
 the backup is complete
 ```
 
+For receipt timestamp and duration conversion, see
+[Values and types](../data/values.md#administrative-receipt-times).
+
 `directory` is one of the host of the server. The backup is of all databases, while the server
 goes on working, and `db` only says where the question stands. `admin.CancelBackup` ends it.
 Restoring needs a stopped server and its own command, `shamir-server restore`.

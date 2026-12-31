@@ -1,5 +1,7 @@
 package receipt
 
+import "time"
+
 // Rights is the answer of Chmod, Chown and Chgrp. The resource stands in Rest, under the name
 // of the operation.
 type Rights struct {
@@ -86,21 +88,17 @@ type AuthKeys struct {
 	Keys []AuthKey `shamir:"keys"`
 }
 
-// AuthKeyAdded is the reply to AddAuthKeyRequest.
-type AuthKeyAdded struct {
-	Key AuthKey `shamir:"key"`
-}
-
-// AuthKey is a login key as the server lists it: with its public half only.
+// AuthKey is a login key as the server lists it: with its public half only. Its timestamps are
+// decoded from Unix nanoseconds to UTC time.Time values.
 type AuthKey struct {
 	ID          string `shamir:"kid"`
 	Algorithm   string `shamir:"algorithm"`
 	PublicKey   []byte `shamir:"public_key"`
 	Fingerprint string `shamir:"fingerprint"`
 	Label       string `shamir:"label"`
-	// The times are nanoseconds since 1970.
-	CreatedAt uint64 `shamir:"created_at_ns"`
+	// CreatedAt is when the key was enrolled, decoded from Unix nanoseconds.
+	CreatedAt time.Time `shamir:"created_at_ns"`
 	// RevokedAt is nil for a key that is in use.
-	RevokedAt         *uint64 `shamir:"revoked_at_ns"`
-	CredentialVersion uint64  `shamir:"credential_version"`
+	RevokedAt         *time.Time `shamir:"revoked_at_ns"`
+	CredentialVersion uint64     `shamir:"credential_version"`
 }

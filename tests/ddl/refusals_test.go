@@ -1,7 +1,6 @@
 package ddl_test
 
 import (
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"math"
@@ -344,7 +343,6 @@ func TestOperationsThatAreAlone(t *testing.T) {
 }
 
 func TestRefusalsOfRequests(t *testing.T) {
-	key := make(ed25519.PublicKey, 32)
 	for _, row := range []struct {
 		request request
 		want    string
@@ -364,11 +362,6 @@ func TestRefusalsOfRequests(t *testing.T) {
 		{admin.RevokeReplicatorRequest(""), "RevokeReplicatorRequest: a user has no name"},
 		{admin.KickSessionRequest("", 1), "KickSessionRequest: a user has no name"},
 		{admin.ListAuthKeysRequest(admin.ForUser("")), "ListAuthKeysRequest: ForUser: a user has no name"},
-		{admin.BeginAuthKeyEnrollmentRequest(key[:31], "a"), "BeginAuthKeyEnrollmentRequest: key: it has 32 bytes, not 31"},
-		{admin.BeginAuthKeyEnrollmentRequest(key, strings.Repeat("a", 129)), "BeginAuthKeyEnrollmentRequest: label: the label has more than 128 bytes"},
-		{admin.BeginAuthKeyEnrollmentRequest(key, "a\nb"), "BeginAuthKeyEnrollmentRequest: label: the label has a control character"},
-		{admin.AddAuthKeyRequest("", key, make([]byte, 64)), "AddAuthKeyRequest: challenge: the challenge has no name"},
-		{admin.AddAuthKeyRequest("a", key, nil), "AddAuthKeyRequest: signature: it has 64 bytes, not 0"},
 		{admin.RevokeAuthKeyRequest("a b"), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},
 		{admin.RevokeAuthKeyRequest("é"), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},
 		{admin.RevokeAuthKeyRequest(strings.Repeat("a", 65)), "RevokeAuthKeyRequest: id: the id of a key has 1 to 64 of the characters A-Z, a-z, 0-9, _ and -"},

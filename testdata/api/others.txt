@@ -1,0 +1,40 @@
+migrate const ( ErrChanged shamir.Code = "schema_migration_checksum_mismatch" ErrGap shamir.Code = "schema_migration_gap" ErrAhead shamir.Code = "schema_migration_ahead" ErrReadReplica shamir.Code = "schema_migration_follower_read_only" ErrInProgress shamir.Code = "schema_migration_in_progress" ErrInDoubt shamir.Code = "schema_migration_in_doubt" )
+migrate func NewSet(migrations ...migration.Migration) Set
+migrate func (s Set) Check() error
+migrate func (s Set) Format(state fmt.State, _ rune)
+migrate func (s Set) Plan(ctx context.Context, client *shamir.Client, db string) (*receipt.MigrationPlan, error)
+migrate func (s Set) Status(ctx context.Context, client *shamir.Client, db string) (*State, error)
+migrate func (s Set) Up(ctx context.Context, client *shamir.Client, db string, options ...shamir.WaitOption) (applied []receipt.AppliedMigration, err error)
+migrate type Set struct {}
+migrate type State struct { Database value.RecordID Applied []receipt.AppliedMigration Pending []migration.Migration AtWork *receipt.MigrationAtWork Running bool }
+migration func Apply(database value.RecordID, head Head, fence uint64, next Migration) Op
+migration func (c Checksum) String() string
+migration func (h Head) Format(state fmt.State, _ rune)
+migration func LastApplied(id string, ordinal uint64, checksum Checksum) Head
+migration func (m Migration) Checksum() (Checksum, error)
+migration func (m Migration) DependsOn(function string, others ...string) Migration
+migration func (m Migration) Format(state fmt.State, _ rune)
+migration func (m Migration) ID() string
+migration func (m Migration) Ordinal() uint64
+migration func New(id string, ordinal uint64, name string, steps ...Step) Migration
+migration func NoneApplied() Head
+migration func (op Op) Format(state fmt.State, _ rune)
+migration func (op Op) Operation() form.Part
+migration func Plan(database value.RecordID, head Head, migrations ...Migration) Op
+migration func Status(database value.RecordID) Op
+migration type Checksum [32]byte
+migration type Head struct {}
+migration type Migration struct {}
+migration type Op struct {}
+migration type Step interface { query.Operation MigrationStep() }
+quic func Transport() shamir.Option
+value func (id RecordID) String() string
+value func NewRecordID() RecordID
+value func ParseDecimal(text string) (Decimal, error)
+value func ParseRecordID(text string) (RecordID, error)
+value type Decimal string
+value type List []any
+value type Member struct { Name string Value any }
+value type Object []Member
+value type RecordID [16]byte
+value var ( ErrInvalidDecimal = errors.New("value: invalid exact decimal") ErrInvalidRecordID = errors.New("value: invalid canonical record id") )

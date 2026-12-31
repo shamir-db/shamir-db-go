@@ -1,10 +1,3 @@
-// Package tree reads the input of a named request: strict JSON text, or a tree of Go
-// values that was never text.
-//
-// Both give the same tree, so one walk serves them: nil, bool, int64, float64, string,
-// []any and value.Object. The text writes a value that JSON cannot hold as a tag,
-// {"$u64": "18446744073709551615"}, a Go tree holds the value itself: uint64, big.Int,
-// value.Decimal, []byte, value.Set, map[string]any. Look makes one View of both.
 package tree
 
 import (

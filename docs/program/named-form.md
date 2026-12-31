@@ -108,6 +108,11 @@ builder writes them by itself; who reads an answer has to know them:
 
 ## With a client
 
+`NamedJSON` and `DoNamed` accept named requests, not a safe subset of the protocol. They can do
+anything the logged-in user can do. In particular, `"hmac": "confirm"` is honored: the client
+supplies the session's confirmation tag, so a request can drop data or grant rights. Treat named
+request text as executable, privileged input; never pass it through from an untrusted source.
+
 `Client.DoNamed` sends such a text over an ordinary connection and gives the answer as text, for a
 program that passes both on. `shamir.NamedJSON` is a request that was written as text, for
 `Client.Do`, whose answer has Go types.

@@ -1,5 +1,7 @@
 package receipt
 
+import "time"
+
 // Table is the answer of DescribeTable.
 type Table struct {
 	Name          string      `shamir:"describe_table"`
@@ -103,18 +105,20 @@ type Bindings struct {
 	Validators []Binding `shamir:"validators"`
 }
 
-// Retention is how many old versions a table keeps; nil is no limit.
+// Retention is how many old versions a table keeps; nil is no limit. MaxAge is a time.Duration
+// decoded from seconds, saturating at time.Duration's maximum if it is too large.
 type Retention struct {
-	MaxAgeSeconds *uint64 `shamir:"max_age_secs"`
-	MaxCount      *uint64 `shamir:"max_count"`
-	MinCount      *uint64 `shamir:"min_count"`
+	MaxAge   *time.Duration `shamir:"max_age_secs"`
+	MaxCount *uint64        `shamir:"max_count"`
+	MinCount *uint64        `shamir:"min_count"`
 }
 
-// BufferSize is the size of the buffer of a table.
+// BufferSize is the size of the buffer of a table. TTL is a time.Duration decoded from
+// milliseconds, saturating at time.Duration's maximum if it is too large.
 type BufferSize struct {
-	MaxBytes   uint64  `shamir:"max_bytes"`
-	MaxEntries uint64  `shamir:"max_entries"`
-	TTLMillis  *uint64 `shamir:"ttl_ms"`
+	MaxBytes   uint64         `shamir:"max_bytes"`
+	MaxEntries uint64         `shamir:"max_entries"`
+	TTL        *time.Duration `shamir:"ttl_ms"`
 }
 
 // Buffer is the answer of an operation on the buffer of a table. Config is nil when the
