@@ -4,8 +4,10 @@ import (
 	"encoding/json"
 	"math"
 	"math/big"
+	"testing"
 	"time"
 
+	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -135,7 +137,7 @@ func literalCases() []testCase {
 	return []testCase{
 		literal("read literal null", nil, `null`),
 		literal("read literal bool", true, `true`),
-		literal("read literal int", 1<<53-1, `9007199254740991`),
+		literal("read literal int", int64(1<<53-1), `9007199254740991`),
 		literal("read literal int beyond 2^53", int64(-1<<53), `{"$i64": "-9007199254740992"}`),
 		literal("read literal least i64", int64(math.MinInt64), `{"$i64": "-9223372036854775808"}`),
 		literal("read literal float", 1.25, `1.25`),
@@ -200,6 +202,46 @@ func expressionCases() []testCase {
 			`{"op": "eq", "field": ["score"], "value": {"$expr": {"op": "`+string(op)+`", "args": `+args+`}}}`))
 	}
 	return cases
+}
+
+var smallRequestBenchmarkBytes []byte
+
+// BenchmarkSmallRequest compares the named request-building and numeric wire-encoding stages.
+// CI does not run benchmarks.
+func BenchmarkSmallRequest(b *testing.B) {
+	b.Run("BuildAndName", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			request := query.ExecuteRequest("app", query.NewBatch().Add("users", query.From("users").Where(query.Field("age").Eq(18))))
+			body, err := request.Named()
+			if err != nil {
+				b.Fatal(err)
+			}
+			smallRequestBenchmarkBytes = body
+		}
+	})
+
+	b.Run("WireEncode", func(b *testing.B) {
+		b.ReportAllocs()
+		request := query.ExecuteRequest("app", query.NewBatch().Add("users", query.From("users").Where(query.Field("age").Eq(18))))
+		lowered := lower(b, request)
+		names := named.Names{}
+		for i, wanted := range lowered.Wanted() {
+			dictionary := named.Dictionary{Incarnation: [16]byte{byte(i + 1)}, IDs: map[string]uint64{}}
+			for at, field := range wanted.Fields {
+				dictionary.IDs[field.Name] = uint64(at + 1)
+			}
+			names[wanted.Repo] = dictionary
+		}
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			encoded, err := lowered.Encode(names)
+			if err != nil {
+				b.Fatal(err)
+			}
+			smallRequestBenchmarkBytes = encoded.Body
+		}
+	})
 }
 
 const choice = `{"op": "eq", "field": ["score"], "value": {"$cond": {

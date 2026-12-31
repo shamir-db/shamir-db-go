@@ -81,7 +81,7 @@ func (made planner) writer(typ reflect.Type, p *plan) (writer, error) {
 		return func(w *form.Walk, v reflect.Value, depth int) (any, error) {
 			return w.Value(addressable(v).Addr().Interface(), depth)
 		}, nil
-	case reflect.TypeFor[value.Set]():
+	case reflect.TypeFor[tree.SetValue]():
 		return nil, form.ErrNoSet
 	case reflect.TypeFor[json.Number]():
 		return nil, form.Refuse("a json.Number is written as a number, and Decode reads none into it: give the field an integer, a float64 or a value.Decimal")

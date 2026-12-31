@@ -6,19 +6,27 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"strings"
+	"unicode"
 
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/internal/ids/naming"
 	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
 	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/named/draft"
+	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/session/account"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/session/login"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
+	"github.com/shamir-db/shamir-db-go/value"
 )
+
+const maxAuthKeyLabelBytes = 128
 
 // GenerateSigner makes a new login key for Client.EnrollKey. seed is the key itself: a program
 // keeps its 32 bytes where nobody else can read them, gives them to NewSigner at its next
@@ -76,7 +84,7 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 		return nil, invalid("the login key is missing: GenerateSigner makes one", nil)
 	}
 	public := signer.PublicKey()
-	begin, err := lower(admin.BeginAuthKeyEnrollmentRequest(public[:], label, options...))
+	begin, err := authKeyEnrollmentRequest(public[:], label, options)
 	if err != nil {
 		return nil, err
 	}
@@ -114,7 +122,7 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 	if err != nil {
 		return nil, failed(err, outcome.Effects{}, NotApplied)
 	}
-	add, err := lower(admin.AddAuthKeyRequest(challenge.ID, public[:], signature[:], options...))
+	add, err := authKeyAddRequest(challenge.ID, public[:], signature[:], options)
 	if err != nil {
 		return nil, err
 	}
@@ -136,7 +144,82 @@ func (c *Client) EnrollKey(ctx context.Context, signer Signer, label string, opt
 	return &LoginKey{AuthKey: key.Key, Account: owner, signer: signer}, nil
 }
 
-// ownerOf is the account that a request about login keys is about.
+// authKeyTarget applies the public options without exposing enrollment requests as admin API.
+func authKeyTarget(options []admin.KeyOption) (any, error) {
+	request, err := lower(admin.ListAuthKeysRequest(options...))
+	if err != nil {
+		return nil, err
+	}
+	return request.Get("for_user"), nil
+}
+
+func authKeyEnrollmentRequest(public []byte, label string, options []admin.KeyOption) (*named.Request, error) {
+	target, err := authKeyTarget(options)
+	if err != nil {
+		return nil, err
+	}
+	labelPart := form.Part{Tree: label, Err: form.Text(label)}
+	switch {
+	case labelPart.Err != nil:
+	case len(label) > maxAuthKeyLabelBytes:
+		labelPart.Err = form.Refuse("the label has more than %d bytes", maxAuthKeyLabelBytes)
+	case strings.ContainsFunc(label, unicode.IsControl):
+		labelPart.Err = form.Refuse("the label has a control character")
+	}
+	made := authKeyRequest("BeginAuthKeyEnrollmentRequest", "begin_auth_key_enrollment", target, "algorithm", "public_key", "label")
+	made = made.Set("algorithm", "ed25519").
+		Put("public_key", keyBytes(public, ed25519.PublicKeySize), "key").
+		Put("label", labelPart, "label")
+	return lowerAuthKeyRequest(made)
+}
+
+func authKeyAddRequest(challenge string, public, signature []byte, options []admin.KeyOption) (*named.Request, error) {
+	target, err := authKeyTarget(options)
+	if err != nil {
+		return nil, err
+	}
+	made := authKeyRequest("AddAuthKeyRequest", "add_auth_key", target, "challenge_id", "public_key", "signature")
+	made = made.Put("challenge_id", draft.Name(challenge, "the challenge"), "challenge").
+		Put("public_key", keyBytes(public, ed25519.PublicKeySize), "key").
+		Put("signature", keyBytes(signature, ed25519.SignatureSize), "signature")
+	return lowerAuthKeyRequest(made)
+}
+
+func authKeyRequest(call, op string, target any, members ...string) draft.Object {
+	made := draft.Operation("shamir.AuthKeyEnrollment", call, append([]string{"op", "for_user"}, members...)...).Set("op", op).Set("for_user", nil)
+	if user, isUser := target.(string); isUser {
+		made = made.Put("for_user", draft.Name(user, "a user"), "ForUser")
+	}
+	return made
+}
+
+func lowerAuthKeyRequest(made draft.Object) (*named.Request, error) {
+	part := made.Part()
+	if part.Err != nil {
+		var mistake *form.Mistake
+		if errors.As(part.Err, &mistake) {
+			return nil, unbuilt(&query.Error{Place: strings.Join(mistake.Steps, ": "), Reason: mistake.Reason})
+		}
+		return nil, unbuilt(part.Err)
+	}
+	root, ok := part.Tree.(value.Object)
+	if !ok {
+		return nil, invalid("the login-key request builder made no object", nil)
+	}
+	lowered, err := named.New(root)
+	if err != nil {
+		return nil, unbuilt(err)
+	}
+	return lowered, nil
+}
+
+func keyBytes(bytes []byte, length int) form.Part {
+	if len(bytes) != length {
+		return form.Part{Err: form.Refuse("it has %d bytes, not %d", length, len(bytes))}
+	}
+	return form.Part{Tree: append([]byte{}, bytes...)}
+}
+
 func ownerOf(request *named.Request, session *login.Session) (string, error) {
 	if user, isOther := tree.TextOf(request.Get("for_user")); isOther {
 		return account.Normalize(user)

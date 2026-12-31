@@ -32,7 +32,8 @@ const (
 	LogError LogLevel = "error"
 )
 
-// ReadLogOp is the operation that ReadLog makes.
+// ReadLogOp is the operation that ReadLog makes. Its `from_time_ns` and `through_time_ns`
+// bounds are Unix nanoseconds.
 type ReadLogOp struct{ operation }
 
 // ReadLog reads the log of the server that answers, a page at a time, as a receipt.Log: the
@@ -73,13 +74,13 @@ func (op ReadLogOp) Containing(text string) ReadLogOp {
 	return op
 }
 
-// Since leaves out the lines from before this time.
+// Since leaves out the lines from before this UTC nanosecond timestamp.
 func (op ReadLogOp) Since(moment time.Time) ReadLogOp {
 	op.made = op.made.Put("from_time_ns", draft.Nanoseconds(moment), "Since")
 	return op
 }
 
-// Until leaves out the lines from after this time.
+// Until leaves out the lines from after this UTC nanosecond timestamp.
 func (op ReadLogOp) Until(moment time.Time) ReadLogOp {
 	op.made = op.made.Put("through_time_ns", draft.Nanoseconds(moment), "Until")
 	return op
@@ -123,13 +124,13 @@ func ReadAudit() ReadAuditOp {
 	).Set("read_audit", true)}}
 }
 
-// Since leaves out the records from before this time.
+// Since leaves out the records from before this UTC nanosecond timestamp.
 func (op ReadAuditOp) Since(moment time.Time) ReadAuditOp {
 	op.made = op.made.Put("from_time_ns", draft.Nanoseconds(moment), "Since")
 	return op
 }
 
-// Until leaves out the records from after this time.
+// Until leaves out the records from after this UTC nanosecond timestamp.
 func (op ReadAuditOp) Until(moment time.Time) ReadAuditOp {
 	op.made = op.made.Put("through_time_ns", draft.Nanoseconds(moment), "Until")
 	return op

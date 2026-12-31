@@ -56,18 +56,3 @@ type Tables struct {
 	Tables []string `shamir:"tables"`
 	Repo   string   `shamir:"repo"`
 }
-
-// Names is the answer of the two operations on the field names of a repository, which only the
-// client itself sends.
-type Names struct {
-	// Incarnation names the dictionary that the server has in memory now. It is another one after
-	// a restart too, so it does not tell one repository from the next one: see Repo.LineageID.
-	Incarnation []byte `shamir:"incarnation"`
-	// Epoch: every name with a number up to this one was there when the server answered.
-	Epoch uint64 `shamir:"epoch"`
-	// Entries are pairs of the number and the name, Mappings pairs of the name that was
-	// registered and its number.
-	Entries  [][2]any       `shamir:"entries"`
-	Mappings [][2]any       `shamir:"mappings"`
-	Rest     map[string]any `shamir:",rest"`
-}

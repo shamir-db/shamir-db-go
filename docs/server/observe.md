@@ -9,10 +9,28 @@ A server tells a superuser about itself, so that a program needs neither its dis
 | `admin.ReadAudit` | who has logged in, and who has done what an administrator can do, as a `receipt.Audit` |
 | `admin.ServerMetrics` | what it counts and measures, as a `receipt.Metrics` |
 
-All three only read. The database name is only part of the request: the answer is about the
+All three only read. Administrative receipt and root-reply timestamp fields decode to UTC `time.Time`.
+Unix-nanosecond fields retain nanoseconds; `applied_at_unix_micros` is Unix microseconds. Duration
+fields decode to `time.Duration` in the units named by their wire members. Ordinary record fields
+and function values are not converted by member name. The database name is only part of the request: the answer is about the
 server that the client is connected to, and a replica tells about itself. Such an operation is
 alone in its batch, so send it by `shamir.Fetch` or `Client.Run`. For everybody who is no
 superuser the error is `ErrPermissionDenied`.
+
+`admin.ListActivity`, `admin.ListShapeStats`, `admin.ResetShapeStats`, `admin.ReadLog`,
+`admin.ReadAudit` and `admin.ServerMetrics` are standalone observation or shape-statistics
+operations: each must be the only top-level operation, outside a transaction, and cannot be nested
+in a batch, loop or subscription. `admin.ListActivity` and `admin.ListShapeStats` may use `When`
+when used alone; no preceding operation exists for `DependsOn` to name. `ReadLog`, `ReadAudit` and
+`ServerMetrics` do not take `When` or `DependsOn`. `ResetShapeStats` does not support execution
+conditions or dependencies.
+
+`admin.CancelRequest`, `admin.CancelTx` and `admin.CancelCursor` are standalone cancellation
+controls, not observations. Each must be alone at the top level and outside a transaction; they
+cannot be nested and do not support execution conditions or dependencies. `query.CancelCursorRequest`
+closes a cursor of the current session; administrative `admin.CancelCursor` can close a cursor of
+any session using its id from `admin.ListActivity`. `admin.KickSessionRequest` ends a session and
+requires confirmation.
 
 ## The newest lines of the log
 
@@ -50,24 +68,25 @@ beginning, and `After` leads to the older ones. Without such a file the error is
 
 `FollowLog` makes a follower for the server's in-memory log. Its database argument is only part
 of the request and does not affect which log is read. `Pages(ctx)` gives the newest lines and then
-follows new ones:
+follows new ones. A request for the table `order` instead of `orders` by `mistype` leaves a warning; the follower
+  sees it, then sees another from each repeated request:
 
 ```go
-base := refused
+base := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
+if err := mistype(ctx, client, db); err != nil {
+	return err
+}
 number := 0
+follower := client.FollowLog(db, base)
 for {
-	follower := client.FollowLog(db, refused)
 	retry := false
 	for page, err := range follower.Pages(ctx) {
 		if err != nil {
 			if ctx.Err() != nil || !errors.Is(err, shamir.ErrCanceled) {
 				return err
 			}
-			position := follower.Position()
-			refused = base
-			if position != "" {
-				refused = base.After(position)
-			}
+			// Reuse this follower after the iterator ends: its position and deduplication
+			// history survive the retry.
 			retry = true
 			break
 		}
@@ -91,19 +110,15 @@ for {
 }
 ```
 
-`FollowLog` accepts an initial position in the `admin.ReadLogOp` passed to it. To resume from a saved
-non-empty continuation, pass `admin.ReadLog().After(position)` (preserving the desired filters);
-`After("")` is refused. Use only one active `Pages(ctx)` iteration per follower; overlapping
-`Pages` calls are refused with `ErrInvalid`.
+`FollowLog` accepts an initial position in the `admin.ReadLogOp` passed to it. If making a new
+follower from a saved non-empty continuation, pass `admin.ReadLog().After(position)` (preserving
+the desired filters); `After("")` is refused. Prefer retrying `Pages(ctx)` on the same follower
+when possible: it retains both position and duplicate history. Use only one active `Pages(ctx)`
+iteration per follower; overlapping calls are refused with `ErrInvalid`.
 
-A follower does not repeat lines it has already yielded, but a new follower has no such history and
-may repeat lines around a gap. `Position()` is the continuation of the latest successful page,
-even when filtering left that page empty, and remains available after `Pages` yields an error.
-On an error, if `Position()` is empty, start a new follower without `After`; otherwise resume from
-that position with `refused.After(position)`. The client repolls immediately when a page has new
-lines, including a short page, until 1024 new lines have arrived since the last pause. It then
-pauses; an idle page also pauses. The pause is one second by default, or as `shamir.WaitEvery` says.
-The threshold prevents a request that writes its own log line from causing immediate polls forever.
+A new follower may repeat lines because it has no history; retrying `Pages(ctx)` on the same follower after its iterator ends preserves its position and duplicate tracking. The example uses the latter: a timeout or other retryable `ErrCanceled` breaks out of one `Pages` iteration and starts another on that same follower. `Position()` remains available after an error, including a page that was empty because filters excluded every line.
+
+The client repolls immediately when a page has new lines, including a short page, until 1024 new lines have arrived since the last pause. It then pauses; an idle page also pauses. The pause is one second by default, or as `shamir.WaitEvery` says. The threshold prevents a request that writes its own log line from causing immediate polls forever.
 
 `Lost` counts all lines pushed out of the ring before they were read, including lines excluded
 by filters. `Restarted` says the server started again: all earlier lines are gone with its memory.
@@ -138,6 +153,11 @@ func auditOf(ctx context.Context, client *shamir.Client, db string, kind admin.R
 	}
 }
 ```
+
+Log and audit receipt timestamps decode to UTC `time.Time`. `receipt.LogLine.Time` is a
+`*time.Time`, nil when a line has no timestamp; `receipt.AuditRecord.Time` is a `time.Time`. Their
+`time_ns` values are Unix nanoseconds. `receipt.MigrationResult.AppliedAt` is a `*time.Time` in UTC,
+converted from Unix microseconds in `applied_at_unix_micros`, and is nil when absent.
 
 With `since`, a time, it tells who has tried to log in, and who has looked at that:
 

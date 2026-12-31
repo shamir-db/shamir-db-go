@@ -553,6 +553,12 @@ func TestRefusedEnrollment(t *testing.T) {
 	wantFailure(t, "no key", err, shamir.ErrInvalid, shamir.NotApplied)
 	_, err = client.EnrollKey(patient(t), signer, "two\nlines")
 	wantFailure(t, "a label that is refused", err, shamir.ErrInvalid, shamir.NotApplied)
+	_, err = client.EnrollKey(patient(t), signer, strings.Repeat("a", 129))
+	if failure := wantFailure(t, "a label that is too long", err, shamir.ErrInvalid, shamir.NotApplied); !strings.Contains(failure.Message, "more than 128 bytes") {
+		t.Errorf("the refusal does not explain the limit: %v", failure)
+	}
+	_, err = client.EnrollKey(patient(t), signer, "", admin.ForUser(""))
+	wantFailure(t, "an empty other user", err, shamir.ErrInvalid, shamir.NotApplied)
 
 	set := func(change func()) {
 		keys.mu.Lock()

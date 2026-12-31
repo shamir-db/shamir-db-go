@@ -157,7 +157,9 @@ func tagOfDropTable(identity []byte, db, repo, table string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// A confirmed operation gets the tag of the session that it is sent in.
+// NamedJSON can confirm destructive or rights-granting operations just like a builder. The
+// client must put the session's confirmation tag on every such request, even when its text was
+// supplied by the caller. Treat it as privileged executable input, not as a read-only form.
 func TestConfirmedOperations(t *testing.T) {
 	d := newDatabase()
 	d.answer = func(a *asked) error {
@@ -696,7 +698,7 @@ func TestTransactWithAnEndedContext(t *testing.T) {
 				cancel()
 			}
 			runs := 0
-			_, err := shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+			_, err := client.Transact(ctx, "app", func(ctx context.Context, tx *shamir.Tx) error {
 				runs++
 				if test.fault == 0 {
 					cancel()

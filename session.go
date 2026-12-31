@@ -1,9 +1,6 @@
 package shamir
 
-import (
-	"math"
-	"time"
-)
+import "time"
 
 // Session is what the client knows of its server and of its own session there.
 type Session struct {
@@ -59,5 +56,5 @@ func (c *Client) Session() Session {
 }
 
 func timeOf(nanoseconds uint64) time.Time {
-	return time.Unix(0, int64(min(nanoseconds, math.MaxInt64)))
+	return time.Unix(int64(nanoseconds/uint64(time.Second)), int64(nanoseconds%uint64(time.Second))).UTC()
 }

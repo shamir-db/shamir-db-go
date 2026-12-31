@@ -37,6 +37,19 @@ type stamps struct {
 	Version uint8     `shamir:"version"`
 }
 
+type temporalRecord struct {
+	Created time.Time     `shamir:"created_at_ns"`
+	Elapsed time.Duration `shamir:"elapsed_ns"`
+}
+
+type timeTextRecord struct {
+	At time.Time `shamir:"at"`
+}
+
+type durationRecord struct {
+	Wait time.Duration `shamir:"wait"`
+}
+
 type level string
 
 type person struct {
@@ -64,7 +77,7 @@ type person struct {
 
 func TestDecodeARecord(t *testing.T) {
 	got, err := shamir.Decode[person](rows(map[string]any{
-		"name": "Ada", "nick": nil, "age": int64(37), "level": "high", "score": int64(5), "share": 0.1,
+		"_id": int64(99), "name": "Ada", "nick": nil, "age": int64(37), "level": "high", "score": int64(5), "share": 0.1,
 		"balance": "12.50", "huge": uint64(math.MaxUint64), "friend": ada.String(), "key": []byte{1, 2}, "digest": []byte{3, 4},
 		"home":   map[string]any{"city": "Paris", "zip": nil, "street": "not asked for"},
 		"others": []any{map[string]any{"city": "Bonn", "zip": int64(53)}, map[string]any{}},
@@ -88,6 +101,152 @@ func TestDecodeARecord(t *testing.T) {
 	}
 	if got.hidden != 0 {
 		t.Error("a field that is not exported was written")
+	}
+}
+
+func TestDecodeIDWinsOverStoredField(t *testing.T) {
+	row := shamir.Row{ID: ada, Fields: map[string]any{"_id": int64(7), "name": "Ada"}}
+	got, err := shamir.Decode[person](row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != ada {
+		t.Errorf("record ID = %v, want %v", got.ID, ada)
+	}
+	if !reflect.DeepEqual(row.Fields, map[string]any{"_id": int64(7), "name": "Ada"}) {
+		t.Errorf("row fields changed: got %#v, want %#v", row.Fields, map[string]any{"_id": int64(7), "name": "Ada"})
+	}
+}
+
+func TestDecodeTemporalReceipts(t *testing.T) {
+	got, err := shamir.Decode[receipt.Activity](&shamir.Result{Receipt: map[string]any{
+		"created_at_ns": uint64(1_700_000_000_000_000_001), "idle_ns": uint64(2_500_000_000),
+		"elapsed_ns": uint64(3_000_000_000), "open_ns": uint64(4_000_000_000),
+	}})
+	if err != nil || !got.CreatedAt.Equal(time.Unix(0, 1_700_000_000_000_000_001).UTC()) || got.Idle != 2500*time.Millisecond || got.Elapsed != 3*time.Second || got.Open != 4*time.Second {
+		t.Fatalf("activity is %+v, %v", got, err)
+	}
+	absent, err := shamir.Decode[receipt.Backup](&shamir.Result{Receipt: map[string]any{}})
+	if err != nil || !absent.StartedAt.IsZero() {
+		t.Errorf("absent timestamp is %+v, %v", absent, err)
+	}
+	line, err := shamir.Decode[receipt.LogLine](&shamir.Result{Receipt: map[string]any{}})
+	if err != nil || line.Time != nil {
+		t.Errorf("absent optional timestamp is %+v, %v", line, err)
+	}
+	nullLine, err := shamir.Decode[receipt.LogLine](&shamir.Result{Receipt: map[string]any{"time_ns": nil}})
+	if err != nil || nullLine.Time != nil {
+		t.Errorf("null optional timestamp is %+v, %v", nullLine, err)
+	}
+	maxTime, err := shamir.Decode[struct {
+		At time.Time `shamir:"created_at_ns"`
+	}](&shamir.Result{Receipt: map[string]any{"created_at_ns": uint64(math.MaxUint64)}})
+	if err != nil || !maxTime.At.Equal(time.Unix(18_446_744_073, 709_551_615).UTC()) {
+		t.Errorf("maximum timestamp is %+v, %v", maxTime, err)
+	}
+	buffer, err := shamir.Decode[receipt.BufferSize](&shamir.Result{Receipt: map[string]any{"ttl_ms": uint64(1250)}})
+	if err != nil || buffer.TTL == nil || *buffer.TTL != 1250*time.Millisecond {
+		t.Errorf("millisecond duration is %+v, %v", buffer, err)
+	}
+	type bounded struct {
+		Wait time.Duration `shamir:"idle_ns"`
+	}
+	if _, err := shamir.Decode[bounded](&shamir.Result{Receipt: map[string]any{"idle_ns": uint64(math.MaxInt64) + 1}}); !errors.Is(err, shamir.ErrDecode) {
+		t.Errorf("overflowing duration: %v", err)
+	}
+	type seconds struct {
+		Wait time.Duration `shamir:"interval_seconds"`
+	}
+	if _, err := shamir.Decode[seconds](&shamir.Result{Receipt: map[string]any{"interval_seconds": uint64(math.MaxInt64/int64(time.Second)) + 1}}); !errors.Is(err, shamir.ErrDecode) {
+		t.Errorf("overflowing seconds duration: %v", err)
+	}
+	missing, err := shamir.Decode[receipt.BackupSchedule](&shamir.Result{Receipt: map[string]any{}})
+	if err != nil || missing.Interval != 0 || missing.NextRun != nil {
+		t.Errorf("absent schedule fields are %+v, %v", missing, err)
+	}
+	nullSchedule, err := shamir.Decode[receipt.BackupSchedule](&shamir.Result{Receipt: map[string]any{"next_run_unix_ns": nil}})
+	if err != nil || nullSchedule.NextRun != nil {
+		t.Errorf("null schedule time is %+v, %v", nullSchedule, err)
+	}
+	present, err := shamir.Decode[receipt.BackupSchedule](&shamir.Result{Receipt: map[string]any{"interval_seconds": uint64(3600), "next_run_unix_ns": "1700000000000000001"}})
+	if err != nil || present.Interval != time.Hour || present.NextRun == nil || !present.NextRun.Equal(time.Unix(0, 1_700_000_000_000_000_001).UTC()) {
+		t.Errorf("schedule fields are %+v, %v", present, err)
+	}
+	for _, test := range []struct {
+		name  string
+		value any
+		want  time.Time
+	}{
+		{"microseconds", uint64(1_700_000_000_000_001), time.Unix(1_700_000_000, 1_000).UTC()},
+		{"maximum", ^uint64(0), time.Unix(18_446_744_073_709, 551_615_000).UTC()},
+	} {
+		got, err := shamir.Decode[receipt.MigrationResult](&shamir.Result{Receipt: map[string]any{"applied_at_unix_micros": test.value}})
+		if err != nil || got.AppliedAt == nil || !got.AppliedAt.Equal(test.want) {
+			t.Errorf("%s microsecond timestamp is %+v, %v; want %v", test.name, got, err, test.want)
+		}
+	}
+	missingApplied, err := shamir.Decode[receipt.MigrationResult](&shamir.Result{Receipt: map[string]any{"applied_at_unix_micros": nil}})
+	if err != nil || missingApplied.AppliedAt != nil {
+		t.Errorf("missing migration applied time is %+v, %v", missingApplied, err)
+	}
+	absentApplied, err := shamir.Decode[receipt.MigrationResult](&shamir.Result{Receipt: map[string]any{}})
+	if err != nil || absentApplied.AppliedAt != nil {
+		t.Errorf("absent migration applied time is %+v, %v", absentApplied, err)
+	}
+	authKey, err := shamir.Decode[receipt.AuthKey](&shamir.Result{Receipt: map[string]any{
+		"created_at_ns": uint64(1_700_000_000_000_000_001), "revoked_at_ns": uint64(1_700_000_000_000_000_002),
+	}})
+	if err != nil || !authKey.CreatedAt.Equal(time.Unix(0, 1_700_000_000_000_000_001).UTC()) || authKey.RevokedAt == nil || !authKey.RevokedAt.Equal(time.Unix(0, 1_700_000_000_000_000_002).UTC()) {
+		t.Errorf("auth-key times are %+v, %v", authKey, err)
+	}
+	activeKey, err := shamir.Decode[receipt.AuthKey](&shamir.Result{Receipt: map[string]any{
+		"created_at_ns": uint64(1_700_000_000_000_000_001), "revoked_at_ns": nil,
+	}})
+	if err != nil || activeKey.RevokedAt != nil {
+		t.Errorf("nil optional revocation time is %+v, %v", activeKey, err)
+	}
+	auditPage, err := shamir.Decode[receipt.Audit](&shamir.Reply{Kind: "read_audit", Members: map[string]any{
+		"records": []any{map[string]any{"time_ns": uint64(1_700_000_000_000_000_005)}},
+	}})
+	if err != nil || len(auditPage.Records) != 1 || !auditPage.Records[0].Time.Equal(time.Unix(0, 1_700_000_000_000_000_005).UTC()) {
+		t.Errorf("nested root audit time is %+v, %v", auditPage, err)
+	}
+	userTime, err := shamir.Decode[temporalRecord](rows(map[string]any{
+		"created_at_ns": uint64(1_700_000_000_000_000_001), "elapsed_ns": uint64(time.Second),
+	}))
+	if !errors.Is(err, shamir.ErrDecode) || !userTime.Created.IsZero() || userTime.Elapsed != 0 {
+		t.Errorf("timestamp-shaped user fields were converted: %+v, %v", userTime, err)
+	}
+	retention, err := shamir.Decode[receipt.Retention](&shamir.Result{Receipt: map[string]any{"max_age_secs": uint64(90)}})
+	if err != nil || retention.MaxAge == nil || *retention.MaxAge != 90*time.Second {
+		t.Errorf("seconds retention is %+v, %v", retention, err)
+	}
+	change, err := shamir.Decode[receipt.ChangeEvent](&shamir.Result{Receipt: map[string]any{"timestamp_ns": uint64(1_700_000_000_000_000_004)}})
+	if err != nil || !change.Timestamp.Equal(time.Unix(0, 1_700_000_000_000_000_004).UTC()) {
+		t.Errorf("change event time is %+v, %v", change, err)
+	}
+	status, err := shamir.Decode[receipt.Status](&shamir.Reply{Kind: "status", Members: map[string]any{
+		"status": map[string]any{
+			"uptime_ms":   uint64(2500),
+			"replication": []any{map[string]any{"receipt_age_ns": uint64(125)}},
+			"repositories": []any{map[string]any{"wal": map[string]any{
+				"first_pending_age_ns": uint64(250), "sync_duration_ns": uint64(500),
+			}}},
+		},
+	}})
+	if err != nil || status.Status.Uptime != 2500*time.Millisecond || status.Status.Replication[0].ReceiptAge == nil ||
+		*status.Status.Replication[0].ReceiptAge != 125*time.Nanosecond ||
+		status.Status.Repositories[0].WAL.FirstPendingAge == nil || *status.Status.Repositories[0].WAL.FirstPendingAge != 250*time.Nanosecond ||
+		status.Status.Repositories[0].WAL.SyncDuration != 500*time.Nanosecond {
+		t.Errorf("nested root status durations are %+v, %v", status, err)
+	}
+	userTextTime, err := shamir.Decode[timeTextRecord](rows(map[string]any{"at": "2026-12-30T10:00:00Z"}))
+	if err != nil || !userTextTime.At.Equal(time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)) {
+		t.Errorf("user text timestamp decode changed: %+v, %v", userTextTime, err)
+	}
+	userDuration, err := shamir.Decode[durationRecord](rows(map[string]any{"wait": int64(time.Second)}))
+	if err != nil || userDuration.Wait != time.Second {
+		t.Errorf("user duration decode changed: %+v, %v", userDuration, err)
 	}
 }
 
@@ -192,11 +351,11 @@ func TestDecodeWholeResults(t *testing.T) {
 	if err != nil || one.Name != "Bo" {
 		t.Errorf("a row became %+v, %v", one, err)
 	}
-	// A field of that name takes the place of the record id.
+	// The record ID wins over a stored member with the same name, even when its type is wrong.
 	own, err := shamir.Decode[struct {
 		ID string `shamir:"_id"`
-	}](rows(map[string]any{"_id": "own"}))
-	if err != nil || own.ID != "own" {
+	}](shamir.Row{ID: ada, Fields: map[string]any{"_id": int64(7)}})
+	if err != nil || own.ID != ada.String() {
 		t.Errorf("got %+v, %v", own, err)
 	}
 

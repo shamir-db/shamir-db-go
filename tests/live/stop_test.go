@@ -266,7 +266,7 @@ func restartInTheMiddle(t *testing.T, way wayToStop) {
 		t.Errorf("the rollback of a transaction that is gone: %v", err)
 	}
 
-	if _, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	if _, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		_, err := tx.Run(ctx, insert("Gus"))
 		return err
 	}); err != nil {

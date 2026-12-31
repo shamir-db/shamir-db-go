@@ -103,17 +103,44 @@ func Example_schema_round_trip() {
 			ddl.Rule(query.Field("missing"), ddl.Any),
 			ddl.Rule(query.Field("null"), ddl.Any).Nullable().Default(nil),
 			ddl.Rule(query.Field("set"), ddl.Any).Default("ready"),
+			ddl.Rule(query.Field("required"), ddl.Int).Required().Min(1),
 		)); err != nil {
 			return err
+		}
+
+		checkRequired := func(label string, schema receipt.Schema) error {
+			for _, read := range schema.Rules {
+				if len(read.Path) != 1 || read.Path[0] != "required" {
+					continue
+				}
+				minimum, ok := read.Min.(int64)
+				if read.Required == nil || !*read.Required || !ok || minimum != 1 {
+					return fmt.Errorf("%s: required field rule is missing or changed", label)
+				}
+				fmt.Printf("%s required: %t, minimum: %d\n", label, *read.Required, minimum)
+				return nil
+			}
+			return fmt.Errorf("%s: required field rule was not found", label)
 		}
 
 		schema, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
 		if err != nil {
 			return err
 		}
+		if err := checkRequired("before reconstruction", schema); err != nil {
+			return err
+		}
 		rules := make([]ddl.FieldRule, len(schema.Rules))
 		for i, read := range schema.Rules {
 			rule := ddl.Rule(query.Path(read.Path...), ddl.FieldType(read.Type))
+			if read.Required != nil && *read.Required {
+				rule = rule.Required()
+			}
+			if minimum, ok := read.Min.(int64); ok {
+				rule = rule.Min(minimum)
+			} else if minimum, ok := read.Min.(float64); ok {
+				rule = rule.MinFloat(minimum)
+			}
 			if read.Nullable != nil && *read.Nullable {
 				rule = rule.Nullable()
 			}
@@ -125,10 +152,19 @@ func Example_schema_round_trip() {
 		if _, err := client.Run(ctx, db, ddl.SetTableSchema("settings", rules...).ExpectedVersion(schema.SchemaVersion)); err != nil {
 			return err
 		}
+		restored, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
+		if err != nil {
+			return err
+		}
+		if err := checkRequired("after reconstruction", restored); err != nil {
+			return err
+		}
 		fmt.Println("settings schema restored")
 		return nil
 	})
 	// Output:
+	// before reconstruction required: true, minimum: 1
+	// after reconstruction required: true, minimum: 1
 	// settings schema restored
 }
 

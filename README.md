@@ -7,6 +7,10 @@ transactions, indexes and live updates. Work in progress: the public API may sti
 go get github.com/shamir-db/shamir-db-go
 ```
 
+CI tests the Go modules on Linux and Windows with Go 1.26 and Go 1.27. It does not run
+benchmarks; the small request-path benchmarks (named-form building and wire encoding) are
+available with `go test ./tests/query -run='^$' -bench='^BenchmarkSmallRequest$'`.
+
 **[The guide](docs/README.md)** begins with [First steps](docs/first-steps.md): from nothing to a
 server on your computer and a program that writes and reads. After that there is a page for each
 thing that a program does, from [transactions](docs/data/transactions.md) and

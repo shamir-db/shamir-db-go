@@ -13,12 +13,8 @@ import (
 func Example_transact() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		first := query.Field("number").Eq(1)
-		done, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
-			result, err := tx.Run(ctx, query.From("orders").Where(first))
-			if err != nil {
-				return err
-			}
-			order, err := shamir.Decode[Order](result)
+		done, err := client.Transact(ctx, db, func(ctx context.Context, tx *shamir.Tx) error {
+			order, err := shamir.FetchTx[Order](ctx, tx, query.From("orders").Where(first))
 			if err != nil {
 				return err
 			}
@@ -44,13 +40,9 @@ func Example_conflict() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
 		first := query.Field("number").Eq(1)
 		tries := 0
-		_, err := shamir.Transact(ctx, client, db, func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := client.Transact(ctx, db, func(ctx context.Context, tx *shamir.Tx) error {
 			tries++
-			result, err := tx.Run(ctx, query.From("orders").Where(first))
-			if err != nil {
-				return err
-			}
-			order, err := shamir.Decode[Order](result)
+			order, err := shamir.FetchTx[Order](ctx, tx, query.From("orders").Where(first))
 			if err != nil {
 				return err
 			}

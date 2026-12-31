@@ -19,7 +19,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
-// TxOption changes a transaction of Begin or Transact.
+// TxOption changes a transaction of Begin or Client.Transact.
 type TxOption func(*txSettings)
 
 type txSettings struct {
@@ -55,7 +55,7 @@ func TxWaitVisibleFor(limit time.Duration) TxOption {
 	}
 }
 
-// TxRepeats lets Transact do the whole transaction again after a conflict with another one,
+// TxRepeats lets Client.Transact do the whole transaction again after a conflict with another one,
 // so many times at most. The pauses between begin with a tenth of a second and grow.
 func TxRepeats(times int) TxOption {
 	return func(s *txSettings) {
@@ -379,6 +379,16 @@ func (tx *Tx) Run(ctx context.Context, op query.Operation) (*Result, error) {
 		return nil, &Error{Code: ErrProtocol, Message: "the server has left out the result of the operation", Outcome: Applied}
 	}
 	return result, nil
+}
+
+// FetchTx runs one operation in a transaction and decodes its result, see Decode.
+func FetchTx[T any](ctx context.Context, tx *Tx, op query.Operation) (T, error) {
+	result, err := tx.Run(ctx, op)
+	if err != nil {
+		var none T
+		return none, err
+	}
+	return Decode[T](result)
 }
 
 // ofTheWhole are members of a batch that the server refuses or ignores in an open transaction,
@@ -794,18 +804,18 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	return confirmed
 }
 
-// Transact runs fn in a transaction, and commits when fn gives no error; else it rolls back
+// Client.Transact runs fn in a transaction, and commits when fn gives no error; else it rolls back
 // and gives the error of fn. fn does not end the transaction itself.
 //
-//	_, err := shamir.Transact(ctx, client, "app", func(ctx context.Context, tx *shamir.Tx) error {
-//		account, err := tx.Run(ctx, query.From("accounts").Where(query.Field("name").Eq("Ada")))
+//	_, err := client.Transact(ctx, "app", func(ctx context.Context, tx *shamir.Tx) error {
+//		account, err := shamir.FetchTx[Account](ctx, tx, query.From("accounts").Where(query.Field("name").Eq("Ada")))
 //		...
 //	}, shamir.TxIsolation(query.Serializable), shamir.TxRepeats(5))
 //
 // With TxRepeats it runs fn again in a new transaction when this one has met a proven conflict
 // with another one, see Error.Restart, and never otherwise. So what fn does beside the
 // transaction may happen several times.
-func Transact(ctx context.Context, c *Client, db string, fn func(ctx context.Context, tx *Tx) error, options ...TxOption) (*Transaction, error) {
+func (c *Client) Transact(ctx context.Context, db string, fn func(ctx context.Context, tx *Tx) error, options ...TxOption) (*Transaction, error) {
 	settings, err := txSettingsOf(options)
 	if err != nil {
 		return nil, err

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"math"
 	"sync/atomic"
 	"time"
 
@@ -312,11 +311,10 @@ func (j *Journal) page(ctx context.Context) (map[string]any, error) {
 	}
 	return result.Receipt, nil
 }
-
 func commitOf(members map[string]any) Commit {
 	c := Commit{
 		Repo: text(members["repo"]), Version: unsigned(members["commit_version"]), Transaction: unsigned(members["tx_id"]),
-		Actor: actorOf(members["actor"]), Time: time.Unix(0, int64(min(unsigned(members["timestamp_ns"]), math.MaxInt64))),
+		Actor: actorOf(members["actor"]), Time: timeOf(unsigned(members["timestamp_ns"])),
 	}
 	changes, _ := members["changes"].([]any)
 	c.Changes = make([]Change, len(changes))

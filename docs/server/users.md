@@ -175,6 +175,9 @@ same signer, and gives the same key.
 
 The server takes requests about login keys only in the first five minutes after a login, so a
 program that has run for longer opens another client for that. An account has 8 keys at most;
+Auth-key creation and revocation times decode from Unix nanoseconds to UTC `time.Time` values.
+`RevokedAt` is nil when the key is active; an omitted or null optional time remains nil.
+
 `admin.ListAuthKeysRequest` lists them and `admin.RevokeAuthKeyRequest` ends one, with all
 sessions that it has opened. A key in an agent or in a hardware module is a type of yours with
 the two methods of `shamir.Signer`.
@@ -201,6 +204,10 @@ for _, session := range list.Page.Rows {
 ```text
 a session of visitor has ended
 ```
+
+A session activity's `CreatedAt` is a UTC `time.Time` decoded from Unix nanoseconds; `Idle`,
+`Elapsed` and `Open` are `time.Duration` values decoded from nanoseconds. Missing timestamp fields
+remain zero and missing duration counters stay zero.
 
 A program that still has the right password or key logs in again. To keep it out, an administrator
 revokes the key, by `admin.RevokeAuthKeyRequest` with `admin.ForUser`, or removes the user, by

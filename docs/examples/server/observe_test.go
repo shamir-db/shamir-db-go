@@ -45,26 +45,21 @@ func Example_log() {
 
 func Example_follow() {
 	guide.Run(func(ctx context.Context, client *shamir.Client, db string) error {
-		refused := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
+		base := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
 		if err := mistype(ctx, client, db); err != nil {
 			return err
 		}
-
-		base := refused
 		number := 0
+		follower := client.FollowLog(db, base)
 		for {
-			follower := client.FollowLog(db, refused)
 			retry := false
 			for page, err := range follower.Pages(ctx) {
 				if err != nil {
 					if ctx.Err() != nil || !errors.Is(err, shamir.ErrCanceled) {
 						return err
 					}
-					position := follower.Position()
-					refused = base
-					if position != "" {
-						refused = base.After(position)
-					}
+					// Reuse this follower after the iterator ends: its position and deduplication
+					// history survive the retry.
 					retry = true
 					break
 				}

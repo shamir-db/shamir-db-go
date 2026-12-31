@@ -4,7 +4,6 @@ import (
 	"fmt"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
-	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // DictionaryOp is an operation on the dictionary of a repository, which has a number for
@@ -31,8 +30,8 @@ func DumpNames(repo string) DictionaryOp { return DictionaryOp{dumpNames("DumpNa
 
 // DumpNamesSince asks only for the names that came after this id into the dictionary of
 // this incarnation, as an earlier reply has named them.
-func DumpNamesSince(repo string, id value.FieldID, incarnation [16]byte) DictionaryOp {
-	made := dumpNames("DumpNamesSince", repo).Set("since", uint64(id))
+func DumpNamesSince(repo string, id uint64, incarnation [16]byte) DictionaryOp {
+	made := dumpNames("DumpNamesSince", repo).Set("since", id)
 	return DictionaryOp{made.Set("incarnation", incarnation[:])}
 }
 

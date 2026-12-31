@@ -1,5 +1,7 @@
 package receipt
 
+import "time"
+
 // BackupStarted is the answer of StartBackup.
 type BackupStarted struct {
 	Kind    string `shamir:"op_kind"`
@@ -15,13 +17,13 @@ type BackupState struct {
 	Payload Backup `shamir:"payload"`
 }
 
-// Backup is the last backup of the server, or the one at work. The times are nanoseconds
-// since 1970 as texts.
+// Backup is the last backup of the server, or the one at work. StartedAt and the nested backup
+// progress and schedule timestamps decode from Unix nanoseconds to UTC time.Time values.
 type Backup struct {
 	ID                 string          `shamir:"backup_id"`
 	Destination        string          `shamir:"destination"`
 	Directory          string          `shamir:"dest_dir,nullzero"`
-	StartedAt          string          `shamir:"started_at_unix_ns"`
+	StartedAt          time.Time       `shamir:"started_at_unix_ns"`
 	Running            bool            `shamir:"running"`
 	CancelRequested    bool            `shamir:"cancel_requested"`
 	Stage              string          `shamir:"stage"`
@@ -33,11 +35,11 @@ type Backup struct {
 	Schedule           *BackupSchedule `shamir:"schedule"`
 }
 
-// BackupProgress is how far a backup is.
+// BackupProgress is how far a backup is. StartedAt is a UTC Unix-nanosecond timestamp.
 type BackupProgress struct {
 	Stage       string       `shamir:"stage"`
 	FailedStage string       `shamir:"failed_stage,nullzero"`
-	StartedAt   string       `shamir:"started_at_unix_ns"`
+	StartedAt   time.Time    `shamir:"started_at_unix_ns"`
 	Repos       []BackupRepo `shamir:"per_repo"`
 	LastError   string       `shamir:"last_error,nullzero"`
 }
@@ -49,24 +51,25 @@ type BackupRepo struct {
 	FilesHashed uint64 `shamir:"files_hashed"`
 }
 
-// BackupSchedule is what the server does by itself.
+// BackupSchedule is what the server does by itself. Interval is a time.Duration decoded from
+// seconds; NextRun is an optional UTC time.Time decoded from Unix nanoseconds.
 type BackupSchedule struct {
-	Enabled         bool             `shamir:"enabled"`
-	IntervalSeconds uint64           `shamir:"interval_seconds"`
-	Window          string           `shamir:"window,nullzero"`
-	KeepLast        uint64           `shamir:"keep_last"`
-	RunOnStart      bool             `shamir:"run_on_start"`
-	NextRun         string           `shamir:"next_run_unix_ns,nullzero"`
-	LastRun         *ScheduledBackup `shamir:"last_run"`
-	Runs            BackupRuns       `shamir:"runs"`
+	Enabled    bool             `shamir:"enabled"`
+	Interval   time.Duration    `shamir:"interval_seconds"`
+	Window     string           `shamir:"window,nullzero"`
+	KeepLast   uint64           `shamir:"keep_last"`
+	RunOnStart bool             `shamir:"run_on_start"`
+	NextRun    *time.Time       `shamir:"next_run_unix_ns"`
+	LastRun    *ScheduledBackup `shamir:"last_run"`
+	Runs       BackupRuns       `shamir:"runs"`
 }
 
-// ScheduledBackup is the last backup of a schedule.
+// ScheduledBackup is the last backup of a schedule. StartedAt is a UTC Unix-nanosecond timestamp.
 type ScheduledBackup struct {
-	StartedAt string `shamir:"started_at_unix_ns"`
-	Result    string `shamir:"result"`
-	Stage     string `shamir:"stage"`
-	Reason    string `shamir:"reason,nullzero"`
+	StartedAt time.Time `shamir:"started_at_unix_ns"`
+	Result    string    `shamir:"result"`
+	Stage     string    `shamir:"stage"`
+	Reason    string    `shamir:"reason,nullzero"`
 }
 
 // BackupRuns counts what a schedule has done.
@@ -126,28 +129,29 @@ type Activities struct {
 }
 
 // Activity is a session, a request, a transaction or a cursor, which Kind says. The members
-// of the other kinds are zero.
+// of the other kinds are zero. CreatedAt is a UTC Unix-nanosecond timestamp; duration fields are
+// time.Duration values decoded in their named wire units.
 type Activity struct {
 	Kind string `shamir:"kind"`
 	User string `shamir:"user"`
 	// Session is the number of the session, for KickSessionRequest.
-	Session          *uint64 `shamir:"session_handle"`
-	Transport        string  `shamir:"transport"`
-	CreatedAt        uint64  `shamir:"created_at_ns"`
-	IdleNanos        uint64  `shamir:"idle_ns"`
-	OpenTransactions uint64  `shamir:"open_transactions"`
-	OpenCursors      uint64  `shamir:"open_cursors"`
+	Session          *uint64       `shamir:"session_handle"`
+	Transport        string        `shamir:"transport"`
+	CreatedAt        time.Time     `shamir:"created_at_ns"`
+	Idle             time.Duration `shamir:"idle_ns"`
+	OpenTransactions uint64        `shamir:"open_transactions"`
+	OpenCursors      uint64        `shamir:"open_cursors"`
 	// Request, Transaction and Cursor are what the operations that cancel them take.
-	Request       uint64 `shamir:"request_exec_id"`
-	Database      string `shamir:"db"`
-	Operation     string `shamir:"op_kind"`
-	State         string `shamir:"state"`
-	ElapsedNanos  uint64 `shamir:"elapsed_ns"`
-	Transaction   uint64 `shamir:"tx_handle"`
-	Cursor        uint64 `shamir:"cursor_id"`
-	Table         string `shamir:"table"`
-	PinnedVersion uint64 `shamir:"pinned_version"`
-	OpenNanos     uint64 `shamir:"open_ns"`
+	Request       uint64        `shamir:"request_exec_id"`
+	Database      string        `shamir:"db"`
+	Operation     string        `shamir:"op_kind"`
+	State         string        `shamir:"state"`
+	Elapsed       time.Duration `shamir:"elapsed_ns"`
+	Transaction   uint64        `shamir:"tx_handle"`
+	Cursor        uint64        `shamir:"cursor_id"`
+	Table         string        `shamir:"table"`
+	PinnedVersion uint64        `shamir:"pinned_version"`
+	Open          time.Duration `shamir:"open_ns"`
 }
 
 // Shapes is the answer of ListShapeStats.
@@ -166,11 +170,12 @@ type Shape struct {
 	Cost
 }
 
-// Cost is how often queries were run, how long all of that took, and how many have failed.
+// Cost is how often queries were run, how long all of that took, and how many have failed. Total
+// is a time.Duration decoded from nanoseconds.
 type Cost struct {
-	Executions uint64 `shamir:"executions"`
-	TotalNanos uint64 `shamir:"total_nanos"`
-	Errors     uint64 `shamir:"errors"`
+	Executions uint64        `shamir:"executions"`
+	Total      time.Duration `shamir:"total_nanos"`
+	Errors     uint64        `shamir:"errors"`
 }
 
 // Log is the answer of ReadLog, a page of lines. Without a continuation in the question the newest
@@ -208,15 +213,16 @@ type Log struct {
 	Truncated bool `shamir:"truncated"`
 }
 
-// LogLine is one line of the log.
+// LogLine is one line of the log. Time is nil when the line has no timestamp; otherwise it is a
+// UTC time.Time decoded from Unix nanoseconds.
 type LogLine struct {
 	// Seq is the number of a line of the ring: the same one with the same Log.RingID is the same
 	// line. Two pages may both have it.
 	Seq *uint64 `shamir:"seq"`
 	// Offset is where a line of the file begins, in bytes.
 	Offset *uint64 `shamir:"offset"`
-	// Time is in nanoseconds since 1970, nil for a line that has none.
-	Time *uint64 `shamir:"time_ns"`
+	// Time is the timestamp of the line, nil when it has none.
+	Time *time.Time `shamir:"time_ns"`
 	// Level is that of admin.LogLevel, such as "warn".
 	Level string `shamir:"level"`
 	// Target is the part of the server that has written the line.
@@ -242,13 +248,13 @@ type Audit struct {
 	BytesRead       uint64   `shamir:"bytes_read"`
 }
 
-// AuditRecord is one event of the audit log.
+// AuditRecord is one event of the audit log. Time is a UTC Unix-nanosecond timestamp.
 type AuditRecord struct {
 	// Seq grows by one with every record.
 	Seq uint64 `shamir:"seq"`
-	// Time is in nanoseconds since 1970.
-	Time  uint64 `shamir:"time_ns"`
-	Event string `shamir:"event"`
+	// Time is the UTC timestamp of the audit event, converted from Unix nanoseconds.
+	Time  time.Time `shamir:"time_ns"`
+	Event string    `shamir:"event"`
 	// Transport is how the user was connected, "offline" for a command beside the server.
 	Transport string `shamir:"transport"`
 	// User is empty for an event without one.
@@ -312,13 +318,14 @@ type MetricQuantile struct {
 	Value    float64 `shamir:"value"`
 }
 
-// Status is the reply to StatusRequest.
+// Status is the reply to StatusRequest. Uptime is a time.Duration decoded from milliseconds;
+// replication and WAL duration fields decode from nanoseconds.
 type Status struct {
 	Status struct {
 		ServerVersion string              `shamir:"server_version"`
 		FormatEpoch   uint64              `shamir:"format_epoch"`
 		StampOutcome  string              `shamir:"stamp_outcome"`
-		UptimeMillis  uint64              `shamir:"uptime_ms"`
+		Uptime        time.Duration       `shamir:"uptime_ms"`
 		Role          string              `shamir:"role"`
 		NodeID        string              `shamir:"node_id,nullzero"`
 		Replication   []ReplicationStatus `shamir:"replication"`
@@ -326,13 +333,14 @@ type Status struct {
 	} `shamir:"status"`
 }
 
-// ReplicationStatus is how far a repository of a replica is.
+// ReplicationStatus is how far a repository of a replica is. ReceiptAge is a duration in
+// nanoseconds, or nil when the server has no observation receipt.
 type ReplicationStatus struct {
-	Database          string  `shamir:"db"`
-	Repo              string  `shamir:"repo"`
-	GapVersionsMerged uint64  `shamir:"gap_versions_merged"`
-	Age               *uint64 `shamir:"age"`
-	ReceiptAgeNanos   *uint64 `shamir:"receipt_age_ns"`
+	Database          string         `shamir:"db"`
+	Repo              string         `shamir:"repo"`
+	GapVersionsMerged uint64         `shamir:"gap_versions_merged"`
+	Age               *uint64        `shamir:"age"`
+	ReceiptAge        *time.Duration `shamir:"receipt_age_ns"`
 }
 
 // RepoStatus is the state of a repository.
@@ -344,19 +352,20 @@ type RepoStatus struct {
 	WAL       WALStatus   `shamir:"wal"`
 }
 
-// WALStatus is the state of the journal that writes go to first.
+// WALStatus is the state of the journal that writes go to first. FirstPendingAge and SyncDuration
+// are time.Duration values decoded from nanoseconds.
 type WALStatus struct {
-	InMemory            bool    `shamir:"backend_mem"`
-	Watermark           uint64  `shamir:"watermark_w"`
-	RecoverableThrough  uint64  `shamir:"recoverable_through"`
-	PendingVersions     uint64  `shamir:"pending_versions"`
-	FirstPendingVersion *uint64 `shamir:"first_pending_version"`
-	FirstPendingAge     *uint64 `shamir:"first_pending_age_ns"`
-	SyncCalls           uint64  `shamir:"sync_now_calls"`
-	SyncRounds          uint64  `shamir:"sync_rounds"`
-	SyncCoalesced       uint64  `shamir:"sync_coalesced"`
-	SyncErrors          uint64  `shamir:"sync_errors"`
-	SyncNanos           uint64  `shamir:"sync_duration_ns"`
+	InMemory            bool           `shamir:"backend_mem"`
+	Watermark           uint64         `shamir:"watermark_w"`
+	RecoverableThrough  uint64         `shamir:"recoverable_through"`
+	PendingVersions     uint64         `shamir:"pending_versions"`
+	FirstPendingVersion *uint64        `shamir:"first_pending_version"`
+	FirstPendingAge     *time.Duration `shamir:"first_pending_age_ns"`
+	SyncCalls           uint64         `shamir:"sync_now_calls"`
+	SyncRounds          uint64         `shamir:"sync_rounds"`
+	SyncCoalesced       uint64         `shamir:"sync_coalesced"`
+	SyncErrors          uint64         `shamir:"sync_errors"`
+	SyncDuration        time.Duration  `shamir:"sync_duration_ns"`
 }
 
 // IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the

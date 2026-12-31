@@ -235,6 +235,41 @@ func TestFollowLogInitialErrorHasEmptyPosition(t *testing.T) {
 	}
 }
 
+func TestFollowLogRetriesOnSameFollower(t *testing.T) {
+	client, asked := followed(t, scripted(
+		logPage{lines: []int{1}, next: "first"}.reply(),
+		peer.Refusal(faultPermissionDenied),
+		logPage{lines: []int{1, 2}, next: "second"}.reply(),
+	))
+	follower := client.FollowLog("app", admin.ReadLog(), often)
+	var first []string
+	var firstErr error
+	for page, err := range follower.Pages(patient(t)) {
+		if err != nil {
+			firstErr = err
+			break
+		}
+		first = append(first, told(page))
+	}
+	if !slices.Equal(first, []string{"1"}) || !errors.Is(firstErr, shamir.ErrPermissionDenied) || follower.Position() != "first" {
+		t.Fatalf("first iteration: pages %q, position %q, error %v", first, follower.Position(), firstErr)
+	}
+	var retried []string
+	for page, err := range follower.Pages(patient(t)) {
+		if err != nil {
+			t.Fatalf("retry: %v", err)
+		}
+		retried = append(retried, told(page))
+		break
+	}
+	if !slices.Equal(retried, []string{"2"}) {
+		t.Errorf("same-follower retry repeated old lines: %q", retried)
+	}
+	if got, want := asked(), []string{"", "first", "first"}; !slices.Equal(got, want) {
+		t.Errorf("asked after %q, want %q", got, want)
+	}
+}
+
 // A supplied After replaces an earlier one in the builder and advances over multiple pages.
 func TestFollowLogSuppliedAfter(t *testing.T) {
 	client, asked := followed(t, scripted(

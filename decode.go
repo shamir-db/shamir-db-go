@@ -8,7 +8,9 @@ import (
 	"math/big"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/layout"
 	"github.com/shamir-db/shamir-db-go/receipt"
@@ -22,9 +24,10 @@ type Answer interface {
 
 // content is what is decoded: rows, or one value.
 type content struct {
-	rows   []Row
-	isRows bool
-	value  any
+	rows           []Row
+	isRows         bool
+	value          any
+	temporalFields bool
 }
 
 func (r *Result) content() (content, error) {
@@ -39,7 +42,7 @@ func (r *Result) content() (content, error) {
 	case r.Turns != nil:
 		return content{}, errors.New("the operation is a loop: decode the results of its Turns")
 	case r.Receipt != nil:
-		return content{value: r.Receipt}, nil
+		return content{value: r.Receipt, temporalFields: true}, nil
 	case r.Skipped && len(r.Rows) == 0:
 		return content{}, errors.New("the operation was skipped")
 	case r.returned || len(r.Rows) == 0 && r.Value != nil:
@@ -57,7 +60,7 @@ func (r *Reply) content() (content, error) {
 	case r.Page != nil:
 		return r.Page.content()
 	}
-	return content{value: r.Members}, nil
+	return content{value: r.Members, temporalFields: true}, nil
 }
 
 func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows: true}, nil }
@@ -73,10 +76,9 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 //	adults, err := shamir.Decode[[]User](results.Get("adults"))
 //	ada, err := shamir.Decode[User](results.Get("ada"))
 //
-// A slice takes all rows; anything else needs exactly one, and none is ErrNotFound. A result
-// with records that the server could not read is refused, see Result.Corrupt. A
-// receipt of an administrative operation and the value of a function are decoded in the same
-// way: Decode[receipt.Table], Decode[int64].
+// Receipt fields are decoded in their protocol units: Unix nanoseconds for timestamp fields, and
+// Unix microseconds for applied_at_unix_micros. Root replies and administrative receipts get this
+// conversion; record fields keep their ordinary value-decoding rules.
 //
 // Each exported field of a struct has a tag with the name of its member, or `shamir:"-"`.
 // `_id` is the record id. `shamir:"name,nullzero"` takes null for the zero value of the
@@ -85,11 +87,14 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 // struct around it. query.Insert, Update and Upsert write a struct by the same tags; the option
 // omitzero is for them and changes nothing here.
 //
-// Nothing is changed on the way: an integer has to fit its field, a float does not become an
-// integer, an integer becomes a float only when that is exact, and null needs a pointer, a
-// slice, a map, an any or `nullzero`. Only a float32 rounds. A field that the record does not have keeps
-// the zero value of its type. A text is also read into a value.Decimal, a value.RecordID, a
-// big.Int and every type with UnmarshalText, such as time.Time.
+// Nothing is changed on the way for records and function values: an integer has to fit its field,
+// a float does not become an integer, an integer becomes a float only when that is exact, and null
+// needs a pointer, a slice, a map, an any or `nullzero`. Only a float32 rounds. A field that the
+// record does not have keeps the zero value of its type. A text is also read into a value.Decimal,
+// a value.RecordID, a big.Int and every type with UnmarshalText, such as time.Time. For an
+// administrative receipt or root reply only, recognized temporal member names are converted from
+// their wire units to time.Time or time.Duration; record fields and function values are never
+// converted by member name.
 //
 // Every error is an *Error. Its place leads to the value, and no error shows one. Its outcome
 // is Applied: the request itself has run.
@@ -109,7 +114,7 @@ func Decode[T any](from Answer) (T, error) {
 	target := reflect.ValueOf(&out).Elem()
 	switch {
 	case !c.isRows:
-		err = decode(target, c.value)
+		err = decode(target, c.value, c.temporalFields)
 	case target.Kind() == reflect.Slice && target.Type().Elem().Kind() != reflect.Uint8:
 		all := reflect.MakeSlice(target.Type(), len(c.rows), len(c.rows))
 		for i := range c.rows {
@@ -169,17 +174,31 @@ func decodeRow(target reflect.Value, row *Row) error {
 		target = target.Elem()
 	}
 	if target.Kind() != reflect.Struct {
-		return decode(target, row.Fields)
+		return decode(target, row.Fields, false)
 	}
 	var id any
 	if row.ID != (value.RecordID{}) {
 		id = row.ID.String()
 	}
-	return decodeStruct(target, row.Fields, id)
+	return decodeStruct(target, row.Fields, id, false)
 }
 
 // decode writes a value of a reply into target.
-func decode(target reflect.Value, v any) error {
+func decode(target reflect.Value, v any, temporalFields bool) error {
+	if temporalFields && target.CanSet() && v != nil {
+		if target.Type() == reflect.TypeFor[time.Time]() {
+			if got, ok := v.(time.Time); ok {
+				target.Set(reflect.ValueOf(got))
+				return nil
+			}
+		}
+		if target.Type() == reflect.TypeFor[time.Duration]() {
+			if got, ok := v.(time.Duration); ok {
+				target.SetInt(int64(got))
+				return nil
+			}
+		}
+	}
 	if done, err := decodeSpecial(target, v); done {
 		return err
 	}
@@ -195,7 +214,7 @@ func decode(target reflect.Value, v any) error {
 	switch target.Kind() {
 	case reflect.Pointer:
 		target.Set(reflect.New(target.Type().Elem()))
-		return decode(target.Elem(), v)
+		return decode(target.Elem(), v, temporalFields)
 	case reflect.Interface:
 		if target.NumMethod() > 0 {
 			return misfits()
@@ -235,15 +254,15 @@ func decode(target reflect.Value, v any) error {
 		}
 		target.SetFloat(number)
 	case reflect.Slice, reflect.Array:
-		return decodeList(target, v)
+		return decodeList(target, v, temporalFields)
 	case reflect.Map:
-		return decodeMap(target, v)
+		return decodeMap(target, v, temporalFields)
 	case reflect.Struct:
 		members, ok := v.(map[string]any)
 		if !ok {
 			return misfits()
 		}
-		if err := decodeStruct(target, members, nil); err != nil {
+		if err := decodeStruct(target, members, nil, temporalFields); err != nil {
 			return err
 		}
 		if typ := target.Type(); typ == reflect.TypeFor[receipt.Rule]() {
@@ -323,7 +342,7 @@ func decodeSpecial(target reflect.Value, v any) (done bool, err error) {
 	return false, nil
 }
 
-func decodeList(target reflect.Value, v any) error {
+func decodeList(target reflect.Value, v any, temporalFields bool) error {
 	if data, ok := v.([]byte); ok && target.Type().Elem().Kind() == reflect.Uint8 {
 		if target.Kind() == reflect.Slice {
 			target.SetBytes(data)
@@ -345,14 +364,14 @@ func decodeList(target reflect.Value, v any) error {
 		return refuse("a list of %d does not fit a %s", len(items), target.Type())
 	}
 	for i, item := range items {
-		if err := decode(target.Index(i), item); err != nil {
+		if err := decode(target.Index(i), item, temporalFields); err != nil {
 			return inside(err, fmt.Sprintf("item %d", i))
 		}
 	}
 	return nil
 }
 
-func decodeMap(target reflect.Value, v any) error {
+func decodeMap(target reflect.Value, v any, temporalFields bool) error {
 	members, ok := v.(map[string]any)
 	typ := target.Type()
 	if !ok || typ.Key().Kind() != reflect.String {
@@ -361,7 +380,7 @@ func decodeMap(target reflect.Value, v any) error {
 	out := reflect.MakeMapWithSize(typ, len(members))
 	for name, member := range members {
 		inner := reflect.New(typ.Elem()).Elem()
-		if err := decode(inner, member); err != nil {
+		if err := decode(inner, member, temporalFields); err != nil {
 			return inside(err, fmt.Sprintf("field %q", name))
 		}
 		out.SetMapIndex(reflect.ValueOf(name).Convert(typ.Key()), inner)
@@ -370,20 +389,30 @@ func decodeMap(target reflect.Value, v any) error {
 	return nil
 }
 
-func decodeStruct(target reflect.Value, members map[string]any, id any) error {
+func decodeStruct(target reflect.Value, members map[string]any, id any, temporalFields bool) error {
 	l := layout.Of(target.Type())
 	if l.Err != nil {
 		return l.Err
 	}
 	for _, field := range l.Fields {
-		member, given := members[field.Name]
-		if !given && field.Name == idMember && id != nil {
+		var member any
+		var given bool
+		if field.Name == idMember && id != nil {
 			member, given = id, true
+		} else {
+			member, given = members[field.Name]
 		}
 		if !given || member == nil && field.NullZero {
 			continue
 		}
-		if err := decode(target.FieldByIndex(field.Index), member); err != nil {
+		if temporalFields {
+			converted, err := temporal(field.Name, member, field.Type)
+			if err != nil {
+				return inside(err, fmt.Sprintf("field %q", field.Name))
+			}
+			member = converted
+		}
+		if err := decode(target.FieldByIndex(field.Index), member, temporalFields); err != nil {
 			return inside(err, fmt.Sprintf("field %q", field.Name))
 		}
 	}
@@ -398,6 +427,79 @@ func decodeStruct(target reflect.Value, members map[string]any, id any) error {
 	}
 	target.FieldByIndex(l.Rest).Set(reflect.ValueOf(rest))
 	return nil
+}
+
+// temporalFieldNames lists the receipt members that use time units.
+var temporalFieldNames = map[string]bool{
+	"started_at_unix_ns": true, "next_run_unix_ns": true, "time_ns": true, "timestamp_ns": true,
+	"created_at_ns": true, "revoked_at_ns": true, "applied_at_unix_micros": true,
+	"idle_ns": true, "elapsed_ns": true, "open_ns": true, "total_nanos": true, "uptime_ms": true,
+	"receipt_age_ns": true, "first_pending_age_ns": true, "sync_duration_ns": true,
+	"max_age_secs": true, "changelog_retention_max_age_secs": true, "ttl_ms": true,
+	"interval_seconds": true, "expires_in_secs": true,
+}
+
+// temporal converts recognized receipt timestamps and durations to their Go time types.
+func temporal(name string, value any, target reflect.Type) (any, error) {
+	if value == nil {
+		return nil, nil
+	}
+	if target.Kind() == reflect.Pointer {
+		target = target.Elem()
+	}
+	if target == reflect.TypeFor[time.Time]() && isTimestampField(name) {
+		number, ok := unsignedTemporal(value)
+		if !ok {
+			unit := "nanosecond"
+			if name == "applied_at_unix_micros" {
+				unit = "microsecond"
+			}
+			return nil, refuse("the timestamp is not an unsigned %s count", unit)
+		}
+		if name == "applied_at_unix_micros" {
+			return time.Unix(int64(number/1_000_000), int64(number%1_000_000)*int64(time.Microsecond)).UTC(), nil
+		}
+		return time.Unix(int64(number/uint64(time.Second)), int64(number%uint64(time.Second))).UTC(), nil
+	}
+	if target != reflect.TypeFor[time.Duration]() || !temporalFieldNames[name] || isTimestampField(name) {
+		return value, nil
+	}
+	unit := time.Nanosecond
+	switch name {
+	case "uptime_ms", "ttl_ms":
+		unit = time.Millisecond
+	case "max_age_secs", "changelog_retention_max_age_secs", "interval_seconds", "expires_in_secs":
+		unit = time.Second
+	}
+	number, ok := unsignedTemporal(value)
+	if !ok || number > uint64(math.MaxInt64)/uint64(unit) {
+		return nil, refuse("the duration does not fit a time.Duration")
+	}
+	return time.Duration(number) * unit, nil
+}
+
+// isTimestampField distinguishes timestamps from elapsed-time members.
+func isTimestampField(name string) bool {
+	switch name {
+	case "started_at_unix_ns", "next_run_unix_ns", "time_ns", "timestamp_ns", "created_at_ns", "revoked_at_ns", "applied_at_unix_micros":
+		return true
+	default:
+		return false
+	}
+}
+
+func unsignedTemporal(value any) (uint64, bool) {
+	switch value := value.(type) {
+	case uint64:
+		return value, true
+	case int64:
+		return uint64(value), value >= 0
+	case string:
+		number, err := strconv.ParseUint(value, 10, 64)
+		return number, err == nil
+	default:
+		return 0, false
+	}
 }
 
 // kindOf names a value in an error, and never shows it.

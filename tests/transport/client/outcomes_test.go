@@ -663,7 +663,7 @@ func TestTransact(t *testing.T) {
 			}
 			client, _ := start(t, d)
 			runs := 0
-			done, err := shamir.Transact(patient(t), client, "app", func(ctx context.Context, tx *shamir.Tx) error {
+			done, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
 				runs++
 				if _, err := tx.Execute(ctx, inBatch["write"]); err != nil {
 					return err
@@ -694,6 +694,27 @@ func TestTransact(t *testing.T) {
 	}
 }
 
+// FetchTx decodes the result of an operation in the transaction it is given.
+func TestFetchTx(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	type user struct {
+		Name string `shamir:"name"`
+	}
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		got, err := shamir.FetchTx[user](ctx, tx, users("name"))
+		if err == nil && got.Name != "Ada" {
+			t.Errorf("got %+v", got)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "commit 1")
+}
+
 func TestAPanicInATransaction(t *testing.T) {
 	d := newDatabase("name")
 	playTransactions(d)
@@ -704,7 +725,7 @@ func TestAPanicInATransaction(t *testing.T) {
 				t.Error("the panic is lost")
 			}
 		}()
-		_, _ = shamir.Transact(patient(t), client, "app", func(context.Context, *shamir.Tx) error { panic("at the disco") })
+		_, _ = client.Transact(patient(t), "app", func(context.Context, *shamir.Tx) error { panic("at the disco") })
 	}()
 	wantSeen(t, d, "begin 1", "rollback 1")
 }
@@ -909,7 +930,7 @@ func TestTransactionsThatAreWrong(t *testing.T) {
 		_, err := client.Begin(patient(t), "app", options...)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
 	}
-	_, err := shamir.Transact(patient(t), client, "app", nil)
+	_, err := client.Transact(patient(t), "app", nil)
 	wantError(t, "no function", err, shamir.ErrInvalid, shamir.NotApplied)
 	wantSeen(t, d)
 

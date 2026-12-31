@@ -34,6 +34,21 @@ var changes = strings.Fields(`create_db drop_db rename_db create_repo drop_repo 
 	create_replication_profile drop_replication_profile create_publication drop_publication create_subscription
 	drop_subscription alter_subscription set_retention purge_history cancel_journal_hold`)
 
+// Dictionary receipts are internal to naming and have no public receipt type.
+type dictionaryTouchReceipt struct {
+	Repo        string  `shamir:"interner_touch"`
+	Incarnation []byte  `shamir:"incarnation"`
+	Epoch       int64   `shamir:"epoch"`
+	Mappings    [][]any `shamir:"mappings"`
+}
+
+type dictionaryDumpReceipt struct {
+	Repo        string  `shamir:"interner_dump"`
+	Incarnation []byte  `shamir:"incarnation"`
+	Epoch       int64   `shamir:"epoch"`
+	Entries     [][]any `shamir:"entries"`
+}
+
 // receivers are found by the name of the operation, and what it lists or asks.
 var receivers = map[string]receiver{
 	"create_group":           into[receipt.Group](),
@@ -61,8 +76,8 @@ var receivers = map[string]receiver{
 	"replication_status":     into[receipt.Replication](),
 	"list_subscriptions":     into[receipt.Subscriptions](),
 	"list_publications":      into[receipt.Publications](),
-	"interner_touch":         into[receipt.Names](),
-	"interner_dump":          into[receipt.Names](),
+	"interner_touch":         into[dictionaryTouchReceipt](),
+	"interner_dump":          into[dictionaryDumpReceipt](),
 	"changes_since":          into[receipt.Changes](),
 	"describe_repo":          into[receipt.Repo](),
 	"alter_repo":             into[receipt.RepoChange](),
@@ -115,8 +130,8 @@ func receiverOf(op named.Operation) (receiver, bool) {
 	return found, known
 }
 
-// Every administrative answer of the shared vectors has a type that takes it, and a type
-// without a Rest has a field for each member.
+// Internal dictionary answers are decoded in the naming layer, not as public receipts.
+// Every other administrative answer has a receipt type, which the vectors try by name.
 func TestReceiptsTakeEveryAnswer(t *testing.T) {
 	vectors := readCorpus(t)
 	used := map[string]struct{}{}
@@ -164,6 +179,26 @@ func TestReceiptsTakeEveryAnswer(t *testing.T) {
 				members = map[string]any{"created_function_folder": []any{"a", "b"}, "created": []any{"b"}}
 			}
 			take(r.Name, into, &shamir.Result{Receipt: members}, members)
+			switch op.Name {
+			case "interner_touch":
+				got, err := shamir.Decode[dictionaryTouchReceipt](&shamir.Result{Receipt: members})
+				want := dictionaryTouchReceipt{
+					Repo: "main", Incarnation: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+					Epoch: 3, Mappings: [][]any{{"age", int64(5)}},
+				}
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("%s: dictionary touch receipt is %+v, %v; want %+v", r.Name, got, err, want)
+				}
+			case "interner_dump":
+				got, err := shamir.Decode[dictionaryDumpReceipt](&shamir.Result{Receipt: members})
+				want := dictionaryDumpReceipt{
+					Repo: "main", Incarnation: []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+					Epoch: 2, Entries: [][]any{{int64(1), "id"}, {int64(2), "name"}},
+				}
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Errorf("%s: dictionary dump receipt is %+v, %v; want %+v", r.Name, got, err, want)
+				}
+			}
 		}
 	}
 	for _, receivers := range []map[string]receiver{receivers, rootReceivers} {

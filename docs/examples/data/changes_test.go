@@ -75,7 +75,8 @@ func Example_subscribe() {
 			case err != nil:
 				return err
 			case event.Err != nil:
-				return event.Err
+				// This delivery failed, but the subscription remains open.
+				log.Print("subscription event: ", event.Err)
 			case event.Kind == shamir.EventReady:
 				// All that was there is through. This order comes after it.
 				_, err := client.Run(ctx, db, query.Insert("orders", map[string]any{

@@ -271,7 +271,7 @@ func TestStructsAreRecords(t *testing.T) {
 		t.Errorf("after the write-back minus zero is %v", pair[0])
 	}
 
-	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		found, err := tx.Run(ctx, query.From("travellers").Where(isNamed("Ada")))
 		if err != nil {
 			return err

@@ -263,7 +263,7 @@ func (w *Walk) Value(given any, depth int) (any, error) {
 		return listOf(w, given, depth)
 	case []map[string]any:
 		return listOf(w, given, depth)
-	case value.Set:
+	case tree.SetValue:
 		return nil, ErrNoSet
 	case map[string]any:
 		if w.place == Operand {
@@ -288,7 +288,7 @@ func (w *Walk) Value(given any, depth int) (any, error) {
 	return nil, unknown(given)
 }
 
-// ErrNoSet refuses a value.Set.
+// ErrNoSet refuses the internal explicit-set marker from request JSON.
 var ErrNoSet = Refuse("a request carries no sets: give a list")
 
 var (
