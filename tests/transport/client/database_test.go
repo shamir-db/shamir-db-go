@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -523,4 +524,134 @@ func aborted(id uint64, fault int) any {
 
 func isRefused(reply any, fault int) bool {
 	return member(member(reply, replyError), 0) == any(uint64(fault))
+}
+
+// A request about a transaction is refused, or the server fails over it, and mostly nobody waits
+// for that any more. What it proves decides how the next transaction begins, and there is a next
+// one in any case.
+func TestRefusalsAroundATransaction(t *testing.T) {
+	refused := func(code string) func(l *ledger, a *asked) error {
+		return func(_ *ledger, a *asked) error { return a.Refuse(a.id, code) }
+	}
+	const noRoom, failure = "rate_limited", "internal_error"
+	for name, test := range map[string]struct {
+		prior  bool
+		kind   uint64
+		answer func(l *ledger, a *asked) error
+		// code is that of a refusal that its caller still hears.
+		code shamir.Code
+		// want is what the server sees from the answer on.
+		want string
+	}{
+		"an opening without room": {kind: requestBegin, answer: refused(noRoom), want: "begin 1, rollback 1"},
+		"an opening that fails":   {kind: requestBegin, answer: refused(failure), want: "begin 1, rollback 1"},
+		"an opening that fails and has opened one": {kind: requestBegin, answer: func(l *ledger, a *asked) error {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.last, l.open = 1, 1
+			times := 0
+			l.occupied = func() {
+				if times++; times == 2 {
+					l.open = 0
+				}
+			}
+			return a.Refuse(a.id, failure)
+		}, want: "begin refused, begin refused, begin 2, rollback 2"},
+		"still open after a loss": {prior: true, kind: requestBegin, answer: func(_ *ledger, a *asked) error {
+			return a.reply(refusal(faultTxOpen))
+		}, want: "begin refused, begin 2, rollback 2"},
+		"no room after a loss":          {prior: true, kind: requestBegin, answer: refused(noRoom), want: "begin refused, begin 2, rollback 2"},
+		"an opening that fails at once": {kind: requestBegin, answer: refused(failure), code: failure, want: "begin 1, rollback 1"},
+		"a commit without room":         {kind: requestCommit, answer: refused(noRoom), want: "rollback 1, begin 2, rollback 2"},
+		"a commit that fails":           {kind: requestCommit, answer: refused(failure), want: "rollback 1, begin 2, rollback 2"},
+		"a commit that fails at once":   {kind: requestCommit, answer: refused(failure), code: failure, want: "rollback 1, begin 2, rollback 2"},
+		"a commit that only a rollback can follow": {kind: requestCommit, answer: func(l *ledger, a *asked) error {
+			l.commit = func(*asked) (any, error) { return refusal(faultRollbackOnly), nil }
+			return l.answer(a)
+		}, want: "commit 1, rollback 1, begin 2, rollback 2"},
+		"a commit that is carried out":  {kind: requestCommit, answer: (*ledger).answer, want: "commit 1, begin 2, rollback 2"},
+		"a rollback without room":       {kind: requestRollback, answer: refused(noRoom), want: "rollback 1, begin 2, rollback 2"},
+		"a rollback that fails":         {kind: requestRollback, answer: refused(failure), want: "rollback 1, begin 2, rollback 2"},
+		"a rollback that fails at once": {kind: requestRollback, answer: refused(failure), code: failure, want: "rollback 1, begin 2, rollback 2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// A rollback has two seconds in any case.
+			t.Parallel()
+			d := newDatabase("name")
+			l := playTransactions(d)
+			reached := make(chan struct{}, 1)
+			var waiting *asked
+			prior := test.prior
+			d.answer = func(a *asked) error {
+				if prior && a.kind == requestBegin {
+					prior = false
+					l.mu.Lock()
+					l.last, l.open = 1, 1
+					l.occupied = func() { l.open = 0 }
+					l.mu.Unlock()
+					return a.Refuse(a.id, failure)
+				}
+				switch {
+				case a.kind == test.kind && waiting == nil:
+					waiting = a
+					reached <- struct{}{}
+					if test.code != "" {
+						return test.answer(l, a)
+					}
+					return nil
+				case a.kind == requestExecute:
+					// The word that the late answer can go.
+					return errors.Join(test.answer(l, waiting), a.reply(batch(m(1, []any{}))))
+				}
+				return l.answer(a)
+			}
+			client, _ := start(t, d)
+			if test.prior {
+				_, err := client.Begin(patient(t), "app")
+				wantError(t, name, err, failure, shamir.NotApplied)
+			}
+			var tx *shamir.Tx
+			if test.kind != requestBegin {
+				tx = mustBegin(t, client)
+			}
+			ctx, cancel := context.WithCancel(patient(t))
+			defer cancel()
+			ended := make(chan error, 1)
+			go func() {
+				var err error
+				switch test.kind {
+				case requestBegin:
+					_, err = client.Begin(ctx, "app")
+				case requestCommit:
+					_, err = tx.Commit(ctx)
+				case requestRollback:
+					err = tx.Rollback(ctx)
+				}
+				ended <- err
+			}()
+			peer.Soon(t, "the request at the server", reached)
+			code, outcome := test.code, shamir.NotApplied
+			if test.kind == requestCommit {
+				outcome = shamir.OutcomeUnknown
+			}
+			if code == "" {
+				code = shamir.ErrCanceled
+				cancel()
+			}
+			wantError(t, name, peer.Soon(t, "the end of the call", ended), code, outcome)
+			before := len(d.seen())
+			if test.code == "" {
+				if _, err := client.Execute(patient(t), "app", inBatch["read"]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := mustBegin(t, client).Rollback(patient(t)); err != nil {
+				t.Error(err)
+			}
+			seen := slices.DeleteFunc(d.seen()[before:], func(event string) bool { return event == "read main" })
+			if got := strings.Join(seen, ", "); got != test.want {
+				t.Errorf("the server saw %q, want %q", got, test.want)
+			}
+		})
+	}
 }
