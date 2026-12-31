@@ -4,6 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +101,102 @@ func TestCursorsThatNobodyEnds(t *testing.T) {
 	}
 }
 
+func TestEverySessionFaultMapsToAPublicCode(t *testing.T) {
+	writes := outcome.Of(parse(t, `{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {"a": {"call": "f", "params": []}}}}`))
+	// Every code of the session layer stands in the table, and the guide tells of what it becomes.
+	unseen := constantsOf(t, "internal/session/fault/fault.go", "Code")
+	names := constantsOf(t, "errors.go", "Err")
+	guide, err := os.ReadFile("docs/program/errors.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name  string
+		kind  fault.Kind
+		code  string
+		want  Code
+		retry bool
+		late  bool
+	}{
+		{"input", fault.Local, fault.CodeInput, ErrInvalid, false, false},
+		{"account", fault.Local, fault.CodeAccount, ErrInvalidUsername, false, false},
+		{"password", fault.Local, fault.CodePassword, ErrInvalidPassword, false, false},
+		{"environment", fault.Local, fault.CodeEnvironment, ErrEnvironment, false, false},
+		{"signer", fault.Local, fault.CodeSigner, ErrSigner, false, false},
+		{"canceled", fault.Local, fault.CodeCanceled, ErrCanceled, false, false},
+		{"wrong state", fault.Local, fault.CodeWrongState, ErrInvalid, false, false},
+		{"wrong state in protocol", fault.Protocol, fault.CodeWrongState, ErrProtocol, false, false},
+		{"closed connection", fault.Transport, fault.CodeClosed, ErrConnection, true, false},
+		{"ended connection", fault.Transport, fault.CodeEnded, ErrConnection, true, false},
+		{"I/O", fault.Transport, fault.CodeIO, ErrConnection, true, false},
+		{"truncated frame", fault.Protocol, fault.CodeTruncated, ErrProtocol, false, false},
+		{"truncated transport frame", fault.Transport, fault.CodeTruncated, ErrConnection, true, false},
+		{"large local frame", fault.Local, fault.CodeTooLarge, ErrFrameTooLarge, false, false},
+		{"large protocol frame", fault.Protocol, fault.CodeTooLarge, ErrProtocol, false, false},
+		{"layout", fault.Protocol, fault.CodeLayout, ErrProtocol, false, false},
+		{"KDF", fault.Protocol, fault.CodeKDF, ErrProtocol, false, false},
+		{"wrong clock", fault.Protocol, fault.CodeExpired, ErrChallengeExpired, false, false},
+		{"late proof", fault.Protocol, fault.CodeExpired, ErrChallengeExpired, true, true},
+		{"session mismatch", fault.Protocol, fault.CodeMismatch, ErrProtocol, false, false},
+		{"query version", fault.Protocol, fault.CodeQueryVersion, ErrQueryVersionIncompatible, false, false},
+		{"sequence", fault.Local, fault.CodeSequence, ErrProtocol, false, false},
+		{"login refused", fault.Refused, fault.CodeLoginRefused, ErrLoginRefused, false, false},
+		{"primary login", fault.Refused, fault.CodePrimaryLogin, ErrPrimaryLoginRequired, true, false},
+		{"reconnect refused", fault.Refused, fault.CodeReconnect, ErrReconnectRefused, true, false},
+		{"reconnect in progress", fault.Local, fault.CodeReconnectBusy, ErrReconnectRefused, true, false},
+		{"pin mismatch", fault.Identity, fault.CodePinMismatch, ErrPinMismatch, false, false},
+		{"identity signature", fault.Identity, fault.CodeSignature, ErrIdentitySignature, false, false},
+		{"server authentication", fault.Identity, fault.CodeServerProof, ErrServerAuthentication, false, false},
+		{"unknown server", fault.Identity, fault.CodeUnknownServer, ErrUnknownServer, false, false},
+		{"pin store changed", fault.Identity, fault.CodePinStoreChange, ErrPinChanged, false, false},
+	} {
+		cause := errors.New("underlying cause")
+		sessionFault := fault.Wrap(test.kind, test.code, "test", "fault detail", cause)
+		sessionFault.Late = test.late
+		got := failed(sessionFault, writes, NotApplied)
+		if got.Code != test.want || !errors.Is(got, test.want) || got.Retryable != test.retry ||
+			!errors.Is(got, sessionFault) || !errors.Is(got, cause) {
+			t.Errorf("%s (%s, %s): got %+v", test.name, test.kind, test.code, got)
+		}
+		delete(unseen, test.code)
+		if name := names[string(test.want)]; !strings.Contains(string(guide), "`"+name+"`") {
+			t.Errorf("%s: docs/program/errors.md does not name %q", test.name, name)
+		}
+	}
+	if len(unseen) != 0 {
+		t.Errorf("codes of the session layer without a row: %v", unseen)
+	}
+}
+
+// constantsOf gives the names of the string constants of a file that begin with prefix, by their values.
+func constantsOf(t *testing.T, path, prefix string) map[string]string {
+	t.Helper()
+	file, err := parser.ParseFile(token.NewFileSet(), path, nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]string{}
+	ast.Inspect(file, func(node ast.Node) bool {
+		spec, ok := node.(*ast.ValueSpec)
+		if !ok {
+			return true
+		}
+		for i, name := range spec.Names {
+			if i < len(spec.Values) && strings.HasPrefix(name.Name, prefix) {
+				if literal, ok := spec.Values[i].(*ast.BasicLit); ok {
+					value, err := strconv.Unquote(literal.Value)
+					if err != nil {
+						t.Fatal(err)
+					}
+					found[value] = name.Name
+				}
+			}
+		}
+		return true
+	})
+	return found
+}
+
 // Every error has a code and says something, wherever it comes from.
 func TestErrorsOfTheLayersBelow(t *testing.T) {
 	writes := outcome.Of(parse(t, `{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": {"a": {"call": "f", "params": []}}}}`))
@@ -130,6 +231,45 @@ func TestErrorsOfTheLayersBelow(t *testing.T) {
 		}
 	}
 
+	for _, test := range []struct {
+		name   string
+		stage  link.Stage
+		code   Code
+		again  bool
+		detail string
+	}{
+		{"silent close", link.StageSilent, ErrLoginSilent, true, "authority can be wrong, or the account locked"},
+		{"accepted admission ended", link.StageAccepted, ErrLoginFull, true, "server shutdown after acceptance"},
+		{"answered before proof", link.StageAnswered, ErrLoginRefused, false, "no proof was judged"},
+		{"rejected password proof", link.StageProof, ErrLoginRefused, false, "wrong account or password"},
+	} {
+		refused := &link.OpenError{Stage: test.stage, Err: fault.New(fault.Refused, fault.CodeLoginRefused, "login", test.detail)}
+		got := failed(refused, outcome.Effects{}, NotApplied)
+		if got.Code != test.code || got.Retryable != test.again || got.Outcome != NotApplied ||
+			!strings.Contains(got.Message, test.detail) || !errors.Is(got, refused.Err) {
+			t.Errorf("%s: got %+v", test.name, got)
+		}
+	}
+
+	keyFull := &link.OpenError{Stage: link.StageProof, Err: fault.New(fault.Refused, fault.CodeLoginRefused, "key grant", "too many sessions")}
+	if got := failed(keyFull, outcome.Effects{}, NotApplied); got.Code != ErrLoginRefused || got.Retryable || !strings.Contains(got.Message, "too many sessions") {
+		t.Errorf("a key proof refused for capacity: got %+v", got)
+	}
+
+	// Identity pins are exposed only for keys whose identity proof succeeded.
+	unproved := failed(fault.New(fault.Identity, fault.CodeSignature, "challenge", "bad signature"), outcome.Effects{}, NotApplied)
+	provedCause := &fault.Error{Kind: fault.Identity, Code: fault.CodePinMismatch, Server: &fault.Server{PresentedPin: [32]byte{1}}}
+	proved := failed(provedCause, outcome.Effects{}, NotApplied)
+	wantPin := Pin{1}
+	if unproved.ServerPin != nil || proved.ServerPin == nil || *proved.ServerPin != wantPin {
+		t.Errorf("pin proof boundary: unproved=%v proved=%v", unproved.ServerPin, proved.ServerPin)
+	}
+
+	expired := failed(fault.New(fault.Protocol, fault.CodeExpired, "challenge", "challenge clock detail"), outcome.Effects{}, NotApplied)
+	if expired.Code != ErrChallengeExpired || expired.Retryable || !strings.Contains(expired.Message, "challenge clock detail") {
+		t.Errorf("expired challenge maps to %+v", expired)
+	}
+
 	// The same behind a refusal for the number of requests, whatever has ended the waiting.
 	for _, test := range []struct {
 		err   error
@@ -144,6 +284,16 @@ func TestErrorsOfTheLayersBelow(t *testing.T) {
 		if got.Code != test.code || got.Outcome != NotApplied || got.Retryable != test.again || got.Fault != nil ||
 			!errors.Is(got, ErrRateLimited) || !errors.Is(got, test.code) || !errors.Is(got, test.err) || !strings.Contains(got.Message, "(rate_limited)") {
 			t.Errorf("%s while the server has no room: got %+v", test.code, got)
+		}
+	}
+}
+
+func TestCanceledNameFailurePreservesOutcome(t *testing.T) {
+	writes := outcome.Of(parse(t, `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"create_repo":"new"}}}}`))
+	for _, left := range []Outcome{NotApplied, Applied, OutcomeUnknown} {
+		failure := failed(&dictionary.Error{Repo: "main", Names: []string{"field"}, Err: context.Canceled}, writes, left)
+		if failure.Code != ErrCanceled || failure.Outcome != left {
+			t.Errorf("canceled name failure with %s left: %+v", left, failure)
 		}
 	}
 }

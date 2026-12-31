@@ -52,8 +52,10 @@ The address says how the server is reached:
 | `shamir+tcp://db.example.com:7331` | TCP with TLS 1.3 |
 | `shamir+ws://db.example.com:7332` | WebSocket with TLS 1.3 |
 | `shamir+quic://db.example.com:7331` | QUIC, over a port of UDP; needs `quic.Transport()` |
-| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, on loopback only |
+| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, only on literal loopback IP addresses |
 | `/run/shamir.sock`, `\\.\pipe\shamir` | a Unix socket, or a named pipe on Windows |
+
+`plain=1` has no encryption: a live relay can read or change traffic. On a shared host, use TLS or a local socket in a directory only the server's user can write.
 
 QUIC is the module `github.com/shamir-db/shamir-db-go/quic`: a program without it downloads and
 builds no QUIC library. The address has its scheme, and the client its option:

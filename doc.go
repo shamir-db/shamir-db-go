@@ -83,15 +83,20 @@
 //
 // # Servers and pins
 //
-// A login proves that the server has the key whose SHA-256 is its pin, on this very
-// connection, so no certificate is needed for that. The pin comes from the administrator, in
-// the address or by WithPin, and WithPinFile beside it keeps it for the next start; or
-// TrustNewServer takes that of the first connection and saves it in the file.
+// A login proves that the server has the key whose SHA-256 is its pin; with TLS, the proof is
+// bound to that TLS connection. A certificate is not needed to authenticate the key. A pin
+// authenticates the server but does not encrypt plain=1: a live relay can read or change traffic.
+// On a shared host use TLS, or a local socket in a directory only the server's user can write.
+// The pin comes from the administrator, in the address or by WithPin, and WithPinFile beside it
+// keeps it for the next start; or TrustNewServer takes that of the first connection and saves it
+// in the file.
 //
 // # Ways to a server
 //
-// The address chooses TCP with TLS, WebSocket, a local socket, or TCP without TLS on loopback,
-// see Open. QUIC is the module github.com/shamir-db/shamir-db-go/quic, whose option
+// The address chooses TCP with TLS, WebSocket, a local socket, or TCP without TLS on literal
+// loopback IP addresses. Plain loopback has no encryption, so a live relay can read or change
+// traffic. On a shared host use TLS, or a local socket in a directory only the server's user can
+// write; see Open. QUIC is the module github.com/shamir-db/shamir-db-go/quic, whose option
 // quic.Transport() makes addresses of the form shamir+quic:// work.
 //
 // # Field names

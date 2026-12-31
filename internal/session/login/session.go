@@ -49,11 +49,12 @@ type Session struct {
 	life   *life
 	digest [32]byte
 
-	mu       sync.Mutex
-	grant    frame.Grant
-	holder   credential.Holder
-	sequence uint64
-	broken   bool
+	mu         sync.Mutex
+	identityMu sync.RWMutex
+	grant      frame.Grant
+	holder     credential.Holder
+	sequence   uint64
+	broken     bool
 }
 
 // newSession takes the secrets of grant and holder; life gets copies of its own.
@@ -155,8 +156,8 @@ func (s *Session) KDFUpgrade() bool { return s.facts.upgrade }
 // Identity returns a copy of the session's identity, the key material of the
 // tags on destructive operations. It is empty after Wipe.
 func (s *Session) Identity() crypto.Secret {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.identityMu.RLock()
+	defer s.identityMu.RUnlock()
 	return s.grant.Identity.Clone()
 }
 
@@ -188,7 +189,9 @@ func (s *Session) Wipe() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.grant.Handle.Wipe()
+	s.identityMu.Lock()
 	s.grant.Identity.Wipe()
+	s.identityMu.Unlock()
 	s.grant.GenerationNonce.Wipe()
 	s.grant.ConnectionNonce.Wipe()
 	s.holder.Wipe()

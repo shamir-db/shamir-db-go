@@ -37,11 +37,12 @@ func Example() {
 	}
 	defer client.Close(context.Background())
 
-	// Everything or nothing: two users and a note about them, in one batch.
+	// The email index is unique. Keep this key if a lost answer makes the batch uncertain.
+	key := value.NewRecordID().String()
 	results, err := client.Execute(ctx, "app", query.NewBatch().Transactional().
 		Add("users", query.Insert("users",
-			map[string]any{"name": "Ada", "age": 37},
-			map[string]any{"name": "Kim", "age": 12},
+			map[string]any{"name": "Ada", "age": 37, "email": "request-" + key + "@example.com"},
+			map[string]any{"name": "Kim", "age": 12, "email": "kim-" + key + "@example.com"},
 		)).
 		Add("note", query.Insert("notes", map[string]any{"text": "two users"}), query.NoResult()))
 	var failure *shamir.Error
@@ -50,7 +51,7 @@ func Example() {
 	case errors.Is(err, shamir.ErrUniqueViolation):
 		log.Fatal("one of them is there already")
 	case errors.As(err, &failure) && failure.Outcome == shamir.OutcomeUnknown:
-		log.Fatal("read the table before anything is written again: ", failure)
+		log.Fatal("retry only with the same key protected by the unique email index: ", key, ": ", failure)
 	default:
 		log.Fatal(err)
 	}

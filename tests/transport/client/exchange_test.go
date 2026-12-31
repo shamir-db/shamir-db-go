@@ -342,10 +342,10 @@ func TestEachRequestIsRefusedOnce(t *testing.T) {
 	}
 }
 
-// A server that counts as the real one does, only faster: so many requests at once, and as many
-// more as time goes by.
+// A server that counts as the real one does, with refusals in place of the time that makes room:
+// so many requests at once, and some more after each one refused.
 func TestMoreRequestsThanTheServerTakes(t *testing.T) {
-	const burst, perSecond, callers, each = 100, 1000, 40, 10
+	const burst, more, callers, each = 100, 10, 40, 10
 	var taken, refused atomic.Int32
 	d := newDatabase("name")
 	d.answer = func(a *asked) error {
@@ -353,13 +353,12 @@ func TestMoreRequestsThanTheServerTakes(t *testing.T) {
 		return a.reply(batch(m(1, []any{})))
 	}
 	// Only the goroutine of the one connection counts.
-	room, last := float64(burst), time.Now()
+	room := burst
 	server, addr := serve(t, d, func(s *peer.Server) {
 		s.Full = func(peer.Request) bool {
-			now := time.Now()
-			room, last = min(burst, room+now.Sub(last).Seconds()*perSecond), now
-			if room < 1 {
+			if room == 0 {
 				refused.Add(1)
+				room = more
 				return true
 			}
 			room--
@@ -386,8 +385,8 @@ func TestMoreRequestsThanTheServerTakes(t *testing.T) {
 	if got := taken.Load(); got != callers*each {
 		t.Errorf("%d requests were carried out, want %d", got, callers*each)
 	}
-	if refused.Load() == 0 {
-		t.Log("the machine is too slow to send more than the server takes")
+	if got := refused.Load(); got < (callers*each-burst)/more {
+		t.Errorf("only %d requests were refused; the test did not exercise a full server", got)
 	}
 }
 

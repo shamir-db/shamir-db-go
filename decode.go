@@ -28,42 +28,70 @@ type content struct {
 	isRows         bool
 	value          any
 	temporalFields bool
+	outcome        Outcome
 }
 
 func (r *Result) content() (content, error) {
+	if r == nil {
+		return content{outcome: OutcomeUnknown}, errors.New("there is no result: no operation has this alias, or its result was left out")
+	}
+	c := content{outcome: r.decodeOutcome()}
 	switch {
-	case r == nil:
-		return content{}, errors.New("there is no result: no operation has this alias, or its result was left out")
 	case len(r.Corrupt) > 0:
-		return content{}, fmt.Errorf("the server could not read %d records and has left them out: "+
+		return c, fmt.Errorf("the server could not read %d records and has left them out: "+
 			"Result.Corrupt names them, and each of the Rows beside them can be decoded", len(r.Corrupt))
 	case r.Results != nil:
-		return content{}, errors.New("the operation is a batch: decode those of its Results")
+		return c, errors.New("the operation is a batch: decode those of its Results")
 	case r.Turns != nil:
-		return content{}, errors.New("the operation is a loop: decode the results of its Turns")
+		return c, errors.New("the operation is a loop: decode the results of its Turns")
 	case r.Receipt != nil:
-		return content{value: r.Receipt, temporalFields: true}, nil
+		c.value, c.temporalFields = r.Receipt, true
+		return c, nil
 	case r.Skipped && len(r.Rows) == 0:
-		return content{}, errors.New("the operation was skipped")
+		return c, errors.New("the operation was skipped")
 	case r.returned || len(r.Rows) == 0 && r.Value != nil:
-		return content{value: r.Value}, nil
+		c.value = r.Value
+		return c, nil
 	}
-	return content{rows: r.Rows, isRows: true}, nil
+	c.rows, c.isRows = r.Rows, true
+	return c, nil
 }
 
 func (r *Reply) content() (content, error) {
 	switch {
 	case r == nil:
-		return content{}, errors.New("there is no reply")
+		return content{outcome: OutcomeUnknown}, errors.New("there is no reply")
 	case r.Results != nil:
-		return content{}, errors.New("a batch has a result for each operation: decode those")
+		return content{outcome: Applied}, errors.New("a batch has a result for each operation: decode those")
 	case r.Page != nil:
 		return r.Page.content()
 	}
-	return content{value: r.Members, temporalFields: true}, nil
+	return content{value: r.Members, temporalFields: true, outcome: Applied}, nil
 }
 
-func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows: true}, nil }
+func (r Row) content() (content, error) {
+	if r.txOutcome == nil {
+		return content{rows: []Row{r}, isRows: true, outcome: Applied}, nil
+	}
+	return content{rows: []Row{r}, isRows: true, outcome: r.txOutcome.load()}, nil
+}
+
+func (r *Result) decodeOutcome() Outcome {
+	if !r.inTx {
+		return Applied
+	}
+	live := OutcomeUnknown
+	if r.txOutcome != nil {
+		live = r.txOutcome.load()
+	}
+	if r.effects.Administers() {
+		if r.effects.Writes() && live != Applied {
+			return OutcomeUnknown
+		}
+		return Applied
+	}
+	return live
+}
 
 // Decode makes a Go value of a result:
 //
@@ -75,6 +103,11 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 //
 //	adults, err := shamir.Decode[[]User](results.Get("adults"))
 //	ada, err := shamir.Decode[User](results.Get("ada"))
+//
+// A slice takes all rows; anything else needs exactly one, and none is ErrNotFound. A result
+// with records that the server could not read is refused, see Result.Corrupt. A
+// receipt of an administrative operation and the value of a function are decoded in the same
+// way: Decode[receipt.Table], Decode[int64].
 //
 // Receipt fields are decoded in their protocol units: Unix nanoseconds for nanosecond timestamp
 // fields, Unix milliseconds for completed_at and completed_at_restart, and Unix microseconds for
@@ -97,18 +130,26 @@ func (r Row) content() (content, error) { return content{rows: []Row{r}, isRows:
 // are converted from their wire units to time.Time or time.Duration; opaque payloads such as
 // record values, schema defaults and audit details keep their ordinary value-decoding rules.
 //
-// Every error is an *Error. Its place leads to the value, and no error shows one. Its outcome
-// is Applied: the request itself has run.
+// Every error is an *Error. Its place leads to the value, and no error shows one. An ordinary
+// result's outcome is Applied outside a transaction and reflects the transaction state within
+// one. Administrative operations take effect immediately. Only a composite result that mixes
+// administrative operations and ordinary writes has OutcomeUnknown until the transaction is
+// known to have committed, and so has every ordinary result of a transaction that Client.Do has
+// sent, which nobody follows. Else individual ordinary results continue to reflect the transaction
+// state. A nil Answer or missing result has OutcomeUnknown.
 func Decode[T any](from Answer) (T, error) {
 	var out T
+	c := content{outcome: Applied}
 	fail := func(code Code, place string, err error) (T, error) {
 		var none T
-		return none, &Error{Code: code, Message: err.Error(), Place: place, Outcome: Applied, Err: err}
+		return none, &Error{Code: code, Message: err.Error(), Place: place, Outcome: c.outcome, Err: err}
 	}
 	if from == nil {
+		c.outcome = OutcomeUnknown
 		return fail(ErrDecode, "", errors.New("there is nothing to decode"))
 	}
-	c, err := from.content()
+	var err error
+	c, err = from.content()
 	if err != nil {
 		return fail(ErrDecode, "", err)
 	}

@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
@@ -84,8 +86,13 @@ type Trust struct {
 	Pins identity.Store
 	// Server is the name in Pins; the authority of the endpoint when empty.
 	Server string
-	// First is the expected pin while Pins has none. The login that proves it saves it there.
+	// First is the pin the program demands. While no login has proved one, it is the expected pin;
+	// the one that proves it saves it in Pins.
 	First *identity.Pin
+	// Proved keeps the pin that the last login of a client has proved, for all its links. It
+	// is then the expected one in the place of First, and a lost entry of Pins is written again.
+	// Without it Pins alone is remembered.
+	Proved *atomic.Pointer[identity.Pin]
 	// AcceptNew takes whatever server answers while Pins has none, and saves its pin.
 	AcceptNew bool
 	// AcceptRotation follows a change of the key that the old key signed, and
@@ -226,10 +233,14 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 	if with == nil {
 		return nil, &OpenError{Stage: StageOpen, Err: fault.New(fault.Local, fault.CodeInput, "open", "credentials are missing")}
 	}
-	known, err := c.Trust.Pins.Pin(ctx, c.Trust.Server)
+	stored, err := c.Trust.Pins.Pin(ctx, c.Trust.Server)
 	if err != nil {
 		// Not the same as an unknown server: nobody is trusted now.
 		return nil, &OpenError{Stage: StageOpen, Err: storeFailed("the pin of the server can not be read", err)}
+	}
+	expected, demanded, err := c.Trust.expect(stored)
+	if err != nil {
+		return nil, &OpenError{Stage: StageOpen, Err: err}
 	}
 	derived := func() {}
 	if with.derives() {
@@ -242,7 +253,7 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 			return nil, &OpenError{Stage: StageOpen, Err: canceled(ctx.Err())}
 		}
 	}
-	trust := identity.Trust{Pin: cmp.Or(known, c.Trust.First), AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
+	trust := identity.Trust{Pin: expected, AcceptNew: c.Trust.AcceptNew, AcceptRotation: c.Trust.AcceptRotation}
 	way := exchange{derived: derived}
 	if with.derives() {
 		way.answer = c.AnswerTimeout
@@ -255,16 +266,58 @@ func Open(ctx context.Context, c Config, with Credentials) (*Link, error) {
 		return nil, failed
 	}
 	l := start(c, ch, session, false)
-	if pin := session.Pin(); known == nil || !known.Equal(pin) {
-		if err := c.Trust.Pins.Save(ctx, c.Trust.Server, known, pin); err != nil {
-			// The session would keep one of the 16 places of the account.
-			soon, cancel := context.WithTimeout(context.Background(), c.Farewell)
-			defer cancel()
-			_ = l.LogOut(soon)
-			return nil, &OpenError{Stage: StageAccepted, Err: storeFailed("the pin of the server can not be saved", err)}
-		}
+	if err := c.remember(ctx, stored, demanded, session.Pin()); err != nil {
+		// The session would keep one of the 16 places of the account.
+		soon, cancel := context.WithTimeout(context.Background(), c.Farewell)
+		defer cancel()
+		_ = l.LogOut(soon)
+		return nil, &OpenError{Stage: StageAccepted, Err: err}
 	}
 	return l, nil
+}
+
+// expect keeps apart the pin that is expected and the one the store has. demanded, if set, is
+// the pin the server has to show beside that.
+func (t Trust) expect(stored *identity.Pin) (expected, demanded *identity.Pin, err error) {
+	var proved *identity.Pin
+	if t.Proved != nil {
+		proved = t.Proved.Load()
+	}
+	held := cmp.Or(proved, t.First)
+	switch {
+	case held == nil:
+		return stored, nil, nil
+	case stored == nil || stored.Equal(*held):
+		return held, nil, nil
+	case t.First == nil:
+		// The store decides, and somebody has written there.
+		return stored, nil, nil
+	case t.AcceptRotation:
+		// Only a change that the held key has signed leads there.
+		return held, stored, nil
+	}
+	return nil, nil, fault.New(fault.Identity, fault.CodePinMismatch, "pin", fmt.Sprintf(
+		"the store has the pin %s of the server %s, and the program expects %s: when the server has changed its key, leave out the older one",
+		stored, t.Server, held))
+}
+
+// remember saves the proved pin where the store has none or another one.
+func (c Config) remember(ctx context.Context, stored, demanded *identity.Pin, pin identity.Pin) error {
+	if demanded != nil && !demanded.Equal(pin) {
+		err := fault.New(fault.Identity, fault.CodePinMismatch, "pin", fmt.Sprintf(
+			"the server has not the pin %s that the store has for it", demanded))
+		err.Server = &fault.Server{PresentedPin: pin}
+		return err
+	}
+	if stored == nil || !stored.Equal(pin) {
+		if err := c.Trust.Pins.Save(ctx, c.Trust.Server, stored, pin); err != nil {
+			return storeFailed("the pin of the server can not be saved", err)
+		}
+	}
+	if c.Trust.Proved != nil {
+		c.Trust.Proved.Store(&pin)
+	}
+	return nil
 }
 
 // Resume continues the session of state on a new connection. The old one is
@@ -323,6 +376,10 @@ func (x exchange) run(ctx, within context.Context, ch channel.Channel, h *login.
 		if out != nil {
 			if stage == StageAnswered {
 				// Before the write: also one that fails may have arrived.
+				if err = h.BeforeProof(); err != nil {
+					clear(out)
+					return nil, StageAnswered, err
+				}
 				stage = StageProof
 				if x.answer > 0 {
 					var cancel context.CancelFunc

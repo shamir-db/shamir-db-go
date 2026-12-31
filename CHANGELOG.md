@@ -15,3 +15,6 @@
 - Schema round-trip guidance preserves nullable and default-presence information and notes that the shown example is not a complete schema clone.
 - Typed index status, capped settings, and checked API declarations.
 - Guide code blocks and outputs are checked by `TestPages`; inline code names are checked by `TestNames`.
+- The outcome of an error follows the transaction it came from, also after its end: `Applied` and `NotApplied` only where that is proven, `OutcomeUnknown` everywhere else. After an administrative operation, which takes effect at once, `Client.Transact` never runs its function again.
+- `ErrLoginSilent` and `ErrLoginFull` tell a login that nobody has judged, or that found no place, from a refused one; a proof that would come too late is not sent.
+- A client remembers the server key it has proved. A store that another client or an administrator has brought up to date is followed; with `WithPin` only over a change that the pinned key has signed, and only with `TrustRotation`. Without TLS only literal loopback addresses are taken.

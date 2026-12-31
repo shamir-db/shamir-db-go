@@ -61,11 +61,12 @@ type Handshake struct {
 	wipe    func()
 	session *Session
 
-	mu       sync.Mutex
-	running  bool
-	over     bool
-	aborted  bool
-	accepted bool
+	mu         sync.Mutex
+	running    bool
+	over       bool
+	aborted    bool
+	accepted   bool
+	proofCheck func() error
 }
 
 // Start returns the first frame.
@@ -93,6 +94,31 @@ func (h *Handshake) Next(ctx context.Context, in []byte) ([]byte, error) {
 		return h.leave(nil, fault.New(fault.Protocol, fault.CodeWrongState, "", "no frame of the server is due"))
 	}
 	return h.leave(next(ctx, in))
+}
+
+// BeforeProof is checked while the exchange is claimed, before proof construction
+// returns to the transport for writing.
+func (h *Handshake) BeforeProof() error {
+	if err := h.enter(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	check := h.proofCheck
+	h.mu.Unlock()
+	if check != nil {
+		if err := check(); err != nil {
+			_, err = h.leave(nil, err)
+			return err
+		}
+	}
+	_, err := h.leave(nil, nil)
+	return err
+}
+
+func (h *Handshake) setProofCheck(check func() error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.proofCheck = check
 }
 
 // Limit is the largest payload the server may send next: give it to
@@ -196,7 +222,7 @@ func (h *Handshake) leave(out []byte, err error) ([]byte, error) {
 // finish needs the mutex.
 func (h *Handshake) finish() {
 	h.over = true
-	h.begin, h.next, h.limit = nil, nil, 0
+	h.begin, h.next, h.limit, h.proofCheck = nil, nil, 0, nil
 	h.wipe()
 }
 
@@ -253,11 +279,40 @@ func (c clock) nowNS() (uint64, error) {
 	return uint64(now.UnixNano()), nil
 }
 
-// expired is the error of a challenge that is too old. The server gives its end by its own
-// clock, a few seconds ahead.
+// The windows of the server for a proof, less slack: it starts to count before the client does.
+const (
+	slack = time.Second
+	// keyWindow is that of a login with a key.
+	keyWindow = 15*time.Second - slack
+)
+
+// passwordWindow is the server's handshake budget for the Argon2id time of the account.
+func passwordWindow(kdfTime uint32) time.Duration {
+	return max(15*time.Second, time.Duration(kdfTime)*5*time.Second) - slack
+}
+
+// stopwatch measures by the monotonic clock, time.Since when nil.
+type stopwatch func(start time.Time) time.Duration
+
+func (s stopwatch) of(start time.Time) time.Duration {
+	if s == nil {
+		return time.Since(start)
+	}
+	return s(start)
+}
+
+// expired: the server's window for the proof is over by the measured time, so another try can
+// come in time.
 func expired(step string) error {
+	err := fault.New(fault.Protocol, fault.CodeExpired, step, "the challenge has expired: the proof was not ready in time")
+	err.Late = true
+	return err
+}
+
+// ahead: by the clock of this computer the challenge is over, although it did not come late.
+func ahead(step string) error {
 	return fault.New(fault.Protocol, fault.CodeExpired, step,
-		"the challenge has expired: it came late, or the clock of this computer is ahead of that of the server")
+		"the challenge has expired by the clock of this computer, which is ahead of that of the server or was set: set it right")
 }
 
 func (c clock) check() error {

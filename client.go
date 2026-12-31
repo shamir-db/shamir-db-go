@@ -60,8 +60,10 @@ type Client struct {
 //
 // and may have the pin of the server: ?pin=... Without a pin from anywhere the server is
 // refused, unless TrustNewServer or ?accept_new_host=1 says otherwise and there is a store
-// for the pin; the error has its pin. QUIC needs the option quic.Transport() of the module
-// github.com/shamir-db/shamir-db-go/quic.
+// for the pin; the error has its pin. plain=1 is only for literal loopback IP addresses. It has
+// no encryption: a live relay can read or change traffic. On a shared host use TLS, or a local
+// socket in a directory only the server's user can write. QUIC needs the option quic.Transport()
+// of the module github.com/shamir-db/shamir-db-go/quic.
 //
 // Every error is an *Error. Close ends the client.
 func Open(ctx context.Context, addr string, credentials Credentials, opts ...Option) (*Client, error) {
@@ -86,7 +88,7 @@ func Open(ctx context.Context, addr string, credentials Credentials, opts ...Opt
 	if account == "" {
 		account = credentials.account
 	}
-	trust, err := o.trust(ctx, target)
+	trust, err := o.trust(target)
 	if err != nil {
 		wipe()
 		return nil, failed(err, outcome.Effects{}, NotApplied)

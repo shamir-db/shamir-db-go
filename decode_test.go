@@ -627,6 +627,7 @@ func TestDecodeSaysWhatDoesNotFit(t *testing.T) {
 		{"no record", decode(rows()), shamir.ErrNotFound, "", "there is no record"},
 		{"two records", decode(rows(nil, nil)), shamir.ErrDecode, "", "there are 2 records"},
 		{"no result", decode((*shamir.Result)(nil)), shamir.ErrDecode, "", "there is no result"},
+		{"absent alias", decode((&shamir.Results{}).Get("missing")), shamir.ErrDecode, "", "there is no result"},
 		{"no reply", decode((*shamir.Reply)(nil)), shamir.ErrDecode, "", "there is no reply"},
 		{"nothing", decode(nil), shamir.ErrDecode, "", "nothing to decode"},
 		{"a batch", decode(&shamir.Reply{Kind: "batch", Results: &shamir.Results{}}), shamir.ErrDecode, "", "a batch has a result for each operation"},
@@ -643,7 +644,11 @@ func TestDecodeSaysWhatDoesNotFit(t *testing.T) {
 			if failure.Place != test.place || !strings.Contains(failure.Message, test.says) {
 				t.Errorf("got %q at %q, want %q at %q", failure.Message, failure.Place, test.says, test.place)
 			}
-			if failure.Outcome != shamir.Applied || failure.Retryable {
+			wantOutcome := shamir.Applied
+			if test.name == "no result" || test.name == "absent alias" || test.name == "no reply" || test.name == "nothing" {
+				wantOutcome = shamir.OutcomeUnknown
+			}
+			if failure.Outcome != wantOutcome || failure.Retryable {
 				t.Errorf("the request itself has run: %+v", failure)
 			}
 			if strings.Contains(test.err.Error(), secret) {

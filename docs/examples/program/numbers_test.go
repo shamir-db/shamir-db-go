@@ -198,16 +198,24 @@ func TestLimitsOfAServer(t *testing.T) {
 					_ = one.Close(ctx)
 				}
 			}()
-			return bounded(n, shamir.ErrLoginRefused, func(n int) error {
+			var admission *shamir.Error
+			if err := bounded(n, shamir.ErrLoginFull, func(n int) error {
 				for len(opened) < n {
 					one, err := shamir.Open(ctx, guide.Address(), shamir.Password("many", password), shamir.WithPin(guide.Pin()))
 					if err != nil {
+						errors.As(err, &admission)
 						return err
 					}
 					opened = append(opened, one)
 				}
 				return nil
-			})
+			}); err != nil {
+				return err
+			}
+			if admission == nil || !admission.Retryable {
+				return fmt.Errorf("session capacity error is not retryable: %v", admission)
+			}
+			return nil
 		},
 		"requests of one session in a second": own(func(ctx context.Context, client *shamir.Client, _ string, n int) error {
 			// The server lets so many through at once, and as many more in each second. The client

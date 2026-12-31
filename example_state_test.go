@@ -16,10 +16,12 @@ import (
 )
 
 // A transfer reads and writes in one transaction. When another one has changed the same
-// accounts, all of it is done again with their new state.
+// accounts, all of it is done again with their new state. The orders table has a unique index on
+// key, made once before the first attempt, so an uncertain replay cannot debit the account twice.
 func ExampleClient_Transact() {
 	ctx := context.Background()
 	var client *shamir.Client // of shamir.Open
+	key := value.NewRecordID().String()
 	type Account struct {
 		Left int `shamir:"left"`
 	}
@@ -33,8 +35,8 @@ func ExampleClient_Transact() {
 			return errors.New("there is not enough left")
 		}
 		_, err = tx.Execute(ctx, query.NewBatch().
-			Add("account", query.Update("accounts", map[string]any{"left": account.Left - 30}, of)).
-			Add("order", query.Insert("orders", map[string]any{"of": "Ada", "sum": 30})))
+			Add("order", query.Insert("orders", map[string]any{"key": key, "of": "Ada", "sum": 30})).
+			Add("account", query.Update("accounts", map[string]any{"left": account.Left - 30}, of)))
 		return err
 	}, shamir.TxIsolation(query.Serializable), shamir.TxRepeats(5))
 	var failure *shamir.Error
@@ -42,7 +44,7 @@ func ExampleClient_Transact() {
 	case err == nil:
 		fmt.Println("in effect since the version", done.CommitVersion)
 	case errors.As(err, &failure) && failure.Outcome == shamir.OutcomeUnknown:
-		log.Fatal("look for the order before anything is written again: ", err)
+		log.Fatal("retry only with the same order key; its unique index prevents a second transfer: ", key, ": ", err)
 	default:
 		log.Fatal(err)
 	}
