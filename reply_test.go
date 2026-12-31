@@ -299,7 +299,7 @@ func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
 	}{
 		{"ordinary outside transaction", decoded.Get("ordinary"), Applied},
 		{"admin outside transaction", decoded.Get("admin"), Applied},
-		{"ordinary transaction", txDecoded.Get("ordinary"), NotApplied},
+		{"ordinary transaction that nobody follows", txDecoded.Get("ordinary"), OutcomeUnknown},
 		{"admin transaction", txDecoded.Get("admin"), Applied},
 	} {
 		t.Run(test.name, func(t *testing.T) {
