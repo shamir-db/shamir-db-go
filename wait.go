@@ -269,7 +269,7 @@ func (c *Client) WaitIndexChange(ctx context.Context, db, repo, table string, id
 		}
 		state, fault := "", map[string]any(nil)
 		if known.Status != nil {
-			state, fault = indexState(known.Status.State)
+			state, fault, _, _ = indexState(known.Status.State)
 		}
 		switch state {
 		case "succeeded", "succeeded_via_crash_recovery":
@@ -344,8 +344,14 @@ func (w *watch) goesOn(ctx context.Context) (bool, error) {
 
 // indexState reads the state of a change of an index: a word, or an object of one word with
 // what belongs to it.
-func indexState(v any) (state string, fault map[string]any) {
+func indexState(v any) (state string, fault map[string]any, completedAt, completedAtRestart *uint64) {
 	switch v := v.(type) {
+	case receipt.DdlOperationState:
+		return v.State, v.Fault, v.CompletedAt, v.CompletedAtRestart
+	case *receipt.DdlOperationState:
+		if v != nil {
+			return v.State, v.Fault, v.CompletedAt, v.CompletedAtRestart
+		}
 	case string:
 		state = v
 	case map[string]any:
@@ -353,9 +359,11 @@ func indexState(v any) (state string, fault map[string]any) {
 			state = name
 			about, _ := inner.(map[string]any)
 			fault, _ = about["fault"].(map[string]any)
+			completedAt = optional(about["completed_at"])
+			completedAtRestart = optional(about["completed_at_restart"])
 		}
 	}
-	return state, fault
+	return state, fault, completedAt, completedAtRestart
 }
 
 // WaitReplica waits until this server, a replica, has a version of a repository of its leader,

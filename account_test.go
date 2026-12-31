@@ -223,7 +223,7 @@ func TestSessionOfTheClient(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 			session := client.Session()
-			if session.Pin != present || session.Change == nil || session.Change.Previous != old || !session.Change.Until.After(time.Now()) {
+			if session.Pin != present || session.Change == nil || session.Change.Previous != old || session.Change.TransitionUntilNS == 0 || session.Change.Until.UnixNano() != int64(session.Change.TransitionUntilNS) {
 				t.Errorf("%s, with the pin %v: the session is %+v", name, pin, session)
 			}
 			if err := client.Close(patient(t)); err != nil {

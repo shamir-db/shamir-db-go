@@ -84,20 +84,23 @@ var receivers = map[string]receiver{
 
 // rootReceivers are found by the kind of the reply.
 var rootReceivers = map[string]receiver{
-	"activity_page":    into[receipt.Activities](),
-	"shape_stats_page": into[receipt.Shapes](),
-	"cancel_outcome":   into[receipt.Cancelled](),
-	"status":           into[receipt.Status](),
-	"ddl_op_status":    into[receipt.IndexWork](),
-	"user_created":     into[receipt.UserCreated](),
-	"superuser_set":    into[receipt.Privilege](),
-	"replicator_set":   into[receipt.Privilege](),
-	"sessions_ended":   into[receipt.SessionsEnded](),
-	"auth_keys_listed": into[receipt.AuthKeys](),
-	"auth_key_added":   into[receipt.AuthKeyAdded](),
-	"read_log":         into[receipt.Log](),
-	"read_audit":       into[receipt.Audit](),
-	"server_metrics":   into[receipt.Metrics](),
+	"activity_page":                 into[receipt.Activities](),
+	"shape_stats_page":              into[receipt.Shapes](),
+	"cancel_outcome":                into[receipt.Cancelled](),
+	"status":                        into[receipt.Status](),
+	"ddl_op_status":                 into[receipt.IndexWork](),
+	"user_created":                  into[receipt.UserCreated](),
+	"superuser_set":                 into[receipt.Privilege](),
+	"replicator_set":                into[receipt.Privilege](),
+	"sessions_ended":                into[receipt.SessionsEnded](),
+	"auth_keys_listed":              into[receipt.AuthKeys](),
+	"auth_key_added":                into[receipt.AuthKeyAdded](),
+	"auth_key_enrollment_challenge": into[receipt.AuthKeyEnrollmentChallenge](),
+	"auth_key_revoked":              into[receipt.AuthKeyRevoked](),
+	"repl":                          into[receipt.ReplResponse](),
+	"read_log":                      into[receipt.Log](),
+	"read_audit":                    into[receipt.Audit](),
+	"server_metrics":                into[receipt.Metrics](),
 }
 
 // data are operations whose records are rows.
@@ -113,6 +116,75 @@ func receiverOf(op named.Operation) (receiver, bool) {
 	}
 	found, known := receivers[name]
 	return found, known
+}
+
+// Replication replies use a tagged nested wire enum. The shared named corpus currently has
+// only ReplResponse::Error, so these encoded fixtures exercise the real Hello and Pull layouts.
+func TestReplicationReceiptsDecodeWireFixtures(t *testing.T) {
+	vectors := readCorpus(t)
+	requestPlan := func(name string) *naming.Plan {
+		t.Helper()
+		at := slices.IndexFunc(vectors.Vectors, func(r row) bool { return r.Kind == "request" && r.Name == name })
+		if at < 0 {
+			t.Fatalf("no %q request fixture", name)
+		}
+		return plan(t, string(vectors.Vectors[at].Named))
+	}
+	decodeReply := func(p *naming.Plan, wire any) *shamir.Reply {
+		t.Helper()
+		opened, err := p.Open(encode(t, wire))
+		if err != nil {
+			t.Fatal(err)
+		}
+		decoded, err := opened.Named(known, naming.Values, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &shamir.Reply{Kind: decoded.Kind, Members: decoded.Members}
+	}
+
+	lineage := []byte{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	tableIncarnation := []byte{15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0}
+	lineageWire := list(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+	tableIncarnationWire := list(15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0)
+	publication := m(0, "news", 1, list(m(0, "app", 1, "main", 2, "users")))
+	helloWire := m(19, m(0, m(0, 11, 1, list(m(
+		0, "app", 1, "main", 2, 42, 3, 3, 4, lineageWire, 5, 7,
+		8, "schema-main", 9, 10, 10, list(publication), 11, list(m(0, "users", 1, tableIncarnationWire)),
+	)))))
+	hello, err := shamir.Decode[receipt.ReplHello](decodeReply(requestPlan("repl hello"), helloWire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hello.Variant != "hello" || hello.LeaderEpoch != 11 || len(hello.Repos) != 1 {
+		t.Fatalf("hello envelope: %#v", hello)
+	}
+	repo := hello.Repos[0]
+	if repo.Database != "app" || repo.Repo != "main" || repo.CurrentVersion != 42 || repo.JournalFloor != 3 ||
+		!slices.Equal(repo.RepoLineageID, lineage) || repo.HistoryEpoch == nil || *repo.HistoryEpoch != 7 ||
+		repo.SchemaDigest != "schema-main" || repo.SettledVersion == nil || *repo.SettledVersion != 10 ||
+		len(repo.Publications) != 1 || repo.Publications[0].Name != "news" || len(repo.Publications[0].Scopes) != 1 ||
+		repo.Publications[0].Scopes[0] != (receipt.Scope{Database: "app", Repo: "main", Table: "users"}) ||
+		len(repo.Tables) != 1 || repo.Tables[0].Table != "users" ||
+		!slices.Equal(repo.Tables[0].Incarnation, tableIncarnation) {
+		t.Fatalf("hello repository: %#v", repo)
+	}
+
+	events := []byte{0x91, 0x01, 0xc4, 0x02}
+	pullWire := m(19, m(1, m(
+		0, 13, 1, events, 2, 20, 3, 27, 4, lineageWire, 5, 4, 6, 21, 7, 24, 8, "schema-main",
+	)))
+	pull, err := shamir.Decode[receipt.ReplPull](decodeReply(requestPlan("repl pull"), pullWire))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pull.Variant != "pull" || pull.LeaderEpoch != 13 || !slices.Equal(pull.Events, events) ||
+		pull.GapAt == nil || *pull.GapAt != 20 || pull.CurrentVersion != 27 ||
+		!slices.Equal(pull.RepoLineageID, lineage) || pull.HistoryEpoch == nil || *pull.HistoryEpoch != 4 ||
+		pull.GapFirst == nil || *pull.GapFirst != 21 || pull.GapThrough == nil || *pull.GapThrough != 24 ||
+		pull.SchemaDigest != "schema-main" {
+		t.Fatalf("pull: %#v", pull)
+	}
 }
 
 // Every administrative answer of the shared vectors has a type that takes it, and a type

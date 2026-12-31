@@ -312,7 +312,7 @@ func TestEachRequestIsRefusedOnce(t *testing.T) {
 			}
 		}},
 		"a subscription": {func(d *database) {
-			playFeed(d, func(p *stream) error { return p.event(changed(41, uint64(1), "Ada")) }, nil)
+			playFeed(d, func(p *stream) error { return p.event(changed(41, 0, uint64(1), "Ada")) }, nil)
 		}, func(t *testing.T, client *shamir.Client) {
 			s := mustWatch(t, client, watchUsers())
 			wantEvents(t, s, "put users 41 name=Ada")

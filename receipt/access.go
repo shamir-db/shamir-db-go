@@ -86,6 +86,18 @@ type AuthKeys struct {
 	Keys []AuthKey `shamir:"keys"`
 }
 
+// AuthKeyEnrollmentChallenge is the reply to BeginAuthKeyEnrollment.
+type AuthKeyEnrollmentChallenge struct {
+	ChallengeID string `shamir:"challenge_id"`
+	Nonce       []byte `shamir:"nonce"`
+	ExpiresAtNS uint64 `shamir:"expires_at_ns"`
+}
+
+// AuthKeyRevoked is the reply to RevokeAuthKey.
+type AuthKeyRevoked struct {
+	KeyID string `shamir:"kid"`
+}
+
 // AuthKeyAdded is the reply to AddAuthKeyRequest.
 type AuthKeyAdded struct {
 	Key AuthKey `shamir:"key"`

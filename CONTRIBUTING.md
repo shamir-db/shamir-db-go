@@ -272,48 +272,61 @@ clears up an unknown outcome. Everything else is a request for `Client.Do`, or a
 
 | TypeScript | Go |
 |---|---|
-| `connect`, `connectLocal`, `connectWithKey` | `Open` with `Password` or `Key` |
-| `ping`, `setKeepalive` | `Ping`, `Limits.Quiet` |
-| `execute`, `executeWithTouch`, `executeWithReceipts`, `Db.run`, `Db.rows` | `Execute`, `Run`, `Fetch`; the commit is `Result.Transaction` |
-| `Db.query`, `Db.withRepo`, `Db.batch`, `Db.drop*` | packages `query` and `ddl` |
-| `txBegin`, `txExecute`, `txCommit`, `txRollback`, `Db.tx` | `Begin`, `Tx`, `Transact` |
-| `waitForVisibility` | `WaitVisible` |
-| `changesSince` | `ChangesSince` |
-| `streamCursor`, `probeCursorOp`, `Db.cursor` | `Cursor`, `Rows` |
-| `subscriptions`, `pushNamer`, `Db.runLive` | `Subscribe` |
-| `getRecord` | `Do(query.GetRecordRequest(...))` |
-| `operatorStatus`, `repl` | `Do(admin.StatusRequest())`, `Do(admin.ReplHelloRequest(...))`, `Do(admin.ReplPullRequest(...))` |
-| `listActivity`, `listShapeStats`, `resetShapeStats` | `admin.ListActivity`, `ListShapeStats`, `ResetShapeStats` |
-| `cancelRequest`, `cancelTx`, `cancelCursorAdmin` | `admin.CancelRequest`, `CancelTx`, `CancelCursor` |
-| `readLog`, `readAudit`, `serverMetrics` | `admin.ReadLog`, `ReadAudit`, `ServerMetrics`, and `FollowLog` |
-| `listJournalHolds`, `cancelJournalHold` | `admin.ListJournalHolds`, `CancelJournalHold` |
-| `startBackup`, `backupStatus`, `cancelBackup` | `admin.StartBackup`, `BackupStatus`, `CancelBackup`, and `WaitBackup` |
-| `startExport`, `exportStatus`, `cancelExport` | `admin.StartExport`, `ExportStatus`, `CancelExport`, and `WaitExport` |
-| `getDdlOpStatus` | `Do(admin.DDLOpStatusRequest(...))`, and `WaitIndexChange`, `WaitIndex` |
-| `createScramUser`, `setSuperuser`, `setReplicator` | `Do(admin.CreateScramUserRequest(...).Confirm())`, `GrantSuperuserRequest` and its like |
-| `resolvePrincipal` | `Fetch[receipt.Users](..., admin.ListUsers())` |
-| `listAuthKeys`, `revokeAuthKey` | `Do(admin.ListAuthKeysRequest())`, `Do(admin.RevokeAuthKeyRequest(id))` |
-| `beginAuthKeyEnrollment`, `authKeyEnrollmentTranscript`, `addAuthKey` | `EnrollKey` |
-| `Ed25519Keypair`, `createEd25519HolderSigner` | `GenerateSigner`, `NewSigner` |
-| `changePassword` | `ChangePassword` |
-| `logout`, `close`, `disconnect` | `Close`, `Do(admin.LogoutRequest())`, `Do(admin.LogoutEverywhereRequest())` |
-| `kickSessions` | `Do(admin.KickSessionRequest(...).Confirm())`, `KickAllSessionsRequest` |
-| `serverPubKeyPin`, `rotationInProgress`, `serverQueryVersion`, `expiresAtNs` | `Session` |
-| `ApplicationMigrationClient` with `status`, `plan`, `applyNext`, `resolveUnknownApply` | `migrate.Set` with `Status`, `Plan`, `Up` |
+| `connect`, `connectLocal`, `connectWithKey`, `connectLocalWithKey` | `shamir.Open` with `shamir.Password` or `shamir.Key`; address selects transport, and `shamir.Option`s configure pinning, trust and timeouts |
+| `ping`, `setKeepalive` | `(*shamir.Client).Ping`, `shamir.Limits.Quiet` |
+| `execute`, `executeWithTouch`, `executeWithReceipts`, `Db.run`, `Db.rows` | `(*shamir.Client).Execute`, `(*shamir.Client).Run`; `shamir.Fetch` decodes one operation; Go has no `executeWithReceipts` helper |
+| `Db.query`, `Db.withRepo`, `Db.batch`, `Db.drop*` | builders in `query` and `ddl` (Go has no `Db` handle) |
+| `txBegin`, `txExecute`, `txCommit`, `txRollback`, `Db.tx` | `(*shamir.Client).Begin`, `(*shamir.Tx).Execute` / `Commit` / `Rollback`; `shamir.Transact` can retry its callback only after a proven conflict |
+| `waitForVisibility` | `(*shamir.Client).WaitVisible`; transactions can request the same wait with `shamir.TxWaitVisible` or `shamir.TxWaitVisibleFor` |
+| `changesSince` | `(*shamir.Client).ChangesSince` returns a `*shamir.Journal`; iterate `Journal.Commits(ctx)` |
+| `getRecord` | Go `(*shamir.Client).Do(query.GetRecordRequest(...))`; the reply's `Page` holds its record |
+| `streamCursor`, `probeCursorOp`, `Db.cursor` | Go has no separate probe operation: `(*shamir.Client).Cursor` opens and fetches the first page; `(*shamir.Cursor).Rows` streams rows, and `SetPageSize` changes later fetches (zero refused) |
+| `Db.runLive`, `subscriptions`, `pushNamer` | Go `(*shamir.Client).Subscribe` is a separate managed request. `send.go` refuses a subscription inside `Run`/`Execute`: nobody there would read the stream the server sends |
+| `operatorStatus`, `repl` | `(*shamir.Client).Do(admin.StatusRequest())`, `(*shamir.Client).Do(admin.ReplHelloRequest(...))`, `(*shamir.Client).Do(admin.ReplPullRequest(...))` |
+| `listActivity` | `admin.ListActivity` builds an operation for a batch; decode with `shamir.Fetch[receipt.Activities](..., op)`, including `Page.Rows` and `Page.Continuation` |
+| `Query.where`, `andWhere`, `orWhere` | `query.Query.Where`, `query.Query.OrWhere`; TS `where` replaces, Go `Where` calls and arguments combine with AND |
+| `listShapeStats`, `resetShapeStats` | TS has client methods; Go `admin.ListShapeStats` / `admin.ResetShapeStats` build batch operations |
+| `cancelRequest`, `cancelTx`, `cancelCursorAdmin` | `admin.CancelRequest`, `admin.CancelTx`, `admin.CancelCursor` build standalone operations; `Client.Execute` expects batch results, so send with `client.Do(ctx, query.ExecuteRequest(db, query.NewBatch().Add("cancel", admin.CancelTx(handle))))` (use the corresponding builder) |
+| `readLog`, `readAudit`, `serverMetrics` | `admin.ReadLog`, `admin.ReadAudit`, `admin.ServerMetrics` build batch operations for `client.Run`; `(*shamir.Client).FollowLog` polls the log |
+| `listJournalHolds`, `cancelJournalHold` | `admin.ListJournalHolds`, `admin.CancelJournalHold` build batch operations; send via `client.Run` or `client.Execute` |
+| `startBackup`, `backupStatus`, `cancelBackup` | `admin.StartBackup`, `admin.BackupStatus`, `admin.CancelBackup` each build a `query.Operation`; `(*shamir.Client).WaitBackup` waits |
+| `startExport`, `exportStatus`, `cancelExport` | `admin.StartExport`, `admin.ExportStatus`, `admin.CancelExport` each build a `query.Operation`; `(*shamir.Client).WaitExport` waits |
+| `getDdlOpStatus` | TypeScript polls status; Go offers `admin.DDLOpStatusRequest` and wait helpers `WaitIndexChange` / `WaitIndex` |
+| `createScramUser`, `setSuperuser`, `setReplicator` | `admin.CreateScramUserRequest(...).Confirm()` and confirmed `admin.GrantSuperuserRequest` / `admin.GrantReplicatorRequest` via `Client.Do` |
+| `resolvePrincipal` | TypeScript method returns server-assigned `principal64` or errors for unknown username; Go requires listing users and matching name to `User.ID` |
+| `listAuthKeys`, `revokeAuthKey` | `admin.ListAuthKeysRequest` / `admin.RevokeAuthKeyRequest` via `Client.Do` |
+| `beginAuthKeyEnrollment`, `authKeyEnrollmentTranscript`, `addAuthKey` | `(*shamir.Client).EnrollKey`; `GenerateSigner` and `NewSigner` make/use the Ed25519 login key |
+| `Ed25519Keypair`, `createEd25519HolderSigner` | `shamir.GenerateSigner`, `shamir.NewSigner` |
+| `changePassword` | `(*shamir.Client).ChangePassword` with `KeepActiveKeys` or `RevokeActiveKeys` |
+| `logout`, `close`, `disconnect` | `Client.Close` closes the client; `admin.LogoutRequest` ends the current session, and `admin.LogoutEverywhereRequest` ends all sessions |
+| `kickSessions` | `admin.KickSessionRequest` / `admin.KickAllSessionsRequest` via `Client.Do` |
+| `serverPubKeyPin`, `rotationInProgress`, `serverQueryVersion`, `expiresAtNs` | `Client.Session()` exposes `Pin`, `Change`, `QueryVersion` and `Ends` |
+| `ApplicationMigrationClient` (`status`, `plan`, `applyNext`, `resolveUnknownApply`) | `migrate.Set` with `Status`, `Plan`, and `Up` |
 
 What Go does not have, and why:
 
-| TypeScript | Reason |
+| TypeScript | Go |
 |---|---|
-| `reconnect`, `reconnectLocal`, `reconnectState`, `sessionHandle`, `holderSigner`, `generation` | the client continues its session by itself, and the secrets of a session stay inside |
-| `sessionId`, `hmacTagHex`, `signOp` | the step `Confirm` of a request says that it is meant, and the client makes the tag |
-| `dictionaries`, `onUnroutedFrame` | nobody sees the numbers of field names, and a frame that belongs to nothing ends the connection with an error |
-| `trustedPin` | the store of the program has it, and after a login it is `Session().Pin` |
-| `kdfUpgradeRequired` | it asks for a change of the password when the administrator has raised `kdf_defaults`, but such a change keeps the parameters of the account, so it would not help |
-| `openRestSession` | a Go program has the connection itself; the REST session is for what has only HTTP |
+| `reconnect`, `reconnectLocal`, `reconnectState`, `sessionHandle`, `holderSigner`, `generation` | Go resumes sessions internally; no reconnect-state, handle or holder-signer API is exposed |
+| `sessionId`, `hmacTagHex`, `signOp` | Go marks gated requests with `Confirm` and calculates the HMAC internally |
+| `dictionaries`, `onUnroutedFrame` | field-name ids stay internal; an unrouted frame ends the connection with an error |
+| `trustedPin` | TS connect options can require a pin; Go reports authenticated `Session().Pin` and configures expected pins with `shamir.WithPin` or a pin store |
+| `kdfUpgradeRequired` | TS login advises upgrading password KDF parameters when needed; Go has no such advisory, and `ChangePassword` keeps the account's existing KDF parameters, so it would not perform that upgrade |
+| `openRestSession` | Go has the connection itself; the REST session is for what has only HTTP |
+| `permission`, `scopeGlobal`, `scopeDatabase`, `scopeRepo`, `scopeTable` | TS has builders for permission data, but no client operation sends it; Go has no permission operation |
+| `audience` | TS login has an audience option (default `shamir-db`); Go uses the server's fixed `shamir-db` audience, which is not configurable by the client |
+| `clientAction` on `ShamirDbError` | Go `*shamir.Error` exposes `Code`, `Message`, `Outcome` and `Retryable`; the next action depends on whether nothing was applied, it was applied, or its effect is unknown, so one `clientAction` label would hide the outcome distinction |
+| `unknownOutcome`, `outcome`, `retryable` on `ShamirDbError` | Go `*shamir.Error` has `Outcome` and `Retryable`; `Outcome` carries uncertainty not derivable from code alone |
 
-The server has no request with which an administrator gives an account another password, and
-none that makes a user without sending the password (`AUTH_PROTOCOL.md` 1.2 and 12.1).
+### Entry points and convenience exports
+
+| TypeScript | Go |
+|---|---|
+| TypeScript's `ShamirClient` connection methods (`connect`, `connectLocal`, key login, reconnect) | Go `shamir.Open`; the address selects transport, and `shamir.Option`s configure trust/pinning and timeouts |
+| TypeScript exported factories and public core types | TS exposes these at package entry points; Go uses `shamir.Open` and packages, with no `Db`/`CursorIterator` wrapper |
+| TypeScript options exports | Go uses typed options beside the relevant API, including `shamir.Option`, `shamir.CursorOption`, `shamir.WaitOption`, `shamir.TxOption`, `shamir.ChangesOption`, and `admin.KeyOption` |
+| TypeScript call signal/deadline options | Go calls take `context.Context`; `shamir.Limits` configures connection, login, request, write, quiet, answer, concurrency and retry settings |
+| `listAllActivity(client, db, request, maxPages)` | TS async generator from the activity barrel accepts an optional starting continuation, pages up to its 1–1000 cap, and stops at cap or end continuation; Go pages with `admin.ListActivity(...).After(...)` batch operations |
 
 ## Server contract drift
 

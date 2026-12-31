@@ -59,19 +59,8 @@ var notBuilt = map[string]string{
 	"set_retention":                           "the age is beyond the 292 years of a time.Duration",
 	"application_schema_plan":                 "its checksum is made up, and the builder computes it",
 	"application_schema_apply":                "its checksum is made up, and the builder computes it",
-	"ping":                                    "the client sends it itself",
 	"open_rest_session":                       "the client sends it itself",
 	"issue_rest_nonces":                       "the client sends it itself",
-	"wait_for_visibility":                     "it belongs to the transactions of the client",
-	"tx_begin":                                "it belongs to the transactions of the client",
-	"tx_begin snapshot":                       "it belongs to the transactions of the client",
-	"tx_begin serializable":                   "it belongs to the transactions of the client",
-	"tx_begin pessimistic":                    "it belongs to the transactions of the client",
-	"tx_execute":                              "it belongs to the transactions of the client",
-	"tx_commit":                               "it belongs to the transactions of the client",
-	"tx_commit strict":                        "it belongs to the transactions of the client",
-	"tx_commit bounded":                       "it belongs to the transactions of the client",
-	"tx_rollback":                             "it belongs to the transactions of the client",
 	"change_password_challenge":               "the client makes it of its secrets",
 	"change_password_verify keep_active":      "the client makes it of its secrets",
 	"change_password_verify revoke_all":       "the client makes it of its secrets",
@@ -99,7 +88,7 @@ func allCases() []testCase {
 	var all []testCase
 	for _, cases := range [][]testCase{
 		catalogueCases(), listCases(), indexCases(), schemaCases(), codeCases(), historyCases(), otherRepoCases(),
-		accessCases(), replicationCases(), jobCases(), observeCases(), rootCases(), migrationCases(),
+		accessCases(), replicationCases(), jobCases(), observeCases(), rootCases(), migrationCases(), transactionCases(),
 	} {
 		all = append(all, cases...)
 	}

@@ -453,7 +453,7 @@ func unrepeated(refusal *naming.Refusal) *Error {
 }
 
 func (s *Subscription) change(got *naming.Change) Event {
-	event := Event{Version: got.Version, Change: Change{Table: got.Table}}
+	event := Event{Version: got.Version, Change: Change{Table: got.Table, SourceOrdinal: got.SourceOrdinal}}
 	if got.Deleted {
 		event.Change.Kind = ChangeDelete
 	}

@@ -74,6 +74,8 @@ func advice(err error) string {
 }
 ```
 
+A `timeout` from a batch is different from a client-side read deadline: an ordinary batch may already have committed earlier operations, so its outcome can be unknown; a timed-out read changed nothing and is safe to ask again.
+
 For a user that is added twice it says:
 
 ```text

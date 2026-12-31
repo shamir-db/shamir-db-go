@@ -23,6 +23,84 @@ type Subscriptions struct {
 	Subscriptions []Subscription `shamir:"subscriptions"`
 }
 
+// ReplRequest is a hello or pull request for the replication protocol.
+type ReplRequest struct {
+	Variant         string   `shamir:"variant"`
+	ProtocolVersion *uint32  `shamir:"proto_ver"`
+	NodeID          string   `shamir:"node_id"`
+	Database        string   `shamir:"db"`
+	Repo            string   `shamir:"repo"`
+	FromVersion     *uint64  `shamir:"from_version"`
+	Limit           *uint32  `shamir:"limit"`
+	WaitMS          *uint32  `shamir:"wait_ms"`
+	Capabilities    []string `shamir:"capabilities"`
+}
+
+// ReplResponse is the flat named envelope for the DbResponse::Repl newtype enum.
+type ReplResponse struct {
+	Variant        string         `shamir:"variant"`
+	LeaderEpoch    uint64         `shamir:"leader_epoch"`
+	Repos          []ReplRepoInfo `shamir:"repos"`
+	Events         []byte         `shamir:"events"`
+	GapAt          *uint64        `shamir:"gap_at"`
+	CurrentVersion uint64         `shamir:"current_version"`
+	RepoLineageID  []byte         `shamir:"repo_lineage_id"`
+	HistoryEpoch   *uint64        `shamir:"history_epoch"`
+	GapFirst       *uint64        `shamir:"gap_first"`
+	GapThrough     *uint64        `shamir:"gap_through"`
+	SchemaDigest   string         `shamir:"schema_digest,nullzero"`
+	FaultCode      any            `shamir:"fault_code"`
+}
+
+// ReplHello is the leader response to ReplHelloRequest, and its typed member of ReplResponse.
+type ReplHello struct {
+	Variant     string         `shamir:"variant"`
+	LeaderEpoch uint64         `shamir:"leader_epoch"`
+	Repos       []ReplRepoInfo `shamir:"repos"`
+}
+
+// ReplPull is the leader response to ReplPullRequest. Events are packed journal bytes.
+type ReplPull struct {
+	Variant        string  `shamir:"variant"`
+	LeaderEpoch    uint64  `shamir:"leader_epoch"`
+	Events         []byte  `shamir:"events"`
+	GapAt          *uint64 `shamir:"gap_at"`
+	CurrentVersion uint64  `shamir:"current_version"`
+	RepoLineageID  []byte  `shamir:"repo_lineage_id"`
+	HistoryEpoch   *uint64 `shamir:"history_epoch"`
+	GapFirst       *uint64 `shamir:"gap_first"`
+	GapThrough     *uint64 `shamir:"gap_through"`
+	SchemaDigest   string  `shamir:"schema_digest,nullzero"`
+}
+
+// ReplRepoInfo is a repository advertised by the leader.
+type ReplRepoInfo struct {
+	Database       string          `shamir:"db"`
+	Repo           string          `shamir:"repo"`
+	CurrentVersion uint64          `shamir:"current_version"`
+	JournalFloor   uint64          `shamir:"journal_floor"`
+	RepoLineageID  []byte          `shamir:"repo_lineage_id"`
+	HistoryEpoch   *uint64         `shamir:"history_epoch"`
+	GapFirst       *uint64         `shamir:"gap_first"`
+	GapThrough     *uint64         `shamir:"gap_through"`
+	SchemaDigest   string          `shamir:"schema_digest,nullzero"`
+	SettledVersion *uint64         `shamir:"settled_version"`
+	Publications   []Publication   `shamir:"publications"`
+	Tables         []ReplTableInfo `shamir:"tables"`
+}
+
+// ReplTableInfo describes a table's source incarnation.
+type ReplTableInfo struct {
+	Table       string `shamir:"table"`
+	Incarnation []byte `shamir:"incarnation"`
+}
+
+// ReplError is the error payload of a replication response.
+type ReplError struct {
+	LeaderEpoch uint64 `shamir:"leader_epoch"`
+	FaultCode   any    `shamir:"fault_code"`
+}
+
 // Subscription is what a replica takes from another server.
 type Subscription struct {
 	Name                string       `shamir:"name"`

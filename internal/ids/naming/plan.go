@@ -188,7 +188,7 @@ func (o *Opened) Refusal() *Refusal {
 		return nil
 	}
 	fault := &Fault{Code: o.refused.fault.Label, Known: !o.refused.fault.Unknown, Limit: o.refused.fault.NumericLimit}
-	return &Refusal{Fault: fault, Message: messageOf(fault), Outcome: o.refused.outcome, Retryable: o.refused.retryable}
+	return &Refusal{Fault: fault, Message: messageOf(fault), Outcome: o.refused.outcome, Retryable: o.refused.retryable, Requested: o.refused.requested, VisibleThrough: o.refused.visibleThrough, BlockingVersion: o.refused.blockingVersion}
 }
 
 // Page tells the number of the cursor of a page, and whether the server has more pages. It needs
@@ -224,7 +224,8 @@ type refused struct {
 	// transaction, if there is one, is the TransactionInfo of what was not committed.
 	transaction any
 	// retryable: the same request can succeed later.
-	retryable bool
+	retryable                                  bool
+	requested, visibleThrough, blockingVersion uint64
 }
 
 func (p *Plan) refusedBy(fault *wire.FaultError, o outcome.Outcome, transaction any) *refused {
@@ -244,7 +245,9 @@ func (p *Plan) verdict(t *tables, raw any) (outcome.Outcome, *refused) {
 	var transaction any
 	switch variant.Name {
 	case "error", "as_of_visibility_timeout":
+		var timeoutPayload any
 		if variant.Name != "error" {
+			timeoutPayload = payload
 			payload = memberOf(payload, num.timeoutFault)
 		}
 		fault := interpret(payload)
@@ -252,7 +255,13 @@ func (p *Plan) verdict(t *tables, raw any) (outcome.Outcome, *refused) {
 			return p.effects.WithoutReply(), nil
 		}
 		o := p.effects.Refused(fault.Label, !fault.Unknown, fault.OpTrace != nil)
-		return o, p.refusedBy(fault, o, nil)
+		r := p.refusedBy(fault, o, nil)
+		if variant.Name == "as_of_visibility_timeout" {
+			r.requested, _ = memberOf(timeoutPayload, 1).(uint64)
+			r.visibleThrough, _ = memberOf(timeoutPayload, 2).(uint64)
+			r.blockingVersion, _ = memberOf(timeoutPayload, 3).(uint64)
+		}
+		return o, r
 	case "repl":
 		// A follower gets the refusal of its leader in a form of its own.
 		if kind, payload := variantOf(payload); kind == num.replError {

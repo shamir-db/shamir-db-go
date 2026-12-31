@@ -44,6 +44,8 @@ type Change struct {
 	// Key and Other are for what is no record with an id and fields: the key as it is, or the
 	// value. They are nil otherwise.
 	Key, Other any
+	// SourceOrdinal identifies the zero-based source index in the subscription that emitted the event.
+	SourceOrdinal uint64
 	// Incarnation tells one table of a name from the next one of the same name. It is zero
 	// where that was not asked for, or when the server does not know it any more.
 	Incarnation [16]byte

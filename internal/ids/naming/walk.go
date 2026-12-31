@@ -102,6 +102,11 @@ func (w *walk) reply(o *Opened) (*Reply, error) {
 			reply.Kind = "error"
 		}
 	}
+	if variant.Name == "as_of_visibility_timeout" && reply.Refusal != nil {
+		reply.Refusal.Requested = o.refused.requested
+		reply.Refusal.VisibleThrough = o.refused.visibleThrough
+		reply.Refusal.BlockingVersion = o.refused.blockingVersion
+	}
 	start := w.open()
 	if w.text {
 		w.push("kind", reply.Kind)
@@ -121,11 +126,11 @@ func (w *walk) reply(o *Opened) (*Reply, error) {
 			w.push("transaction", reply.Refusal.Transaction)
 		}
 	}
-	switch object := w.close(start).(type) {
-	case value.Object:
+	object := w.close(start)
+	if members, ok := object.(map[string]any); ok {
+		reply.Members = members
+	} else if object, ok := object.(value.Object); ok {
 		reply.tree = object
-	case map[string]any:
-		reply.Members = object
 	}
 	return reply, nil
 }

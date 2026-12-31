@@ -243,6 +243,13 @@ func decode(target reflect.Value, v any) error {
 		if !ok {
 			return misfits()
 		}
+		if target.Type() == reflect.TypeFor[receipt.IndexOperation]() {
+			var err error
+			members, err = indexOperationMembers(members)
+			if err != nil {
+				return err
+			}
+		}
 		if err := decodeStruct(target, members, nil); err != nil {
 			return err
 		}
@@ -255,6 +262,37 @@ func decode(target reflect.Value, v any) error {
 		return misfits()
 	}
 	return nil
+}
+
+func indexOperationMembers(members map[string]any) (map[string]any, error) {
+	out := make(map[string]any, len(members))
+	for name, member := range members {
+		out[name] = member
+	}
+	for _, name := range []string{"kind", "state"} {
+		union := members[name]
+		if word, isWord := union.(string); isWord {
+			out[name] = map[string]any{name: word}
+			continue
+		}
+		variants, isObject := union.(map[string]any)
+		if !isObject || len(variants) == 0 {
+			continue
+		}
+		if len(variants) != 1 {
+			return nil, refuse("the %s union has more than one variant", name)
+		}
+		for variant, rawDetails := range variants {
+			flat := map[string]any{name: variant}
+			if details, ok := rawDetails.(map[string]any); ok {
+				for field, value := range details {
+					flat[field] = value
+				}
+			}
+			out[name] = flat
+		}
+	}
+	return out, nil
 }
 
 // floatOf gives a number as a float when that is exact.

@@ -38,6 +38,13 @@ type Reply struct {
 
 // Results are those of a batch, by the aliases of its operations.
 type Results struct {
+	// ID is the id of the batch as the caller wrote it. It may be text or a number.
+	ID any
+	// Plan is the server execution plan, by the aliases of the operations.
+	Plan [][]string
+	// EdgeProvenance maps each dependent alias to the aliases it depends on and why.
+	// The inner keys and values are aliases and edge-kind names, never wire slots.
+	EdgeProvenance map[string]map[string]string
 	// Duration is how long the server took.
 	Duration time.Duration
 	// Transaction is what became of a transactional batch.
@@ -112,6 +119,8 @@ type Result struct {
 	State       string
 	// StateFault is why it has failed.
 	StateFault map[string]any
+	// CompletedAt and CompletedAtRestart are the versions of a completed index change.
+	CompletedAt, CompletedAtRestart *uint64
 	// Unread is that of the Reply.
 	Unread []string
 
@@ -169,12 +178,16 @@ type Transaction struct {
 	Status string
 	// SnapshotVersion is what the transaction has read, CommitVersion what it has written.
 	SnapshotVersion, CommitVersion uint64
+	// Materialized says whether the committed version is visible to new readers yet. It defaults
+	// to true when an older server omits this optional compatibility member.
+	Materialized bool
 	// Pending: it is committed, and new readers do not see it yet. PendingReason is
-	// "timeout" or "reopen_required"; they see it once VisibleThrough, the version that they
-	// see now, has reached CommitVersion.
-	Pending        bool
-	PendingReason  string
-	VisibleThrough uint64
+	// "timeout" or "reopen_required". VisibleThrough is the highest version new readers see;
+	// BlockingVersion is the first version beyond it that remains invisible.
+	Pending         bool
+	PendingReason   string
+	VisibleThrough  uint64
+	BlockingVersion uint64
 	// Warning is what went wrong after the commit, for example "wal_durability".
 	Warning Code
 }
@@ -238,6 +251,9 @@ type reading struct {
 func (common reading) batch(v any, operations []named.Operation) *Results {
 	response, _ := v.(map[string]any)
 	results := common.results(response["results"], operations)
+	results.ID = response["id"]
+	results.Plan = planOf(response["execution_plan"])
+	results.EdgeProvenance = edgeProvenanceOf(response["edge_provenance"])
 	results.Duration = microseconds(response["execution_time_us"])
 	if members, ok := response["transaction"].(map[string]any); ok {
 		results.Transaction = transactionOf(members)
@@ -311,7 +327,7 @@ func (common reading) result(alias string, members map[string]any, op *named.Ope
 		record, _ := item.(map[string]any)
 		r.Corrupt = append(r.Corrupt, CorruptRecord{Table: text(record["table"]), ID: recordID(text(record["id"]))})
 	}
-	r.State, r.StateFault = indexState(members["ddl_status"])
+	r.State, r.StateFault, r.CompletedAt, r.CompletedAtRestart = indexState(members["ddl_status"])
 	return r
 }
 
@@ -361,9 +377,46 @@ func transactionOf(members map[string]any) *Transaction {
 	t := &Transaction{
 		ID: unsigned(members["tx_id"]), Status: text(members["status"]), Warning: Code(text(members["error"])),
 		SnapshotVersion: unsigned(members["snapshot_version"]), CommitVersion: unsigned(members["commit_version"]),
+		Materialized: members["materialized"] != false,
 	}
 	if visibility, _ := members["visibility"].(map[string]any); visibility["state"] == "pending" {
-		t.Pending, t.PendingReason, t.VisibleThrough = true, text(visibility["reason"]), unsigned(visibility["visible_through"])
+		t.Pending, t.PendingReason = true, text(visibility["reason"])
+		t.VisibleThrough, t.BlockingVersion = unsigned(visibility["visible_through"]), unsigned(visibility["blocking_version"])
 	}
 	return t
+}
+
+func planOf(v any) [][]string {
+	waves, _ := v.([]any)
+	plan := make([][]string, 0, len(waves))
+	for _, wave := range waves {
+		items, _ := wave.([]any)
+		aliases := make([]string, 0, len(items))
+		for _, item := range items {
+			if alias, ok := item.(string); ok {
+				aliases = append(aliases, alias)
+			}
+		}
+		plan = append(plan, aliases)
+	}
+	return plan
+}
+
+func edgeProvenanceOf(v any) map[string]map[string]string {
+	outer, _ := v.(map[string]any)
+	if outer == nil {
+		return nil
+	}
+	provenance := make(map[string]map[string]string, len(outer))
+	for alias, value := range outer {
+		inner, _ := value.(map[string]any)
+		dependencies := make(map[string]string, len(inner))
+		for dependency, kind := range inner {
+			if name, ok := kind.(string); ok {
+				dependencies[dependency] = name
+			}
+		}
+		provenance[alias] = dependencies
+	}
+	return provenance
 }

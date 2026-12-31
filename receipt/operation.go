@@ -1,5 +1,7 @@
 package receipt
 
+import "github.com/shamir-db/shamir-db-go/value"
+
 // BackupStarted is the answer of StartBackup.
 type BackupStarted struct {
 	Kind    string `shamir:"op_kind"`
@@ -362,11 +364,29 @@ type WALStatus struct {
 // IndexWork is the reply to DDLOpStatusRequest. Status is nil for an operation that the
 // server does not know, for example because it is long done.
 type IndexWork struct {
-	Status *struct {
-		ID string `shamir:"op_id"`
-		// Kind and State are a word, or an object of one word with what belongs to it:
-		// "in_progress", {"succeeded": {"completed_at": ...}}, {"failed": {"fault": ...}}.
-		Kind  any `shamir:"kind"`
-		State any `shamir:"state"`
-	} `shamir:"status"`
+	Status *IndexOperation `shamir:"status"`
+}
+
+// IndexOperation is the typed DDL status, with kind-specific and state-specific data.
+type IndexOperation struct {
+	ID    value.RecordID    `shamir:"op_id"`
+	Kind  DdlOperationKind  `shamir:"kind"`
+	State DdlOperationState `shamir:"state"`
+}
+
+// DdlOperationKind is the typed operation-family union used by DDLOpStatus.
+type DdlOperationKind struct {
+	Kind      string `shamir:"kind,nullzero"`
+	IndexName string `shamir:"index_name,nullzero"`
+	TableName string `shamir:"table_name,nullzero"`
+	OldName   string `shamir:"old_name,nullzero"`
+	NewName   string `shamir:"new_name,nullzero"`
+}
+
+// DdlOperationState is the typed status union returned by DDLOpStatus.
+type DdlOperationState struct {
+	State              string         `shamir:"state,nullzero"`
+	CompletedAt        *uint64        `shamir:"completed_at"`
+	CompletedAtRestart *uint64        `shamir:"completed_at_restart"`
+	Fault              map[string]any `shamir:"fault"`
 }

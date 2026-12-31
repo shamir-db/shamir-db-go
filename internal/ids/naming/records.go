@@ -494,6 +494,8 @@ type Change struct {
 	Told  bool
 	// Version is that of the commit, 0 for a record that was there before the subscription.
 	Version uint64
+	// SourceOrdinal identifies the zero-based source index in the subscription for this change.
+	SourceOrdinal uint64
 	// Incarnation is empty when the event does not tell it.
 	Incarnation []byte
 }
@@ -539,11 +541,14 @@ func (w *walk) pushedChange(typ *schema.Type, payload any, sources []string) (*C
 			members[member.Name] = entry.Value
 		}
 	}
-	source, _ := members["source_ordinal"].(uint64)
+	source, ok := members["source_ordinal"].(uint64)
+	if !ok {
+		return nil, errors.New("the event has no source_ordinal")
+	}
 	if source >= uint64(len(sources)) {
 		return nil, fmt.Errorf("the event is of the source number %d, counted from 0, and the subscription has only %d", source, len(sources))
 	}
-	c := &Change{Deleted: members["op"] == any(w.num.deleted)}
+	c := &Change{Deleted: members["op"] == any(w.num.deleted), SourceOrdinal: source}
 	c.Table, _ = members["table"].(string)
 	c.Version, _ = members["commit_version"].(uint64)
 	if incarnation := members["incarnation"]; incarnation != nil {

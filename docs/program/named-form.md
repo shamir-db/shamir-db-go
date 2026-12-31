@@ -65,27 +65,37 @@ the request sees what is meant to be destroyed.
 
 ## Read the answer
 
-The answer is JSON too. `kind` names it, and the results of a batch stand under their aliases:
+The answer is JSON too. Parse it with the same request that was sent: its aliases and transaction
+rules let the parser check the answer. Decode a result into the Go type you need:
 
 ```go
-var reply struct {
-	Kind     string `json:"kind"`
-	Response struct {
-		Results map[string]struct {
-			Records []Order `json:"records"`
-		} `json:"results"`
-	} `json:"response"`
+request := query.ExecuteRequest(db, query.NewBatch().
+	Add("open", query.From("orders").
+		Where(query.Field("state").Eq("open")).
+		OrderBy(query.Field("number").Asc())))
+text, err := request.Named()
+if err != nil {
+	return err
 }
-if err := json.Unmarshal(answer, &reply); err != nil {
+answer, err := client.DoNamed(ctx, text)
+if err != nil {
+	return err
+}
+reply, err := shamir.ParseNamedReply(answer, request)
+if err != nil {
+	return err
+}
+orders, err := shamir.Decode[[]Order](reply.Results.Get("open"))
+if err != nil {
 	return err
 }
 fmt.Println(reply.Kind)
-for _, order := range reply.Response.Results["open"].Records {
+for _, order := range orders {
 	fmt.Println(order.Number, order.User)
 }
 ```
 
-For the open orders of the shop, where `Order` has tags for JSON, this prints:
+For the open orders of the shop, where `Order` has `shamir` tags, this prints:
 
 ```text
 batch
@@ -93,11 +103,14 @@ batch
 3 Bo
 ```
 
-An answer of the kind `error` is a refusal. It has the code and the outcome that
-[Errors and outcomes](errors.md) describes.
+A refusal of kind `error` is returned as `*shamir.Error`; its code and outcome are described in
+[Errors and outcomes](errors.md). If the text is truncated or otherwise unreadable, parsing fails
+with `ErrProtocol`. Its outcome is `NotApplied` for a read request, and `OutcomeUnknown` when a
+write may have run; do not retry a write blindly.
 
 JSON has no word for some values, so they are objects with one member that begins with `$`. A
-builder writes them by itself; who reads an answer has to know them:
+builder writes them by itself; `ParseNamedReply` restores the Go values, and `Decode` makes the
+requested type:
 
 | Value | In JSON |
 |---|---|
