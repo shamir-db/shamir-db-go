@@ -299,7 +299,7 @@ func goValue(node any, name string) (any, error) {
 			}
 		}
 		if view.Kind == tree.Set {
-			return value.Set(items), nil
+			return tree.SetValue(items), nil
 		}
 		return items, nil
 	case tree.Object, tree.Map:

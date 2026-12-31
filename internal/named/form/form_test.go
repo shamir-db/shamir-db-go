@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -72,6 +73,22 @@ func TestSecondPackage(t *testing.T) {
 		if !errors.As(err, &mistake) || again == nil || again.Error() != err.Error() {
 			t.Errorf("%s: got %v and %v", name, err, again)
 		}
+	}
+}
+
+func TestWalkValueSendsSetValueToOthers(t *testing.T) {
+	called := false
+	walk := form.WalkRecords(func(_ *form.Walk, given any, _ int) (any, bool, error) {
+		if _, ok := given.(tree.SetValue); ok {
+			called = true
+			return []any{"handled by others"}, true, nil
+		}
+		return nil, false, nil
+	})
+
+	got, err := walk.Value(tree.SetValue{int64(1)}, 0)
+	if err != nil || !called || fmt.Sprint(got) != "[handled by others]" {
+		t.Errorf("Walk.Value(SetValue): got %v, %v; callback called = %v", got, err, called)
 	}
 }
 

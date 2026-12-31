@@ -133,7 +133,7 @@ again. That is the best reason to make one for a program that runs for months.
 
 ## Transactions side by side
 
-A session has one open transaction, and a client is one session. A second `shamir.Transact` of
+A session has one open transaction, and a client is one session. A second `Client.Transact` of
 the same client waits for the end of the first one. That is enough where transactions are short.
 Where many of them have to run at the same time, open a few more clients at the start and give
 each transaction one that is free; a buffered channel of clients does that.

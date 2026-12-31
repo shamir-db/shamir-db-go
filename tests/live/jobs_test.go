@@ -169,7 +169,7 @@ func TestWaitForAnIndex(t *testing.T) {
 func TestWaitForAVersion(t *testing.T) {
 	client := openAdmin(t)
 	db := newDatabase(t, client, "users")
-	done, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	done, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		_, err := tx.Run(ctx, query.Insert("users", map[string]any{"name": "Ada"}))
 		return err
 	})
@@ -253,7 +253,7 @@ func TestAuditLogOfTheServer(t *testing.T) {
 	}
 	read := page.Records[0]
 	details, _ := read.Details.(map[string]any)
-	if read.User != superuser || read.Event != "read_audit" || read.Result != "ok" || read.Transport == "" || read.Time == 0 || len(read.Session) != 8 ||
+	if read.User != superuser || read.Event != "read_audit" || read.Result != "ok" || read.Transport == "" || read.Time.IsZero() || len(read.Session) != 8 ||
 		details["user"] != "nobody of "+db || details["event"] != "restore" || details["continued"] != false || details["records"] != int64(0) {
 		t.Errorf("the record is %+v", read)
 	}

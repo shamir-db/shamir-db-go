@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/named"
+	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -442,7 +443,7 @@ func TestGoValues(t *testing.T) {
 		}
 	}
 	for name, stored := range map[string]any{
-		"set": value.Set{int64(1)}, "integer beyond 64 bits": bigInt("18446744073709551616"), "decimal with an exponent": value.Decimal("1e5"), "float32": float32(1), "int": 1,
+		"set": tree.SetValue{int64(1)}, "integer beyond 64 bits": bigInt("18446744073709551616"), "decimal with an exponent": value.Decimal("1e5"), "float32": float32(1), "int": 1,
 	} {
 		var refused *named.Error
 		if _, err := named.New(insert(stored)); !errors.As(err, &refused) || refused.Path != "$.batch.queries.a.values[0].body" {

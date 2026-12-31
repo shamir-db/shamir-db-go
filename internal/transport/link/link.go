@@ -46,9 +46,10 @@ type Link struct {
 
 	// sessionOver says that the session has ended with the link.
 	sessionOver atomic.Bool
-	// lastRead and lastAccepted are Unix nanoseconds.
-	lastRead     atomic.Int64
-	lastAccepted atomic.Int64
+	// lastRead and lastAccepted retain the monotonic clock of Config.Now.
+	timestampMu  sync.RWMutex
+	lastRead     time.Time
+	lastAccepted time.Time
 	// rested counts the pauses that are over.
 	rested atomic.Uint64
 
@@ -163,9 +164,9 @@ func start(c Config, ch channel.Channel, session *login.Session, resumed bool) *
 		over: make(chan struct{}), gone: make(chan struct{}), wrote: make(chan struct{}),
 		waiting: map[uint32]*request{},
 	}
-	now := c.Now().UnixNano()
-	l.lastRead.Store(now)
-	l.lastAccepted.Store(now)
+	now := c.Now()
+	l.lastRead = now
+	l.lastAccepted = now
 	go l.write()
 	go l.read()
 	return l
@@ -194,12 +195,32 @@ func (l *Link) SessionOver() bool { return l.sessionOver.Load() }
 
 // LastRead is when the last frame of the server came. A link that waits for a long
 // request is alive as long as others are answered.
-func (l *Link) LastRead() time.Time { return time.Unix(0, l.lastRead.Load()) }
+func (l *Link) LastRead() time.Time {
+	l.timestampMu.RLock()
+	defer l.timestampMu.RUnlock()
+	return l.lastRead
+}
+
+func (l *Link) setLastRead(at time.Time) {
+	l.timestampMu.Lock()
+	l.lastRead = at
+	l.timestampMu.Unlock()
+}
 
 // LastAccepted is when the server last answered a request, or opened the session:
 // it ends a session that has made none for 15 minutes. One that it has refused for the number
 // of requests counts too.
-func (l *Link) LastAccepted() time.Time { return time.Unix(0, l.lastAccepted.Load()) }
+func (l *Link) LastAccepted() time.Time {
+	l.timestampMu.RLock()
+	defer l.timestampMu.RUnlock()
+	return l.lastAccepted
+}
+
+func (l *Link) setLastAccepted(at time.Time) {
+	l.timestampMu.Lock()
+	l.lastAccepted = at
+	l.timestampMu.Unlock()
+}
 
 // Err is the first cause of the end, ErrClosed after Close, and nil while the link
 // takes requests.
@@ -505,7 +526,7 @@ func (l *Link) refuse(id uint32, refusal error) bool {
 	}
 	delete(l.waiting, id)
 	// The server has looked for the session first, and noted that it is in use.
-	l.lastAccepted.Store(l.lastRead.Load())
+	l.setLastAccepted(l.LastRead())
 	if length := l.pace.refused(r.sent, refusal); length > 0 {
 		l.late.Go(func() {
 			select {
@@ -608,7 +629,7 @@ func (l *Link) read() {
 	for {
 		payload, err := l.channel.Read(ctx, frame.MaxAfterLogin)
 		if err == nil {
-			l.lastRead.Store(l.config.Now().UnixNano())
+			l.setLastRead(l.config.Now())
 			err = l.handle(payload)
 		}
 		if err == nil && l.sessionOver.Load() {
@@ -665,7 +686,7 @@ func (l *Link) handle(payload []byte) error {
 		return fault.New(fault.Protocol, fault.CodeMismatch, "reply", "the server answered a request that does not wait")
 	}
 	if got.Refusal == nil {
-		l.lastAccepted.Store(l.lastRead.Load())
+		l.setLastAccepted(l.LastRead())
 		switch heard := r.heard; {
 		case heard.ends != nil && heard.ends(got.Response.Body):
 			l.retire(errEnded)

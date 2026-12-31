@@ -151,7 +151,7 @@ func exactNamedValue(node any) (any, error) {
 					if !ok {
 						return nil, errors.New("invalid $set value in shared vector")
 					}
-					set := make(value.Set, len(items))
+					set := make([]any, len(items))
 					for i, item := range items {
 						converted, err := exactNamedValue(item)
 						if err != nil {
@@ -182,17 +182,6 @@ func equalNamedValue(left, right any) bool {
 	case float64:
 		other, ok := right.(float64)
 		return ok && (left == other || math.IsNaN(left) && math.IsNaN(other))
-	case value.Set:
-		other, ok := right.(value.Set)
-		if !ok || len(left) != len(other) {
-			return false
-		}
-		for i := range left {
-			if !equalNamedValue(left[i], other[i]) {
-				return false
-			}
-		}
-		return true
 	case []any:
 		other, ok := right.([]any)
 		if !ok || len(left) != len(other) {
@@ -842,6 +831,128 @@ func TestParseNamedReplyRequiresOnlyCommittedTransactionStatus(t *testing.T) {
 				t.Fatalf("ParseNamedReply = %+v, %v; want valid committed receipt", reply, err)
 			}
 		})
+	}
+}
+
+func TestParseNamedReplyTransactionRowsRemainUnknownWithoutCommit(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"outer":{"batch":{"id":2,"queries":{"inner":{"from":"users"}}}}}}}`)
+	text := []byte(`{"kind":"tx_batch","response":{"id":1,"results":{"outer":{"records":[],"value":{"inner":{"records":[{"age":42}]}}}},"execution_plan":[],"execution_time_us":0}}`)
+	reply, err := shamir.ParseNamedReply(text, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type wrongAge struct {
+		Age string `shamir:"age"`
+	}
+	_, err = shamir.Decode[wrongAge](reply.Results.Get("outer").Results.Get("inner"))
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || failure.Outcome != shamir.OutcomeUnknown {
+		t.Fatalf("decode error = %v, want OutcomeUnknown for an uncommitted tx row", err)
+	}
+}
+
+func TestParseNamedReplyCursorPageDecodesRows(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"create_cursor","query_version":5,"db":"app","query":{"from":"users"},"page_size":10}`)
+	text := []byte(`{"kind":"cursor_page","cursor_id":5,"page":{"records":[{"age":42}]},"has_more":false}`)
+	reply, err := shamir.ParseNamedReply(text, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply.Page == nil || len(reply.Page.Rows) != 1 {
+		t.Fatalf("cursor page = %#v, want one row", reply.Page)
+	}
+	type user struct {
+		Age int64 `shamir:"age"`
+	}
+	got, err := shamir.Decode[user](reply.Page)
+	if err != nil || got.Age != 42 {
+		t.Fatalf("cursor row decode = %#v, %v; want age 42", got, err)
+	}
+}
+
+func TestParseNamedReplyTxCallValueRemainsUserDataAndUnknownOutcome(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"called":{"call":"people.audit","repo":"main"}}}}`)
+	text := []byte(`{"kind":"tx_batch","response":{"id":1,"results":{"called":{"records":[],"value":{"receipt":{"tx_id":41,"status":"aborted"}}}},"execution_plan":[],"execution_time_us":0}}`)
+	reply, err := shamir.ParseNamedReply(text, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := reply.Results.Get("called")
+	if called == nil || called.Receipt != nil || called.Value == nil {
+		t.Fatalf("function return value = %#v; function data must not be treated as a transaction receipt", called)
+	}
+	type userData struct {
+		Receipt map[string]any `shamir:"receipt"`
+	}
+	got, err := shamir.Decode[userData](called)
+	if err != nil || got.Receipt["status"] != "aborted" {
+		t.Fatalf("function value decode = %#v, %v; want returned user data", got, err)
+	}
+
+	type wrongReceipt struct {
+		Receipt string `shamir:"receipt"`
+	}
+	_, err = shamir.Decode[wrongReceipt](called)
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || failure.Outcome != shamir.OutcomeUnknown {
+		t.Fatalf("incompatible function value decode = %v, want OutcomeUnknown", err)
+	}
+}
+
+func TestParseNamedReplyAcceptsAsOfVisibilityTimeout(t *testing.T) {
+	requests := []struct {
+		name string
+		text string
+	}{
+		{"single execute", `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"users":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}`},
+		{"mixed execute with as-of second", `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"ordinary":{"from":"accounts"},"as_of":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}`},
+		{"nested batch", `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"outer":{"batch":{"id":2,"queries":{"inner":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}}}}`},
+		{"loop", `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"outer":{"over":[1],"bind_row":"row","for_each":{"id":2,"queries":{"inner":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}}}}`},
+		{"single tx_execute", `{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"users":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}`},
+		{"mixed tx_execute with as-of second", `{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"ordinary":{"from":"accounts"},"as_of":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}`},
+		{"nested tx_execute", `{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"outer":{"batch":{"id":2,"queries":{"inner":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}}}}`},
+	}
+	text := []byte(`{"kind":"as_of_visibility_timeout","code":"internal","message":"Internal error","requested":1,"visible_through":0,"blocking_version":1}`)
+	for _, test := range requests {
+		t.Run(test.name, func(t *testing.T) {
+			reply, err := shamir.ParseNamedReply(text, shamir.NamedJSON(test.text))
+			var failure *shamir.Error
+			if reply != nil || !errors.As(err, &failure) {
+				t.Fatalf("ParseNamedReply = %+v, %v; want a refusal", reply, err)
+			}
+			if failure.Code != shamir.Code("internal") || failure.Requested != 1 || failure.VisibleThrough != 0 || failure.BlockingVersion != 1 {
+				t.Errorf("visibility refusal = %#v, want code internal and versions 1/0/1", failure)
+			}
+		})
+	}
+}
+
+func TestParseNamedReplyChecksTheRequestedVersionOfATimeout(t *testing.T) {
+	request := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"users":{"from":"users","temporal":{"kind":"as_of","at":{"version":1}}}}}}`)
+	for _, requested := range []string{`"invalid"`, `-1`, `1.5`, `null`} {
+		text := `{"kind":"as_of_visibility_timeout","code":"internal","requested":` + requested + `,"visible_through":0,"blocking_version":1}`
+		_, err := shamir.ParseNamedReply([]byte(text), request)
+		var failure *shamir.Error
+		if !errors.As(err, &failure) || failure.Code != shamir.ErrProtocol || failure.Place != "$.requested" {
+			t.Errorf("requested %s: %v, want a protocol error at $.requested", requested, err)
+		}
+	}
+	// The server may leave out all three positions.
+	_, err := shamir.ParseNamedReply([]byte(`{"kind":"as_of_visibility_timeout","code":"internal"}`), request)
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || failure.Code != "internal" || failure.Requested != 0 {
+		t.Errorf("a timeout without positions: %v", err)
+	}
+}
+
+func TestParseNamedReplyRejectsAsOfTimeoutWithoutAsOfRead(t *testing.T) {
+	for _, requestText := range []string{
+		`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"users":{"from":"users"}}}}`,
+		`{"op":"tx_execute","query_version":5,"db":"app","tx_handle":41,"batch":{"id":1,"queries":{"users":{"from":"users"}}}}`,
+	} {
+		if reply, err := shamir.ParseNamedReply([]byte(`{"kind":"as_of_visibility_timeout","code":"internal","message":"Internal error","requested":1,"visible_through":0,"blocking_version":1}`), shamir.NamedJSON(requestText)); reply != nil || !errors.Is(err, shamir.ErrProtocol) {
+			t.Errorf("timeout accepted for request %s: reply=%+v err=%v", requestText, reply, err)
+		}
 	}
 }
 

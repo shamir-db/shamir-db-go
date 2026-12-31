@@ -466,7 +466,8 @@ func (s *Server) after(d time.Duration) uint64 {
 	if s.Now != nil {
 		now = s.Now
 	}
-	return uint64(now().Add(d).UnixNano())
+	end := now().Add(d)
+	return uint64(end.Unix())*uint64(time.Second) + uint64(end.Nanosecond())
 }
 
 func random32() (out [32]byte) {

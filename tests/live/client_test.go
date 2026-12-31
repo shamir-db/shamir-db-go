@@ -271,7 +271,7 @@ func TestStructsAreRecords(t *testing.T) {
 		t.Errorf("after the write-back minus zero is %v", pair[0])
 	}
 
-	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		found, err := tx.Run(ctx, query.From("travellers").Where(isNamed("Ada")))
 		if err != nil {
 			return err
@@ -353,6 +353,81 @@ func TestUpdateToARowOfAResult(t *testing.T) {
 	want := map[string]any{"name": "Ada", "age": int64(37), "home": map[string]any{"city": "Paris"}, "most": uint64(math.MaxUint64), "nick": "k"}
 	if len(rows) != 1 || !reflect.DeepEqual(rows[0].Fields, want) {
 		t.Errorf("got %+v, want %v", rows, want)
+	}
+}
+
+func TestTransactionErrorOutcomes(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "orders")
+	mustRun(t, client, db, query.Insert("orders", map[string]any{"number": 1, "total": 30}))
+	check := func(name string, err error, code shamir.Code) {
+		t.Helper()
+		var failure *shamir.Error
+		if !errors.As(err, &failure) || failure.Code != code || failure.Outcome != shamir.NotApplied {
+			t.Errorf("%s: got %v, want %s and not applied", name, err, code)
+		}
+	}
+
+	_, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
+		result, err := tx.Run(ctx, query.From("orders").Where(query.Field("number").Eq(999)))
+		if err != nil {
+			return err
+		}
+		_, err = shamir.Decode[struct {
+			Number int `shamir:"number"`
+		}](result)
+		return err
+	})
+	check("missing record through Transact", err, shamir.ErrNotFound)
+
+	callbackReturned := &shamir.Error{Code: shamir.ErrDecode, Message: "callback failed", Outcome: shamir.Applied}
+	_, err = client.Transact(patient(t), db, func(context.Context, *shamir.Tx) error { return callbackReturned })
+	var callbackCopy *shamir.Error
+	if err != callbackReturned || !errors.As(err, &callbackCopy) || callbackCopy != callbackReturned || callbackCopy.Outcome != shamir.Applied {
+		t.Errorf("Transact callback error is %+v, original is %+v", callbackCopy, callbackReturned)
+	}
+
+	_, err = client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
+		result, err := tx.Run(ctx, query.From("orders"))
+		if err != nil {
+			return err
+		}
+		_, err = shamir.Decode[struct {
+			Total string `shamir:"total"`
+		}](result)
+		return err
+	})
+	check("misfit through Transact", err, shamir.ErrDecode)
+
+	tx, err := client.Begin(patient(t), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, err := tx.Run(patient(t), query.From("orders"))
+	if err != nil {
+		_ = tx.Rollback(context.Background())
+		t.Fatal(err)
+	}
+	row := result.Rows[0]
+	decodeMisfit := func(answer shamir.Answer) *shamir.Error {
+		_, err := shamir.Decode[struct {
+			Total string `shamir:"total"`
+		}](answer)
+		var failure *shamir.Error
+		errors.As(err, &failure)
+		return failure
+	}
+	if failure := decodeMisfit(result); failure == nil || failure.Outcome != shamir.NotApplied {
+		t.Errorf("manual transaction while open: %v", failure)
+	}
+	if err := tx.Rollback(patient(t)); err != nil {
+		t.Fatal(err)
+	}
+	if failure := decodeMisfit(result); failure == nil || failure.Outcome != shamir.NotApplied {
+		t.Errorf("manual transaction result after rollback: %v", failure)
+	}
+	if failure := decodeMisfit(row); failure == nil || failure.Outcome != shamir.NotApplied {
+		t.Errorf("manual transaction copied row after rollback: %v", failure)
 	}
 }
 

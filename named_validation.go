@@ -177,9 +177,9 @@ func checkNamedRef(ref *schema.Ref, raw any, at string) error {
 		}
 		return namedShape(at, "the reply member is bytes")
 	case schema.OpNonZeroText:
-		text, ok := raw.(string)
-		if !ok || text == "" || text == "0" || text[0] == '0' || !decimalDigits(text) {
-			return namedShape(at, "the reply member is nonzero decimal text")
+		number, ok := namedUnsigned(raw)
+		if !ok || number == 0 {
+			return namedShape(at, "the reply member is a nonzero unsigned integer")
 		}
 	case schema.OpFixedBytes:
 		view, err := tree.Look(raw, &tree.Place{})
@@ -238,6 +238,11 @@ func checkNamedType(typ *schema.Type, raw any, at string) error {
 	}
 	if typ.Name == "QueryResult" {
 		return checkNamedQueryResult(typ, raw, at)
+	}
+	if typ.Name == "DdlOpStatus" {
+		if err := checkNamedDdlOpStatus(raw, at); err != nil {
+			return err
+		}
 	}
 	if typ.Name == "TransactionInfo" {
 		return checkNamedTransactionInfo(typ, raw, at)
@@ -403,21 +408,15 @@ func checkNamedEnum(typ *schema.Type, raw any, at string) error {
 }
 
 func namedVariant(typ *schema.Type, name string) *schema.Variant {
+	if typ.Name == "DdlOpState" {
+		return typ.Variant(name)
+	}
 	for _, variant := range typ.Variants() {
 		if normalizedVariantName(variant.Name) == normalizedVariantName(name) {
 			return variant
 		}
 	}
 	return nil
-}
-
-func decimalDigits(text string) bool {
-	for _, digit := range text {
-		if digit < '0' || digit > '9' {
-			return false
-		}
-	}
-	return text != ""
 }
 
 func normalizedVariantName(name string) string {
@@ -595,6 +594,15 @@ func checkNamedQueryResult(typ *schema.Type, raw any, at string) error {
 	if err := checkNamedStruct(typ.Members, members, at, typ.Flags.Strict); err != nil {
 		return err
 	}
+	if opID, given := members["op_id"]; given && opID != nil {
+		text, ok := opID.(string)
+		if !ok {
+			return namedShape(at+".op_id", "the operation id is a record id in text")
+		}
+		if _, err := value.ParseRecordID(text); err != nil {
+			return namedShape(at+".op_id", "the operation id is a valid record id")
+		}
+	}
 	if receipt, given := members["receipt"]; given && receipt == nil {
 		return namedShape(at+".receipt", "a present transaction receipt is not null")
 	}
@@ -612,6 +620,9 @@ func checkNamedTransactionInfo(typ *schema.Type, raw any, at string) error {
 	if !ok {
 		return namedShape(at, "the reply member is an object")
 	}
+	if visibility, given := members["visibility"]; given && visibility == nil {
+		return namedShape(at+".visibility", "a present visibility observation is not null")
+	}
 	for _, member := range typ.Members.All() {
 		given, exists := members[member.Name]
 		if exists && member.Type.Op == schema.OpUnsigned {
@@ -627,15 +638,21 @@ func checkNamedTransactionInfo(typ *schema.Type, raw any, at string) error {
 			continue
 		}
 		if !exists {
-			if !member.Optional && member.Default == nil {
-				return namedShape(at+"."+member.Name, "the reply has this required member")
+			if member.Name == "visibility" || member.Optional || member.Default != nil {
+				continue
+			}
+			return namedShape(at+"."+member.Name, "the reply has this required member")
+		}
+		if member.Name == "reason" {
+			if given != nil {
+				return namedShape(at+".reason", "a committed transaction has no abort reason")
 			}
 			continue
 		}
-		if member.Name == "reason" || member.Name == "error" {
+		if member.Name == "error" {
 			if given != nil {
 				if _, ok := given.(string); !ok {
-					return namedShape(at+"."+member.Name, "a transaction fault is a code in text")
+					return namedShape(at+".error", "a transaction warning is a code in text")
 				}
 			}
 			continue
@@ -652,10 +669,53 @@ func checkNamedPendingVisibility(raw any, at string) error {
 	if !ok {
 		members, ok = raw.(map[string]any)
 	}
-	if !ok || members["state"] != "pending" {
-		return nil
+	if !ok {
+		return namedShape(at, "the reply member is a visibility object")
 	}
-	return checkNamedPendingVersions(members["visible_through"], members["blocking_version"], at)
+	state, ok := members["state"].(string)
+	if !ok {
+		return namedShape(at+".state", "the visibility state is a canonical variant")
+	}
+	switch state {
+	case "visible":
+		for name := range members {
+			if name != "state" {
+				return namedShape(at+"."+name, "visible visibility has no additional members")
+			}
+		}
+		return nil
+	case "pending":
+		for name := range members {
+			if name != "state" && name != "visible_through" && name != "blocking_version" && name != "reason" {
+				return namedShape(at+"."+name, "pending visibility has no unknown member")
+			}
+		}
+		reason, ok := members["reason"].(string)
+		if !ok || reason != "timeout" && reason != "reopen_required" {
+			return namedShape(at+".reason", "the pending visibility reason is a canonical variant")
+		}
+		return checkNamedPendingVersions(members["visible_through"], members["blocking_version"], at)
+	default:
+		return namedShape(at+".state", "the visibility state is a canonical variant")
+	}
+}
+
+func checkNamedDdlOpStatus(raw any, at string) error {
+	members, ok := namedMembers(raw)
+	if !ok {
+		members, ok = raw.(map[string]any)
+	}
+	if !ok {
+		return namedShape(at, "the DDL operation status is an object")
+	}
+	text, ok := members["op_id"].(string)
+	if !ok {
+		return namedShape(at+".op_id", "the operation id is a record id in text")
+	}
+	if _, err := value.ParseRecordID(text); err != nil {
+		return namedShape(at+".op_id", "the operation id is a valid record id")
+	}
+	return nil
 }
 
 func checkNamedPendingVersions(visibleRaw, blockingRaw any, at string) error {

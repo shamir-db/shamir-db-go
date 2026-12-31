@@ -105,6 +105,16 @@ func storesNothing(err error) error {
 	return err
 }
 
+// changesNothing is the error of a request before which nothing can be in effect: also a reply
+// that says the server has carried it out.
+func changesNothing(err error) error {
+	var failure *Error
+	if errors.As(err, &failure) {
+		failure.Outcome = NotApplied
+	}
+	return err
+}
+
 // isOver reports whether a link takes no more requests.
 func isOver(l *link.Link) bool {
 	select {

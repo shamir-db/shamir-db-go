@@ -32,6 +32,7 @@ type passwordLogin struct {
 	binding  identity.Binding
 	trust    identity.Trust
 	now      clock
+	since    stopwatch
 	random   io.Reader
 
 	nonce     [32]byte
@@ -41,9 +42,10 @@ type passwordLogin struct {
 	// rotation leads from the pin to the key of the server, change says that one is under way.
 	rotation, change *fault.Rotation
 
-	sessionID [32]byte
-	upgrade   bool
-	holder    credential.Holder
+	sessionID     [32]byte
+	upgrade       bool
+	holder        credential.Holder
+	challengeAtNS uint64
 }
 
 // NewPassword prepares a login with a password: SCRAM version 2 over the
@@ -88,6 +90,7 @@ func (p *passwordLogin) start() ([]byte, error) {
 // onChallenge proves the password only to a server that has passed the check.
 func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	const step = "challenge"
+	began := time.Now()
 	c, err := frame.ReadChallenge(in)
 	if err != nil {
 		return nil, err
@@ -96,6 +99,7 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 	if err != nil {
 		return nil, at(step, err)
 	}
+	p.challengeAtNS = now
 	if p.rotation, err = identity.CheckChallenge(c, p.nonce, p.binding, p.trust, now); err != nil {
 		return nil, err
 	}
@@ -108,14 +112,33 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 		return nil, at(step, err)
 	}
 	p.password.Wipe()
-	// Argon2id does not look at ctx: no proof leaves after the deadline.
+	// Argon2id does not look at ctx: no proof leaves after the deadline. The wall clock may be
+	// set, so the time is measured too.
+	window := passwordWindow(c.KDF.Time)
+	inTime := func() error {
+		now, err := p.now.nowNS()
+		if err != nil {
+			return at(step, err)
+		}
+		if p.since.of(began) >= window {
+			return expired(step)
+		}
+		if now >= p.challengeAtNS && now-p.challengeAtNS >= uint64(window) {
+			return ahead(step)
+		}
+		return nil
+	}
+	if err := inTime(); err != nil {
+		return nil, err
+	}
 	if err := p.stopped(ctx); err != nil {
 		return nil, at(step, err)
 	}
+	p.Handshake.setProofCheck(inTime)
 	p.serverKey = c.ServerKey
 	p.message = identity.AuthMessage(p.account, c, p.nonce, p.binding, frame.LoginVersion)
 	p.await(p.onAuthOK, frame.MaxBeforeLogin, loginRefused("auth_ok",
-		"wrong account or password, or the account is locked after repeated failures"))
+		"wrong account or password"))
 	return frame.ClientProof(p.keys.Proof(p.message))
 }
 
@@ -130,7 +153,7 @@ func (p *passwordLogin) onAuthOK(_ context.Context, in []byte) ([]byte, error) {
 		return nil, err
 	}
 	if !p.keys.VerifyServer(p.message, ok.ServerProof) {
-		return nil, identity.Refuse(fault.CodeServerProof, step, "the server does not know the account's keys", ok.ServerKey)
+		return nil, identity.Proved(fault.CodeServerProof, step, "the server does not know the account's keys", ok.ServerKey)
 	}
 	p.accept()
 	if p.rotation != nil {
@@ -165,7 +188,7 @@ func (p *passwordLogin) onActivation(_ context.Context, in []byte) ([]byte, erro
 		return nil, at(step, err)
 	}
 	if now > c.ExpiresAtNS {
-		return nil, expired(step)
+		return nil, ahead(step)
 	}
 	key, err := ActivationKey(p.keys.Client, p.message)
 	if err != nil {

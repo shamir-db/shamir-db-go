@@ -174,12 +174,20 @@ bytes: []uint8 [0 255]
 | slices | list | `[]any` |
 | `map[string]any`, `value.Object`, structs | object | `map[string]any` |
 | `value.Decimal`, `value.RecordID` | their text | `string`; a struct field of the type reads it again |
-| `time.Time` in a struct | its text | `string`; a struct field of the type reads it again |
-| `time.Time` in a map | refused: write a text or a number | `string` or `int64` |
+| `time.Time` in a struct | RFC3339Nano text | a struct field of that type reads it again |
+| `time.Time` in a map | refused: use formatted text or an integer | `string` or `int64` |
+| `time.Duration` in a struct | signed integer nanoseconds | `int64` |
 
-A field of a struct may also have a type that is based on one of these, such as
-`type Level string`, and any type that has `MarshalText` and `UnmarshalText`. In a map they are
-converted first.
+
+A `time.Time` and a `time.Duration` are distinct. A `time.Time` in a struct has the RFC3339Nano text
+form above; it is refused in a map. A `time.Duration` in a struct is written as signed integer
+nanoseconds; administrative receipt duration members decode from the unit named by each member. A
+`time.Duration` does not mean a date or timestamp. When putting one in a map, convert it explicitly
+into an integer in the intended unit, for example `int64(d)` for nanoseconds or
+`int64(d / time.Millisecond)` for milliseconds.
+
+A field of a struct may also have a type that is based on one of these, such as `type Level string`,
+and any type that has `MarshalText` and `UnmarshalText`. In a map they are converted first.
 
 A few values can be read and not written: a `big.Int` beyond 64 bits, which another program has
 stored as a text, and a `value.Decimal` with an exponent or a `+`. They are refused, not changed.
@@ -191,12 +199,31 @@ and comes back as it was, but the server compares it as a text, where "9" comes 
 amounts are compared or added up, store an integer of the smallest unit: 1990 cents. A text from
 outside becomes a decimal by `value.ParseDecimal`, which refuses what is none.
 
-**Times.** A `time.Time` in a struct is stored as a text, `2026-03-01T09:30:00Z`; in a map
-`t.Format(time.RFC3339Nano)` gives the same. The offset of its place stays in the text, so call
-`t.UTC()` where all of them should look alike; an offset with seconds, as old local times have it,
-is refused. Such texts are for reading, not for ranges or an order, not even in UTC: as a text
-`09:30:00.5Z` comes before `09:30:00Z`. Where times are compared, store an integer, `t.UnixMilli()`
-in a field of the type `int64`: the function `query.Fn("datetime/now")` counts in milliseconds too.
+**Times.** A `time.Time` in a struct is stored as text, `2026-03-01T09:30:00Z`; in a map,
+`t.Format(time.RFC3339Nano)` gives the same. Its offset is preserved, so call `t.UTC()` where all
+values should look alike; offsets with seconds, as old local times have, are refused. A time in a
+map is refused: put its formatted text or an integer there. Text timestamps are for reading, not for
+ranges or ordering, even in UTC: as text, `09:30:00.5Z` comes before `09:30:00Z`. For comparisons,
+store an integer, `t.UnixMilli()` in an `int64` field; `query.Fn("datetime/now")` counts in
+milliseconds too. `time.Duration` is a signed integer number of nanoseconds, not a timestamp;
+convert it explicitly to the intended integer unit before putting it in a map.
+
+## Administrative receipt times
+
+Administrative receipts, root replies, and the query-result index status described here decode temporal wire members; record fields and
+function values do not, even when a field is named `created_at_ns` or `time_ns`. The Unix-nanosecond
+timestamps `started_at_unix_ns`, `next_run_unix_ns`, `time_ns`, `timestamp_ns`, `created_at_ns`,
+`revoked_at_ns` and `expires_at_ns` decode to UTC `time.Time`; `completed_at` and
+`completed_at_restart` are Unix milliseconds and decode to UTC `time.Time`. In `receipt.IndexWork`,
+`receipt.IndexWorkState`'s `CompletedAt` is a `*time.Time` for either successful state, including success via crash recovery. A query result's `CompletedAt` on `shamir.Result` is `*time.Time` as well. `receipt.AuthKeyEnrollmentChallenge` has `ExpiresAt` as a `time.Time` decoded from Unix nanoseconds. For the deadline of a signed rotation, use `Until` on `shamir.KeyChange` (`time.Time`). `applied_at_unix_micros`
+is Unix microseconds and decodes to UTC `time.Time`. The durations `idle_ns`,
+`elapsed_ns`, `open_ns`, `total_nanos`, `receipt_age_ns`, `first_pending_age_ns` and `sync_duration_ns`
+are nanoseconds; `uptime_ms` and `ttl_ms` are milliseconds; `max_age_secs`,
+`changelog_retention_max_age_secs`, `interval_seconds` and `expires_in_secs` are seconds. They decode
+to `time.Duration` in those units. An absent or null optional time or duration remains nil; an absent
+non-pointer field remains zero. When decoded as `time.Duration`, `max_age_secs`, `ttl_ms` and
+`changelog_retention_max_age_secs` saturate at the maximum `time.Duration`; an excessive count for
+any other duration field is a decode error.
 
 ## When a value does not fit
 

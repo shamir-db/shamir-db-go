@@ -218,7 +218,7 @@ func TestTagsAndGoValues(t *testing.T) {
 		{`{"$bin": ""}`, []byte{}, View{Kind: Bytes, Bytes: []byte{}}},
 		{`{"$bin": "-_8"}`, []byte{0xfb, 0xff}, View{Kind: Bytes, Bytes: []byte{0xfb, 0xff}}},
 		{"[1]", value.List{int64(1)}, View{Kind: List, Items: []any{int64(1)}}},
-		{`{"$set": [1]}`, value.Set{int64(1)}, View{Kind: Set, Items: []any{int64(1)}}},
+		{`{"$set": [1]}`, SetValue{int64(1)}, View{Kind: Set, Items: []any{int64(1)}}},
 	} {
 		parsed, err := Parse([]byte(test.text))
 		if err != nil {
@@ -319,7 +319,7 @@ func TestTagsThatAreWrong(t *testing.T) {
 
 func TestCheckOfAGoTree(t *testing.T) {
 	good := object("a", []any{nil, true, int64(1), uint64(1), 1.5, "x", []byte{1}, *bigInt("1"), bigInt("1"), value.Decimal("1"), value.RecordID{}},
-		"b", value.List{value.Set{map[string]any{"k": value.Object{}}}})
+		"b", value.List{SetValue{map[string]any{"k": value.Object{}}}})
 	if err := Check(good); err != nil {
 		t.Error(err)
 	}
@@ -348,9 +348,9 @@ func TestCheckOfAGoTree(t *testing.T) {
 		{int(1), KindShape, "$", "the Go type int"},
 		{object("a", []any{float32(1)}), KindShape, "$.a[0]", "the Go type float32"},
 		{object("a", (*big.Int)(nil)), KindShape, "$.a", "no form"},
-		{value.List{value.FieldMap{}}, KindShape, "$[0]", "FieldMap"},
+		{value.List{int(1)}, KindShape, "$[0]", "the Go type int"},
 		{map[string]any{"a": whole(1), "b": struct{}{}}, KindShape, "$.a", "no form"},
-		{value.Set{"\xff"}, KindShape, "$[0]", "UTF-8"},
+		{SetValue{"\xff"}, KindShape, "$[0]", "UTF-8"},
 		{map[string]any{"\xff": nil}, KindShape, "$", "UTF-8"},
 		{object("\xff", nil), KindShape, "$", "UTF-8"},
 		{[]any{object("a", nil, "b", nil, "a", nil)}, KindShape, "$[0].a", "given twice"},

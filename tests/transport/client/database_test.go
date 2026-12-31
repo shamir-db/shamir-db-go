@@ -12,9 +12,11 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/ids"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -524,6 +526,142 @@ func aborted(id uint64, fault int) any {
 
 func isRefused(reply any, fault int) bool {
 	return member(member(reply, replyError), 0) == any(uint64(fault))
+}
+
+// Callback errors keep the outcome of the operation that made them.
+func TestTransactCallbackOutcomes(t *testing.T) {
+	applied := &shamir.Error{Code: "external", Message: "external", Outcome: shamir.Applied}
+	wrapped := fmt.Errorf("wrapped: %w", applied)
+	for _, test := range []struct {
+		name    string
+		setup   func(*ledger)
+		run     func(context.Context, *shamir.Tx) error
+		called  bool
+		code    shamir.Code
+		outcome shamir.Outcome
+		exact   error
+	}{
+		{"malformed begin", func(l *ledger) {
+			l.begin = func(*asked) (any, error) { return m(replyOpened, m(0, "bad", 1, 40, 2, "snapshot")), nil }
+		}, func(context.Context, *shamir.Tx) error { return nil }, false, shamir.ErrProtocol, shamir.NotApplied, nil},
+		{"misfit", nil, func(ctx context.Context, tx *shamir.Tx) error {
+			result, err := tx.Run(ctx, users("name"))
+			if err != nil {
+				return err
+			}
+			_, err = shamir.Decode[struct {
+				Name int `shamir:"name"`
+			}](result)
+			return err
+		}, true, shamir.ErrDecode, shamir.NotApplied, nil},
+		{"missing record", func(l *ledger) {
+			l.batch = func(*asked) (any, error) {
+				return m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{})), 2, []any{[]any{uint64(0)}}, 4, 5))), nil
+			}
+		}, func(ctx context.Context, tx *shamir.Tx) error {
+			result, err := tx.Run(ctx, users("name"))
+			if err != nil {
+				return err
+			}
+			_, err = shamir.Decode[struct{}](result)
+			return err
+		}, true, shamir.ErrNotFound, shamir.NotApplied, nil},
+		{"missing alias", nil, func(ctx context.Context, tx *shamir.Tx) error {
+			results, err := tx.Execute(ctx, query.NewBatch().Add("a", users("name")))
+			if err != nil {
+				return err
+			}
+			_, err = shamir.Decode[struct{}](results.Get("missing"))
+			return err
+		}, true, shamir.ErrDecode, shamir.OutcomeUnknown, nil},
+		{"admin", nil, func(ctx context.Context, tx *shamir.Tx) error {
+			result, err := tx.Run(ctx, ddl.CreateTable("new"))
+			if err != nil {
+				return err
+			}
+			_, err = shamir.Decode[int](result)
+			return err
+		}, true, shamir.ErrDecode, shamir.Applied, nil},
+		{"mixed", func(l *ledger) { l.batch = func(*asked) (any, error) { return m(replyInTx, m(0, "bad")), nil } }, func(ctx context.Context, tx *shamir.Tx) error {
+			_, err := tx.Execute(ctx, query.NewBatch().Add("admin", ddl.CreateTable("new")).Add("write", query.Insert("users", map[string]any{"name": "Ada"})))
+			return err
+		}, true, shamir.ErrProtocol, shamir.OutcomeUnknown, nil},
+		{"external applied", nil, func(context.Context, *shamir.Tx) error { return applied }, true, "", shamir.OutcomeUnknown, applied},
+		{"wrapped external", nil, func(context.Context, *shamir.Tx) error { return wrapped }, true, "", shamir.OutcomeUnknown, wrapped},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			d := newDatabase("name")
+			l := playTransactions(d)
+			if test.setup != nil {
+				test.setup(l)
+			}
+			client, _ := start(t, d)
+			called := false
+			_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error { called = true; return test.run(ctx, tx) })
+			if called != test.called {
+				t.Errorf("callback ran %v, want %v", called, test.called)
+			}
+			if test.exact != nil {
+				if err != test.exact {
+					t.Errorf("got %v, want the same error %v", err, test.exact)
+				}
+				return
+			}
+			wantError(t, test.name, err, test.code, test.outcome)
+		})
+	}
+}
+
+// FetchTx decodes the result of an operation in the transaction it is given.
+func TestFetchTx(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	type user struct {
+		Name string `shamir:"name"`
+	}
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		got, err := shamir.FetchTx[user](ctx, tx, users("name"))
+		if err == nil && got.Name != "Ada" {
+			t.Errorf("got %+v", got)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "commit 1")
+}
+
+func TestFetchTxWithoutARecordInATransaction(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	l.batch = func(*asked) (any, error) {
+		return m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{})), 2, []any{[]any{uint64(0)}}, 4, 5))), nil
+	}
+	client, _ := start(t, d)
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := shamir.FetchTx[struct {
+			Name string `shamir:"name"`
+		}](ctx, tx, users("name"))
+		return err
+	})
+	wantError(t, "a transaction fetch with no record", err, shamir.ErrNotFound, shamir.NotApplied)
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "rollback 1")
+}
+
+func TestFetchTxWithAMisfitInATransaction(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := shamir.FetchTx[struct {
+			Name int `shamir:"name"`
+		}](ctx, tx, users("name"))
+		return err
+	})
+	wantError(t, "a transaction fetch with a misfit", err, shamir.ErrDecode, shamir.NotApplied)
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "rollback 1")
 }
 
 // A request about a transaction is refused, or the server fails over it, and mostly nobody waits

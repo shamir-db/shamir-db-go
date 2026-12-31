@@ -140,7 +140,7 @@ func transactions(t *testing.T, client, other *shamir.Client) {
 		}
 		return rows[0].Fields["left"]
 	}
-	done, err := shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
+	done, err := client.Transact(patient(t), db, func(ctx context.Context, tx *shamir.Tx) error {
 		if _, err := tx.Run(ctx, query.Update("accounts", map[string]any{"left": 70}, named("Ada"))); err != nil {
 			return err
 		}

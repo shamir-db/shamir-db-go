@@ -1,3 +1,9 @@
+// Package tree reads the input of a named request: strict JSON text, or a tree of Go
+// values that was never text. Both give the same tree, so one walk serves them: nil, bool,
+// int64, float64, string, []any, value.List and value.Object. SetValue marks an explicit
+// set in named form. The text writes values that JSON cannot hold as tags, such as
+// {"$u64": "18446744073709551615"}; a Go tree holds values such as uint64, big.Int,
+// value.Decimal, []byte and map[string]any directly. Look makes one View of both.
 package tree
 
 import (
@@ -9,6 +15,9 @@ import (
 
 	"github.com/shamir-db/shamir-db-go/value"
 )
+
+// SetValue is an internal marker for an explicit set in request JSON.
+type SetValue []any
 
 // Check bounds a tree of Go values the way Parse bounds a text, and refuses the Go types
 // that have no form in a request.
@@ -47,7 +56,7 @@ func (c *checker) value(node any) error {
 		return c.items(node)
 	case value.List:
 		return c.items(node)
-	case value.Set:
+	case SetValue:
 		return c.items(node)
 	case value.Object:
 		if err := c.path.checkNames(node); err != nil {
@@ -212,6 +221,8 @@ func ItemsOf(node any) (items []any, ok bool) {
 	case []any:
 		return node, true
 	case value.List:
+		return node, true
+	case SetValue:
 		return node, true
 	}
 	return nil, false

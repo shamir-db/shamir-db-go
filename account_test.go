@@ -202,6 +202,19 @@ func TestAccountInOtherLetters(t *testing.T) {
 	}
 }
 
+// A session deadline above the signed nanosecond range remains an absolute UTC time.
+func TestSessionDeadlineBeyondMaxInt64Nanoseconds(t *testing.T) {
+	want := time.Unix(9_223_372_036, 978_232_596).UTC()
+	server, addr := serve(t, nil, func(server *peer.Server) {
+		server.Now = func() time.Time { return want.Add(-8 * time.Hour) }
+	})
+	client := open(t, server, addr, shamir.Key(peer.Account, peer.KeyID, server.Signer()))
+	got := client.Session().Ends
+	if !got.Equal(want) || got.Location() != time.UTC {
+		t.Errorf("session ends at %v (%v), want %v (UTC)", got, got.Location(), want)
+	}
+}
+
 // What the client knows of the server, with a change of its key that is under way.
 func TestSessionOfTheClient(t *testing.T) {
 	server, addr := serve(t, nil)
@@ -223,7 +236,7 @@ func TestSessionOfTheClient(t *testing.T) {
 				t.Fatalf("%s: %v", name, err)
 			}
 			session := client.Session()
-			if session.Pin != present || session.Change == nil || session.Change.Previous != old || session.Change.TransitionUntilNS == 0 || session.Change.Until.UnixNano() != int64(session.Change.TransitionUntilNS) {
+			if session.Pin != present || session.Change == nil || session.Change.Previous != old || !session.Change.Until.After(time.Now()) {
 				t.Errorf("%s, with the pin %v: the session is %+v", name, pin, session)
 			}
 			if err := client.Close(patient(t)); err != nil {
@@ -553,6 +566,15 @@ func TestRefusedEnrollment(t *testing.T) {
 	wantFailure(t, "no key", err, shamir.ErrInvalid, shamir.NotApplied)
 	_, err = client.EnrollKey(patient(t), signer, "two\nlines")
 	wantFailure(t, "a label that is refused", err, shamir.ErrInvalid, shamir.NotApplied)
+	_, err = client.EnrollKey(patient(t), signer, strings.Repeat("a", 129))
+	if failure := wantFailure(t, "a label that is too long", err, shamir.ErrInvalid, shamir.NotApplied); !strings.Contains(failure.Message, "more than 128 bytes") {
+		t.Errorf("the refusal does not explain the limit: %v", failure)
+	}
+	_, err = client.EnrollKey(patient(t), signer, "", admin.ForUser(""))
+	failure := wantFailure(t, "an empty other user", err, shamir.ErrInvalid, shamir.NotApplied)
+	if failure.Place != "EnrollKey: ForUser" {
+		t.Errorf("the mistake is at %q", failure.Place)
+	}
 
 	set := func(change func()) {
 		keys.mu.Lock()

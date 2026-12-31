@@ -1,9 +1,6 @@
 package shamir
 
-import (
-	"math"
-	"time"
-)
+import "time"
 
 // Session is what the client knows of its server and of its own session there.
 type Session struct {
@@ -26,8 +23,6 @@ type Session struct {
 type KeyChange struct {
 	// Previous is the pin of the old key.
 	Previous Pin
-	// TransitionUntilNS is the exact signed rotation deadline in Unix nanoseconds.
-	TransitionUntilNS uint64
 	// Until is the end of the time in which the change can still be proved to somebody who has
 	// only the old pin. After it he is refused with ErrPinMismatch.
 	Until time.Time
@@ -55,11 +50,11 @@ func (c *Client) Session() Session {
 		Account: session.Account(), Pin: Pin(session.Pin()), QueryVersion: int(session.QueryVersion()), Ends: timeOf(session.ExpiresAtNS()),
 	}
 	if change := session.Change(); change != nil {
-		told.Change = &KeyChange{Previous: Pin(change.PreviousPin), TransitionUntilNS: change.UntilNS, Until: timeOf(change.UntilNS)}
+		told.Change = &KeyChange{Previous: Pin(change.PreviousPin), Until: timeOf(change.UntilNS)}
 	}
 	return told
 }
 
 func timeOf(nanoseconds uint64) time.Time {
-	return time.Unix(0, int64(min(nanoseconds, math.MaxInt64)))
+	return time.Unix(int64(nanoseconds/uint64(time.Second)), int64(nanoseconds%uint64(time.Second))).UTC()
 }

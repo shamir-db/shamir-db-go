@@ -57,7 +57,7 @@ func (c *Cache) dump(ctx context.Context, at address, d *Dictionary) (receipt, s
 	operation := draft.DumpNames(at.repo)
 	if d != nil {
 		if mark, whole := d.position(); whole {
-			operation = draft.DumpNamesSince(at.repo, value.FieldID(mark), d.incarnation)
+			operation = draft.DumpNamesSince(at.repo, mark, d.incarnation)
 		}
 	}
 	num, answer, refused, err := c.run(ctx, at.db, operation)

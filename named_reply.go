@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/shamir-db/shamir-db-go/internal/ids/outcome"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/value"
@@ -58,6 +59,11 @@ func ParseNamedReply(text []byte, request Request) (*Reply, error) {
 	}
 	if kind == "error" || kind == "as_of_visibility_timeout" {
 		if kind == "as_of_visibility_timeout" {
+			if requested, given := rootValues["requested"]; given {
+				if _, ok := namedUnsigned(requested); !ok {
+					return protocol(namedShape("$.requested", "a version is an unsigned integer"))
+				}
+			}
 			_, visibleGiven := rootValues["visible_through"]
 			_, blockingGiven := rootValues["blocking_version"]
 			if visibleGiven || blockingGiven {
@@ -149,7 +155,7 @@ func replyValues(node any, at *tree.Place) (any, error) {
 		copy(data, view.Bytes)
 		return data, nil
 	case tree.Set:
-		items := make(value.Set, len(view.Items))
+		items := make([]any, len(view.Items))
 		for i, item := range view.Items {
 			inner, err := replyValues(item, at.Index(i))
 			if err != nil {
@@ -237,10 +243,13 @@ func namedReplyMatches(request *named.Request, kind string) bool {
 		return true
 	}
 	if kind == "as_of_visibility_timeout" {
-		if op != "execute" || len(operations) != 1 || operations[0].Name != "from" {
+		if op != "execute" && op != "tx_execute" {
 			return false
 		}
-		for _, entry := range request.Entries() {
+		for name, entry := range request.Entries() {
+			if name != "from" {
+				continue
+			}
 			temporal, given := tree.Get(entry, "temporal")
 			if !given {
 				continue
@@ -290,7 +299,11 @@ func namedReplyOf(kind string, members map[string]any, request *named.Request) *
 	switch kind {
 	case "batch", "tx_batch":
 		response, _ := members["response"].(map[string]any)
-		results := namedResults(response["results"], operations)
+		var transaction *transactionOutcome
+		if kind == "tx_batch" {
+			transaction = &transactionOutcome{}
+		}
+		results := namedResults(response["results"], operations, transaction)
 		results.ID = response["id"]
 		results.Plan = namedPlan(response["execution_plan"])
 		results.EdgeProvenance = namedProvenance(response["edge_provenance"])
@@ -301,7 +314,7 @@ func namedReplyOf(kind string, members map[string]any, request *named.Request) *
 		reply.Results = results
 	case "cursor_page":
 		page, _ := members["page"].(map[string]any)
-		reply.Page = namedResult("", page, nil)
+		reply.Page = namedResult("", page, nil, nil)
 		reply.Cursor, reply.More = unsigned(members["cursor_id"]), members["has_more"] == true
 	case "record":
 		if record, ok := members["record"].(map[string]any); ok {
@@ -311,17 +324,32 @@ func namedReplyOf(kind string, members map[string]any, request *named.Request) *
 	return reply
 }
 
-func namedResults(raw any, operations []named.Operation) *Results {
+func namedResults(raw any, operations []named.Operation, transaction *transactionOutcome) *Results {
 	members, _ := raw.(map[string]any)
 	results := &Results{}
+	if transaction != nil {
+		results.txOutcome = transaction
+		results.effects = outcome.ForOperation(named.Operation{Name: "batch", Operations: operations}, true)
+	}
 	for i := range operations {
 		if resultMembers, ok := members[operations[i].Alias].(map[string]any); ok {
-			result := namedResult(operations[i].Alias, resultMembers, &operations[i])
+			result := namedResult(operations[i].Alias, resultMembers, &operations[i], transaction)
 			namedPlainRecordValues(result, resultMembers, &operations[i])
 			results.order = append(results.order, result)
 		}
 	}
 	return results
+}
+
+func oneOrMany(values []any) any {
+	switch len(values) {
+	case 0:
+		return nil
+	case 1:
+		return values[0]
+	default:
+		return values
+	}
 }
 
 func namedPlainRecordValues(result *Result, members map[string]any, operation *named.Operation) {
@@ -333,65 +361,71 @@ func namedPlainRecordValues(result *Result, members map[string]any, operation *n
 		return
 	}
 	isData := operation == nil || namedDataOperation(operation.Name)
-	var receipt map[string]any
 	var plain []any
+	receiptTaken := false
 	for _, record := range records {
 		fields, isObject := record.(map[string]any)
-		if isObject && !isData && receipt == nil {
-			receipt = fields
+		if isObject && isData {
 			continue
 		}
-		if isObject && isData {
+		if isObject && !isData && !receiptTaken {
+			if result.Receipt == nil {
+				result.Receipt = fields
+			}
+			receiptTaken = true
 			continue
 		}
 		plain = append(plain, record)
 	}
-	if !isData {
-		result.Receipt = receipt
-	}
-	switch len(plain) {
-	case 1:
-		result.Value = plain[0]
-	case 2:
-		result.Value = plain
-	default:
-		if len(plain) > 2 {
-			result.Value = plain
-		}
-	}
-	if operation != nil && operation.Name == "call" && len(records) == 0 {
-		result.returned = true
+	if len(plain) > 0 {
+		result.Value = oneOrMany(plain)
 	}
 }
 
-func namedResult(alias string, members map[string]any, operation *named.Operation) *Result {
+func namedResult(alias string, members map[string]any, operation *named.Operation, transaction *transactionOutcome) *Result {
 	result := &Result{Alias: alias, Skipped: members["skipped"] == true, OperationID: text(members["op_id"])}
-	if records, ok := members["records"].([]any); ok {
-		if operation != nil && !namedDataOperation(operation.Name) {
-			if len(records) > 0 {
-				result.Receipt, _ = records[0].(map[string]any)
-			}
-		} else {
-			result.Rows = make([]Row, 0, len(records))
-			for _, record := range records {
-				if row, ok := record.(map[string]any); ok {
-					result.Rows = append(result.Rows, namedRow(row))
-				}
-			}
+	if transaction != nil {
+		result.inTx = true
+		result.txOutcome = transaction
+		if operation != nil {
+			result.effects = outcome.ForOperation(*operation, true)
 		}
 	}
+	if records, ok := members["records"].([]any); ok {
+		result.returned = operation != nil && operation.Name == "call" && len(records) == 0
+		if operation == nil || namedDataOperation(operation.Name) {
+			result.Rows = make([]Row, 0, len(records))
+			var plain []any
+			for _, record := range records {
+				if row, ok := record.(map[string]any); ok {
+					rowValue := namedRow(row)
+					rowValue.txOutcome = result.txOutcome
+					result.Rows = append(result.Rows, rowValue)
+				} else {
+					plain = append(plain, record)
+				}
+			}
+			if len(plain) > 0 {
+				result.Value = oneOrMany(plain)
+			}
+		} else if len(records) > 0 {
+			result.Receipt, _ = records[0].(map[string]any)
+		}
+	}
+
 	if value, ok := members["value"]; ok {
 		if operation != nil && operation.Name == "batch" {
-			result.Results = namedResults(value, operation.Operations)
+			result.Results = namedResults(value, operation.Operations, transaction)
 		} else if operation != nil && operation.Name == "for_each" {
 			if turns, ok := value.([]any); ok {
 				result.Turns = make([]*Results, len(turns))
 				for i, turn := range turns {
-					result.Turns[i] = namedResults(turn, operation.Operations)
+					result.Turns[i] = namedResults(turn, operation.Operations, transaction)
 				}
 			}
 		} else {
-			result.Value, result.returned = value, operation != nil && operation.Name == "call"
+			result.Value = value
+			result.returned = operation != nil && operation.Name == "call"
 		}
 	}
 	if page, ok := members["pagination"].(map[string]any); ok {
@@ -417,7 +451,7 @@ func namedResult(alias string, members map[string]any, operation *named.Operatio
 			result.Corrupt = append(result.Corrupt, CorruptRecord{Table: text(record["table"]), ID: recordID(text(record["id"]))})
 		}
 	}
-	result.State, result.StateFault, result.CompletedAt, result.CompletedAtRestart = indexState(members["ddl_status"])
+	result.State, result.StateFault, result.CompletedAt = indexState(members["ddl_status"])
 	return result
 }
 

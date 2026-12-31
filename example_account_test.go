@@ -104,7 +104,7 @@ func ExampleClient_Do_sessions() {
 		log.Fatal(err)
 	}
 	for _, session := range sessions.Page.Rows {
-		fmt.Println(session.Transport, "since", time.Unix(0, int64(session.CreatedAt)), "idle for", time.Duration(session.IdleNanos))
+		fmt.Println(session.Transport, "since", session.CreatedAt, "idle for", session.Idle)
 	}
 	// The session of this client ends too. Its next request would open another one.
 	if _, err := client.Do(ctx, admin.LogoutEverywhereRequest()); err != nil {

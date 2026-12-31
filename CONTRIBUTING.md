@@ -274,12 +274,13 @@ clears up an unknown outcome. Everything else is a request for `Client.Do`, or a
 |---|---|
 | `connect`, `connectLocal`, `connectWithKey`, `connectLocalWithKey` | `shamir.Open` with `shamir.Password` or `shamir.Key`; address selects transport, and `shamir.Option`s configure pinning, trust and timeouts |
 | `ping`, `setKeepalive` | `(*shamir.Client).Ping`, `shamir.Limits.Quiet` |
-| `execute`, `executeWithTouch`, `executeWithReceipts`, `Db.run`, `Db.rows` | `(*shamir.Client).Execute`, `(*shamir.Client).Run`; `shamir.Fetch` decodes one operation; Go has no `executeWithReceipts` helper |
+| `execute`, `executeWithTouch`, `executeWithReceipts`, `Db.run`, `Db.rows` | `(*shamir.Client).Execute`, `(*shamir.Client).Run`; `shamir.Fetch` decodes one operation; Go has no `executeWithReceipts` helper. `Results` exposes batch `ID`, execution `Plan`, `EdgeProvenance`, `Duration` and transaction metadata; each `Result` exposes page, query `Stats`/`Explain`, versions, operation state and completion time where present |
 | `Db.query`, `Db.withRepo`, `Db.batch`, `Db.drop*` | builders in `query` and `ddl` (Go has no `Db` handle) |
 | `txBegin`, `txExecute`, `txCommit`, `txRollback`, `Db.tx` | `(*shamir.Client).Begin`, `(*shamir.Tx).Execute` / `Commit` / `Rollback`; `shamir.Transact` can retry its callback only after a proven conflict |
 | `waitForVisibility` | `(*shamir.Client).WaitVisible`; transactions can request the same wait with `shamir.TxWaitVisible` or `shamir.TxWaitVisibleFor` |
 | `changesSince` | `(*shamir.Client).ChangesSince` returns a `*shamir.Journal`; iterate `Journal.Commits(ctx)` |
 | `getRecord` | Go `(*shamir.Client).Do(query.GetRecordRequest(...))`; the reply's `Page` holds its record |
+| `ParseNamedReply`, `DoNamed` | `shamir.ParseNamedReply(answer, request)` checks a named answer against its original request and returns `*shamir.Reply` or `*shamir.Error`; `(*shamir.Client).DoNamed` sends named JSON and returns named JSON |
 | `streamCursor`, `probeCursorOp`, `Db.cursor` | Go has no separate probe operation: `(*shamir.Client).Cursor` opens and fetches the first page; `(*shamir.Cursor).Rows` streams rows, and `SetPageSize` changes later fetches (zero refused) |
 | `Db.runLive`, `subscriptions`, `pushNamer` | Go `(*shamir.Client).Subscribe` is a separate managed request. `send.go` refuses a subscription inside `Run`/`Execute`: nobody there would read the stream the server sends |
 | `operatorStatus`, `repl` | `(*shamir.Client).Do(admin.StatusRequest())`, `(*shamir.Client).Do(admin.ReplHelloRequest(...))`, `(*shamir.Client).Do(admin.ReplPullRequest(...))` |
@@ -294,13 +295,13 @@ clears up an unknown outcome. Everything else is a request for `Client.Do`, or a
 | `getDdlOpStatus` | TypeScript polls status; Go offers `admin.DDLOpStatusRequest` and wait helpers `WaitIndexChange` / `WaitIndex` |
 | `createScramUser`, `setSuperuser`, `setReplicator` | `admin.CreateScramUserRequest(...).Confirm()` and confirmed `admin.GrantSuperuserRequest` / `admin.GrantReplicatorRequest` via `Client.Do` |
 | `resolvePrincipal` | TypeScript method returns server-assigned `principal64` or errors for unknown username; Go requires listing users and matching name to `User.ID` |
-| `listAuthKeys`, `revokeAuthKey` | `admin.ListAuthKeysRequest` / `admin.RevokeAuthKeyRequest` via `Client.Do` |
-| `beginAuthKeyEnrollment`, `authKeyEnrollmentTranscript`, `addAuthKey` | `(*shamir.Client).EnrollKey`; `GenerateSigner` and `NewSigner` make/use the Ed25519 login key |
+| `listAuthKeys`, `revokeAuthKey` | `admin.ListAuthKeysRequest` / `admin.RevokeAuthKeyRequest` via `Client.Do`; `admin.ForUser(name)` targets another user's keys for a superuser |
+| `beginAuthKeyEnrollment`, `authKeyEnrollmentTranscript`, `addAuthKey` | `(*shamir.Client).EnrollKey`; pass `admin.ForUser(name)` to enroll for another user as a superuser. `receipt.AuthKeyEnrollmentChallenge.ExpiresAt` is a `time.Time` |
 | `Ed25519Keypair`, `createEd25519HolderSigner` | `shamir.GenerateSigner`, `shamir.NewSigner` |
 | `changePassword` | `(*shamir.Client).ChangePassword` with `KeepActiveKeys` or `RevokeActiveKeys` |
 | `logout`, `close`, `disconnect` | `Client.Close` closes the client; `admin.LogoutRequest` ends the current session, and `admin.LogoutEverywhereRequest` ends all sessions |
 | `kickSessions` | `admin.KickSessionRequest` / `admin.KickAllSessionsRequest` via `Client.Do` |
-| `serverPubKeyPin`, `rotationInProgress`, `serverQueryVersion`, `expiresAtNs` | `Client.Session()` exposes `Pin`, `Change`, `QueryVersion` and `Ends` |
+| `serverPubKeyPin`, `rotationInProgress`, `serverQueryVersion`, `expiresAtNs` | `Client.Session()` exposes `Pin`, `Change`, `QueryVersion` and `Ends`; a signed rotation's deadline is `Session().Change.Until` |
 | `ApplicationMigrationClient` (`status`, `plan`, `applyNext`, `resolveUnknownApply`) | `migrate.Set` with `Status`, `Plan`, and `Up` |
 
 What Go does not have, and why:

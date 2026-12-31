@@ -129,7 +129,7 @@ func TestPasswordLoginRefusesAlteredFrames(t *testing.T) {
 		{"ten elements", "challenge", func(items []any) []any { return append(items, uint64(0)) }, fault.ErrLayout},
 
 		{"server proof", "auth_ok", flip(0), fault.ErrServerProof},
-		{"changed key", "auth_ok", set(1, otherKey[:]), fault.ErrPinMismatch},
+		{"changed key", "auth_ok", set(1, otherKey[:]), fault.ErrIdentitySignature},
 		{"final signature", "auth_ok", flip(2), fault.ErrIdentitySignature},
 		{"session id", "auth_ok", flip(3), fault.ErrIdentitySignature},
 		{"expiry", "auth_ok", flip(4), fault.ErrIdentitySignature},
@@ -154,9 +154,21 @@ func TestPasswordLoginRefusesAlteredFrames(t *testing.T) {
 			s := newServer(t)
 			s.alter[c.step] = c.alter
 			h, err := s.passwordLogin(s.passwordConfig())
-			f := wantFault(t, err, c.want)
-			if errors.Is(err, fault.ErrIdentity) && (f.Server == nil || f.Server.PresentedPin == [32]byte{}) {
-				t.Error("an identity error does not name the presented pin")
+			wantFault(t, err, c.want)
+			if errors.Is(err, fault.ErrIdentity) {
+				var identityFault *fault.Error
+				if !errors.As(err, &identityFault) {
+					t.Fatal("identity fault was not typed")
+				}
+				wantPin := c.name == "server proof"
+				if (identityFault.Server != nil) != wantPin {
+					t.Errorf("%s: presented pin is %v, want-present=%v", c.name, identityFault.Server, wantPin)
+				}
+				if identityFault.Server != nil {
+					if identityFault.Server.PresentedPin != identity.PinOf(publicKey(s.key)) {
+						t.Errorf("%s: presented pin does not match the server key", c.name)
+					}
+				}
 			}
 			mustBeOver(t, h)
 		})

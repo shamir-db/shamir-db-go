@@ -20,6 +20,7 @@ const (
 	ofQuery    = "package query builds it"
 	ofSession  = "the client makes it of the secrets or the state of its session"
 	noDatabase = "db: the database has no name"
+	ofAuthKeys = "the client makes it of its session; production coverage is in keys_request_test.go"
 )
 
 // elsewhere are the operations and the requests that are not built here, and why. Every
@@ -61,6 +62,18 @@ var elsewhere = map[string]string{
 	"QueryEntry.when":               ofQuery,
 	"QueryEntry.abort_on_skip":      ofQuery,
 
+	"DbRequest::begin_auth_key_enrollment":            ofAuthKeys,
+	"DbRequest::begin_auth_key_enrollment.for_user":   ofAuthKeys,
+	"DbRequest::begin_auth_key_enrollment.algorithm":  ofAuthKeys,
+	"DbRequest::begin_auth_key_enrollment.public_key": ofAuthKeys,
+	"DbRequest::begin_auth_key_enrollment.label":      ofAuthKeys,
+	"DbRequest::add_auth_key":                         ofAuthKeys,
+	"DbRequest::add_auth_key.for_user":                ofAuthKeys,
+	"DbRequest::add_auth_key.challenge_id":            ofAuthKeys,
+	"DbRequest::add_auth_key.public_key":              ofAuthKeys,
+	"DbRequest::add_auth_key.signature":               ofAuthKeys,
+	"AuthKeyAlgorithm::ed25519":                       ofAuthKeys,
+
 	// A default is a value of package query.
 	"FilterValue": ofQuery,
 }
@@ -97,6 +110,9 @@ func TestEveryPartHasACase(t *testing.T) {
 	skipped := map[string]bool{}
 	skip := func(label string) bool {
 		_, isElsewhere := elsewhere[label]
+		if reason, exists := elsewhere[label]; exists && reason == ofAuthKeys {
+			isElsewhere = false
+		}
 		skipped[label] = skipped[label] || isElsewhere
 		return isElsewhere
 	}
@@ -106,6 +122,17 @@ func TestEveryPartHasACase(t *testing.T) {
 			t.Fatal(err)
 		}
 		maps.Copy(wanted, usage.Of(root, skip))
+	}
+	for label, reason := range elsewhere {
+		if reason != ofAuthKeys {
+			continue
+		}
+		if !wanted[label] {
+			t.Errorf("the tables have no %s, which is built elsewhere", label)
+			continue
+		}
+		skipped[label] = true
+		delete(wanted, label)
 	}
 	for label := range elsewhere {
 		if !skipped[label] {

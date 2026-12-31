@@ -113,6 +113,8 @@ type Error struct {
 	Step string
 	// Detail explains the failure to a person.
 	Detail string
+	// Late says of CodeExpired that the measured time has run out, so another try can help.
+	Late bool
 	// Server is set when Kind is Identity and the server showed a key.
 	Server *Server
 	// Err is the cause, if there is one.

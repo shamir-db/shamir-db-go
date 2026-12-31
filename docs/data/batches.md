@@ -123,14 +123,6 @@ the order is paid already
 With `query.AbortOnSkip` beside it, a skipped operation undoes the whole transaction, and the
 error has the code `skip_aborted`.
 
-`ListActivity`, `CancelRequest`, `CancelTx`, `CancelCursor`, `ListShapeStats` and
-`ResetShapeStats` are standalone control operations: each must be the only top-level operation,
-outside a transaction, and cannot be nested in a batch, loop or subscription. `ListActivity` and
-`ListShapeStats` may use `When` when used alone; no preceding operation exists for `DependsOn` to
-name. The same standalone rule applies to `ReadLog`, `ReadAudit` and `ServerMetrics`; those
-server-observation operations do not take `When` or `DependsOn`. The other control operations do
-not support execution conditions or dependencies.
-
 ## Once for each
 
 `query.ForEach` runs a batch for each item of a list. Inside of it `query.Param` is the item.

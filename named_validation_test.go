@@ -5,8 +5,10 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/receipt"
 )
 
 func requireNamedProtocolError(t *testing.T, request, reply string) {
@@ -351,4 +353,211 @@ func TestNamedReplyCursorRequiresCommittedNonNullReceipt(t *testing.T) {
 		requireNamedProtocolPlace(t, request, reply, "$.page.receipt.status")
 	}
 	requireNamedProtocolPlace(t, request, `{"kind":"cursor_page","cursor_id":5,"page":{"records":[],"receipt":null},"has_more":false}`, "$.page.receipt")
+}
+
+func TestNamedReplyCanonicalVisibilityAndCommittedWarnings(t *testing.T) {
+	commit := sharedNamedRequest(t, "tx_commit")
+	read := sharedNamedRequest(t, "execute")
+	contexts := []struct {
+		name  string
+		build func(string, bool, string, string) string
+	}{
+		{
+			name: "transaction root",
+			build: func(visibility string, includeVisibility bool, reason, warning string) string {
+				members := `"tx_id":41,"status":"committed"`
+				if includeVisibility {
+					members += `,"visibility":` + visibility
+				}
+				if reason != "" {
+					members += `,"reason":` + reason
+				}
+				if warning != "" {
+					members += `,"error":` + warning + `,"fault":{"code":"wal_durability"}`
+				}
+				return `{"kind":"tx_committed","transaction":{` + members + `}}`
+			},
+		},
+		{
+			name: "receipt",
+			build: func(visibility string, includeVisibility bool, reason, warning string) string {
+				members := `"tx_id":41,"status":"committed"`
+				if includeVisibility {
+					members += `,"visibility":` + visibility
+				}
+				if reason != "" {
+					members += `,"reason":` + reason
+				}
+				if warning != "" {
+					members += `,"error":` + warning + `,"fault":{"code":"wal_durability"}`
+				}
+				return `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"receipt":{` + members + `}}},"execution_plan":[],"execution_time_us":0}}`
+			},
+		},
+	}
+	cases := []struct {
+		name, visibility, reason, warning string
+		includeVisibility, valid          bool
+	}{
+		{name: "visibility omitted", valid: true},
+		{name: "visible", visibility: `{"state":"visible"}`, includeVisibility: true, valid: true},
+		{name: "pending timeout", visibility: `{"state":"pending","visible_through":7,"blocking_version":8,"reason":"timeout"}`, includeVisibility: true, valid: true},
+		{name: "pending reopen required", visibility: `{"state":"pending","visible_through":7,"blocking_version":8,"reason":"reopen_required"}`, includeVisibility: true, valid: true},
+		{name: "null visibility", visibility: `null`, includeVisibility: true},
+		{name: "malformed visibility", visibility: `"visible"`, includeVisibility: true},
+		{name: "noncanonical visible state", visibility: `{"state":"VISIBLE"}`, includeVisibility: true},
+		{name: "noncanonical pending state", visibility: `{"state":"PENDING"}`, includeVisibility: true},
+		{name: "malformed pending state", visibility: `{"state":"pend_ing","visible_through":7,"blocking_version":8,"reason":"timeout"}`, includeVisibility: true},
+		{name: "invalid pending reason", visibility: `{"state":"pending","visible_through":7,"blocking_version":8,"reason":"invalid"}`, includeVisibility: true},
+		{name: "pending reason is not text", visibility: `{"state":"pending","visible_through":7,"blocking_version":8,"reason":1}`, includeVisibility: true},
+		{name: "pending invariant checked after variant", visibility: `{"state":"pending","reason":"timeout"}`, includeVisibility: true},
+		{name: "committed abort reason", reason: `"aborted"`},
+		{name: "committed warning error", visibility: `{"state":"visible"}`, includeVisibility: true, warning: `"wal_durability"`, valid: true},
+	}
+	for _, context := range contexts {
+		t.Run(context.name, func(t *testing.T) {
+			request := commit
+			if context.name == "receipt" {
+				request = read
+			}
+			for _, test := range cases {
+				t.Run(test.name, func(t *testing.T) {
+					reply := context.build(test.visibility, test.includeVisibility, test.reason, test.warning)
+					if test.valid {
+						requireNamedSuccess(t, request, reply)
+					} else {
+						requireNamedProtocolError(t, request, reply)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestNamedReplyDdlOpStateVariantsAreCanonical(t *testing.T) {
+	const opID = "8C2kCzsB2fJy9MiZos1mS"
+	rootRequest := shamir.NamedJSON(`{"op":"get_ddl_op_status","db":"app","repo":"main","table":"users","op_id":"` + opID + `"}`)
+	batchRequest := shamir.NamedJSON(`{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`)
+	contexts := []struct {
+		name        string
+		request     shamir.Request
+		requestJSON string
+		path        string
+		buildReply  func(string) string
+	}{
+		{
+			name:        "root ddl_op_status",
+			request:     rootRequest,
+			requestJSON: `{"op":"get_ddl_op_status","db":"app","repo":"main","table":"users","op_id":"` + opID + `"}`,
+			path:        "$.status.state",
+			buildReply: func(state string) string {
+				return `{"kind":"ddl_op_status","status":{"op_id":"` + opID + `","kind":{"rename_index2":{"old_name":"old","new_name":"new"}},"state":` + state + `}}`
+			},
+		},
+		{
+			name:        "batch result",
+			request:     batchRequest,
+			requestJSON: `{"op":"execute","query_version":5,"db":"app","batch":{"id":1,"queries":{"a":{"create_index":"by_name","table":"users","fields":[["name"]]}}}}`,
+			path:        `$.response.results["a"].ddl_status`,
+			buildReply: func(state string) string {
+				return `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"op_id":"` + opID + `","ddl_status":` + state + `}},"execution_plan":[],"execution_time_us":0}}`
+			},
+		},
+	}
+	for _, context := range contexts {
+		t.Run(context.name, func(t *testing.T) {
+			for _, test := range []struct {
+				name  string
+				state string
+			}{
+				{"uppercase succeeded", `{"SUCCEEDED":{"completed_at":1700000000123}}`},
+				{"malformed failed", `{"f_ailed":{"fault":{"code":"internal"}}}`},
+				{"noncanonical unit", `{"IN_PROGRESS":null}`},
+			} {
+				t.Run(test.name, func(t *testing.T) {
+					requireNamedProtocolPlace(t, context.requestJSON, context.buildReply(test.state), context.path)
+				})
+			}
+
+			succeeded, err := shamir.ParseNamedReply([]byte(context.buildReply(`{"succeeded":{"completed_at":1700000000123}}`)), context.request)
+			if err != nil || succeeded == nil {
+				t.Fatalf("canonical succeeded = %+v, %v; want success", succeeded, err)
+			}
+			wantTime := time.UnixMilli(1_700_000_000_123).UTC()
+			if context.name == "batch result" {
+				result := succeeded.Results.Get("a")
+				if result == nil || result.State != "succeeded" || result.CompletedAt == nil || !result.CompletedAt.Equal(wantTime) {
+					t.Fatalf("canonical batch succeeded = %+v; want completion %v", result, wantTime)
+				}
+			} else {
+				decoded, err := shamir.Decode[receipt.IndexWork](succeeded)
+				if err != nil || decoded.Status == nil || decoded.Status.State.State != "succeeded" || decoded.Status.State.CompletedAt == nil || !decoded.Status.State.CompletedAt.Equal(wantTime) {
+					t.Fatalf("canonical root succeeded = %+v, %v; want completion %v", decoded.Status, err, wantTime)
+				}
+			}
+
+			failed, err := shamir.ParseNamedReply([]byte(context.buildReply(`{"failed":{"fault":{"code":"internal"}}}`)), context.request)
+			if err != nil || failed == nil {
+				t.Fatalf("canonical failed = %+v, %v; want success", failed, err)
+			}
+			if context.name == "batch result" {
+				result := failed.Results.Get("a")
+				if result == nil || result.State != "failed" || result.StateFault["code"] != "internal" {
+					t.Fatalf("canonical batch failed = %+v; want internal fault", result)
+				}
+			} else {
+				decoded, err := shamir.Decode[receipt.IndexWork](failed)
+				if err != nil || decoded.Status == nil || decoded.Status.State.State != "failed" || decoded.Status.State.Fault["code"] != "internal" {
+					t.Fatalf("canonical root failed = %+v, %v; want internal fault", decoded.Status, err)
+				}
+			}
+		})
+	}
+}
+
+func TestNamedReplyValidatesRecordIDOperationIDs(t *testing.T) {
+	const validID = "8C2kCzsB2fJy9MiZos1mS"
+	ddlRequest := `{"op":"get_ddl_op_status","db":"app","repo":"main","table":"users","op_id":"` + validID + `"}`
+	ddlReply := func(opID string) string {
+		return `{"kind":"ddl_op_status","status":{"op_id":` + opID + `,"kind":{"rename_index2":{"old_name":"old","new_name":"new"}},"state":{"succeeded":{"completed_at":7}}}}`
+	}
+	for _, test := range []struct {
+		name, opID string
+		valid      bool
+	}{
+		{"numeric DDL status op_id", `41`, false},
+		{"invalid DDL status string op_id", `"not-a-record-id"`, false},
+		{"valid DDL status op_id", `"` + validID + `"`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := ddlReply(test.opID)
+			if test.valid {
+				requireNamedSuccess(t, ddlRequest, reply)
+			} else {
+				requireNamedProtocolPlace(t, ddlRequest, reply, "$.status.op_id")
+			}
+		})
+	}
+
+	read := sharedNamedRequest(t, "execute")
+	resultReply := func(opID string) string {
+		return `{"kind":"batch","response":{"id":1,"results":{"a":{"records":[],"op_id":` + opID + `}},"execution_plan":[],"execution_time_us":0}}`
+	}
+	for _, test := range []struct {
+		name, opID string
+		valid      bool
+	}{
+		{"numeric query result op_id", `41`, false},
+		{"invalid query result string op_id", `"not-a-record-id"`, false},
+		{"valid query result op_id", `"` + validID + `"`, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			reply := resultReply(test.opID)
+			if test.valid {
+				requireNamedSuccess(t, read, reply)
+			} else {
+				requireNamedProtocolPlace(t, read, reply, `$.response.results["a"].op_id`)
+			}
+		})
+	}
 }

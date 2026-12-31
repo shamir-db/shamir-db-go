@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"iter"
-	"math"
 	"sync/atomic"
 	"time"
 
@@ -54,11 +53,11 @@ type Change struct {
 func (c Change) content() (content, error) {
 	switch {
 	case c.Kind == ChangeDelete:
-		return content{}, errors.New("the record was removed: only its ID is left")
+		return content{outcome: Applied}, errors.New("the record was removed: only its ID is left")
 	case c.Fields == nil && c.Other != nil:
-		return content{value: c.Other}, nil
+		return content{value: c.Other, outcome: Applied}, nil
 	case c.Fields == nil:
-		return content{}, errors.New("the change has only the key of the record")
+		return content{outcome: Applied}, errors.New("the change has only the key of the record")
 	}
 	return Row{ID: c.ID, Fields: c.Fields}.content()
 }
@@ -314,11 +313,10 @@ func (j *Journal) page(ctx context.Context) (map[string]any, error) {
 	}
 	return result.Receipt, nil
 }
-
 func commitOf(members map[string]any) Commit {
 	c := Commit{
 		Repo: text(members["repo"]), Version: unsigned(members["commit_version"]), Transaction: unsigned(members["tx_id"]),
-		Actor: actorOf(members["actor"]), Time: time.Unix(0, int64(min(unsigned(members["timestamp_ns"]), math.MaxInt64))),
+		Actor: actorOf(members["actor"]), Time: timeOf(unsigned(members["timestamp_ns"])),
 	}
 	changes, _ := members["changes"].([]any)
 	c.Changes = make([]Change, len(changes))

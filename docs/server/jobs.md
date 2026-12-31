@@ -41,6 +41,9 @@ default:
 the backup is complete
 ```
 
+For receipt timestamp and duration conversion, see
+[Values and types](../data/values.md#administrative-receipt-times).
+
 `directory` is one of the host of the server. The backup is of all databases, while the server
 goes on working, and `db` only says where the question stands. `admin.CancelBackup` ends it.
 Restoring needs a stopped server and its own command, `shamir-server restore`.
@@ -101,6 +104,10 @@ func createIndex(ctx context.Context, client *shamir.Client, db string) error {
 
 A migration does this by itself. For dropping and renaming an index there is
 `Client.WaitIndexChange`, with an id that the program gives the operation before it sends it.
+`admin.DDLOpStatusRequest` decodes to `receipt.IndexWork`: `Status` is a `*receipt.IndexOperation`
+with an `ID` of `value.RecordID`, a `Kind` of `receipt.IndexWorkKind` and a `State` of
+`receipt.IndexWorkState`. `receipt.IndexWorkState.CompletedAt` is a `*time.Time` for either successful state,
+including `succeeded_via_crash_recovery`; the index result's `shamir.Result.CompletedAt` is a `*time.Time`.
 
 ## Anything else
 

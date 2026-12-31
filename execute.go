@@ -21,8 +21,11 @@ type Request interface {
 }
 
 // NamedJSON is a request that is written as text, see NAMED_FORM.md of the server. Its field
-// names are looked up and registered like those of a builder, and `"hmac": "confirm"`
-// confirms an operation that destroys something.
+// names are looked up and registered like those of a builder. It is not a restricted or
+// read-only form: it can request every operation allowed to the logged-in user, and
+// `"hmac": "confirm"` confirms an operation that destroys something or gives rights. Do not
+// send NamedJSON made by an untrusted source unless that source is trusted to exercise all of
+// the user's rights.
 type NamedJSON string
 
 // Named gives the text as it is. It is read, and refused, when it is sent.
@@ -95,31 +98,48 @@ func (c *Client) Do(ctx context.Context, request Request) (*Reply, error) {
 	}
 	got, err := c.run(ctx, lowered, naming.Values)
 	if err != nil {
-		return nil, err
+		return nil, uncommittedYet(lowered, err)
 	}
 	return replyOf(got.reply, lowered, got.scope), nil
+}
+
+// uncommittedYet corrects the error of a batch of a transaction: its writes are not in effect
+// because the server has carried it out. Only what is administrative is.
+func uncommittedYet(request *named.Request, err error) error {
+	var failure *Error
+	if request.Op() != "tx_execute" || !errors.As(err, &failure) || failure.Outcome != Applied {
+		return err
+	}
+	if effects := outcome.Of(request); !effects.Administers() || effects.Writes() {
+		failure.Outcome = OutcomeUnknown
+	}
+	return err
 }
 
 // maxText bounds the named text of a reply. The server sends at most 16 MiB of numbers.
 const maxText = 128 << 20
 
 // DoNamed sends a request that is written as named JSON and gives the reply as named JSON,
-// for programs that pass both on. When the server has refused the request, there is an
-// *Error, and the text is the reply of the kind `error` that says the same. In a full history
-// that the user may not register the names for, see Do, the versions lack `_version` and
-// `_ts`.
+// for programs that pass both on. It can request every operation allowed to the logged-in user;
+// it is not read-only or a permissions boundary. In particular, `"hmac": "confirm"` is honored
+// and the client supplies the session's confirmation tag, including for operations that destroy
+// something or give rights. Do not pass untrusted request text to DoNamed. When the server has
+// refused the request, there is an *Error, and the text is the reply of the kind `error` that
+// says the same. In a full history that the user may not register the names for, see Do, the
+// versions lack `_version` and `_ts`.
 func (c *Client) DoNamed(ctx context.Context, request []byte) ([]byte, error) {
 	lowered, err := lower(NamedJSON(request))
 	if err != nil {
 		return nil, err
 	}
 	got, err := c.run(ctx, lowered, naming.Tree)
+	err = uncommittedYet(lowered, err)
 	if got.reply == nil {
 		return nil, err
 	}
 	text, tooLarge := got.reply.Text(maxText)
 	if tooLarge != nil && err == nil {
-		return nil, &Error{Code: ErrResultTooLarge, Message: tooLarge.Error(), Outcome: Applied, Err: tooLarge}
+		return nil, uncommittedYet(lowered, &Error{Code: ErrResultTooLarge, Message: tooLarge.Error(), Outcome: Applied, Err: tooLarge})
 	}
 	return text, err
 }

@@ -352,9 +352,19 @@ func readEvents(ctx context.Context, s *shamir.Subscription, most int) (events [
 			events = append(events, fmt.Sprintf("ready, position %v", known))
 		case shamir.EventDelivery:
 			if event.Err != nil {
-				events = append(events, "failed: "+string(event.Err.Code))
+				failure, ok := event.Err.(*shamir.Error)
+				if !ok {
+					events = append(events, "failed: unexpected event error")
+				} else {
+					events = append(events, "failed: "+string(failure.Code))
+				}
 			} else {
-				events = append(events, fmt.Sprintf("delivered %d", len(slices.Collect(event.Results.All()))))
+				var eventErr error = event.Err
+				if eventErr != nil {
+					events = append(events, "failed: non-nil healthy event error")
+				} else {
+					events = append(events, fmt.Sprintf("delivered %d", len(slices.Collect(event.Results.All()))))
+				}
 			}
 		default:
 			text := fmt.Sprintf("%v %s %d", event.Change.Kind, event.Change.Table, event.Version)
@@ -362,7 +372,17 @@ func readEvents(ctx context.Context, s *shamir.Subscription, most int) (events [
 				text += fmt.Sprintf(" %s=%v", name, event.Change.Fields[name])
 			}
 			if event.Err != nil {
-				text += " " + string(event.Err.Code)
+				failure, ok := event.Err.(*shamir.Error)
+				if !ok {
+					text += " unexpected event error"
+				} else {
+					text += " " + string(failure.Code)
+				}
+			} else {
+				var eventErr error = event.Err
+				if eventErr != nil {
+					text += " non-nil healthy event error"
+				}
 			}
 			if event.Change.ID.String() != someID {
 				text += " of another record"
@@ -389,8 +409,9 @@ func TestEventsOfASubscription(t *testing.T) {
 	playFeed(d, func(p *stream) error {
 		// The first ones come with the grant. Another writer has a field that is new.
 		city := d.id("city")
-		return errors.Join(p.event(changed(0, 0, uint64(1), "Ada")), p.send(frame.PushReady),
-			p.event(changed(41, 0, uint64(1), "Ada", city, "Paris")), p.event(changed(42, 0)), p.event(changed(42, 0, uint64(1), "Bo")))
+		healthy := d.id("name")
+		return errors.Join(p.event(changed(0, 0, healthy, "Ada")), p.send(frame.PushReady),
+			p.event(changed(41, 0, healthy, "Ada", city, "Paris")), p.event(changed(42, 0)), p.event(changed(42, 0, healthy, "Bo")))
 	}, func(p *stream) error {
 		// The server could not read this record.
 		return p.event(m(0, m(0, "users", 1, 0, 2, recordKey(someID), 4, 43, 5, 0)))
@@ -443,7 +464,8 @@ func TestEventsOfKeys(t *testing.T) {
 			t.Fatal(err)
 		}
 		change := event.Change
-		if event.Err != nil || change.ID.String() != someID || change.Table != "users" || change.SourceOrdinal != 1 || change.Fields != nil || change.Incarnation[15] != 15 {
+		var eventErr error = event.Err
+		if eventErr != nil || change.ID.String() != someID || change.Table != "users" || change.SourceOrdinal != 1 || change.Fields != nil || change.Incarnation[15] != 15 {
 			t.Errorf("the event is %+v", event)
 		}
 		_, err = shamir.Decode[named](change)
@@ -487,6 +509,10 @@ func TestDeliveriesOfABatch(t *testing.T) {
 	for event, err := range mustWatch(t, client, watchUsers().DeliverCall(query.Call("count"))).Events(patient(t)) {
 		if err != nil {
 			t.Fatal(err)
+		}
+		var eventErr error = event.Err
+		if eventErr != nil {
+			t.Errorf("healthy delivery has event error: %v", eventErr)
 		}
 		count, err := shamir.Decode[int](event.Results.Get("call"))
 		if err != nil || count != 5 {

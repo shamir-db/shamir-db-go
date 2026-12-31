@@ -17,8 +17,14 @@ const (
 	minOverlapNS = 60 * second
 )
 
-// Refuse returns an identity error about the server that showed key.
-func Refuse(code, step, detail string, key [32]byte) *fault.Error {
+// Refuse returns an identity error about a server key that has not been proved.
+// The key is intentionally omitted from Server: showing it is not proof.
+func Refuse(code, step, detail string, _ [32]byte) *fault.Error {
+	return fault.New(fault.Identity, code, step, detail)
+}
+
+// Proved returns an identity error about a key whose identity signature was verified.
+func Proved(code, step, detail string, key [32]byte) *fault.Error {
 	err := fault.New(fault.Identity, code, step, detail)
 	err.Server = &fault.Server{PresentedPin: PinOf(key)}
 	return err
@@ -26,7 +32,7 @@ func Refuse(code, step, detail string, key [32]byte) *fault.Error {
 
 // Pending returns the error of a verified rotation nobody agreed to.
 func Pending(step string, key [32]byte, rotation *fault.Rotation) *fault.Error {
-	err := Refuse(fault.CodePinMismatch, step, "the server changed its key and the old key signed the change", key)
+	err := Proved(fault.CodePinMismatch, step, "the server changed its key and the old key signed the change", key)
 	err.Server.Rotation = rotation
 	return err
 }
@@ -50,16 +56,16 @@ func CheckPin(step string, key [32]byte, chain *frame.Rotation, trust Trust, now
 		if trust.AcceptNew {
 			return nil, nil
 		}
-		return nil, Refuse(fault.CodeUnknownServer, step, "no pin is set and new servers are not accepted", key)
+		return nil, Proved(fault.CodeUnknownServer, step, "no pin is set and new servers are not accepted", key)
 	}
 	if trust.Pin.Equal(pin) {
 		return nil, nil
 	}
 	if chain == nil {
-		return nil, Refuse(fault.CodePinMismatch, step, "the server's key is not the pinned one", key)
+		return nil, Proved(fault.CodePinMismatch, step, "the server's key is not the pinned one", key)
 	}
 	if !trust.Pin.Equal(PinOf(chain.PreviousKey)) || !verifyRotation(*chain, key) || !openOverlap(chain.UntilNS, nowNS) {
-		return nil, Refuse(fault.CodePinMismatch, step, "the rotation does not lead from the pinned key", key)
+		return nil, Proved(fault.CodePinMismatch, step, "the rotation does not lead from the pinned key", key)
 	}
 	return &fault.Rotation{PreviousPin: *trust.Pin, NewPin: pin, UntilNS: chain.UntilNS}, nil
 }
@@ -78,11 +84,11 @@ func UnderWay(key [32]byte, chain *frame.Rotation, nowNS uint64) *fault.Rotation
 // key of the challenge: the server may not change it within a login.
 func CheckFinal(ok frame.AuthOK, transcript []byte, challengeKey [32]byte) error {
 	const step = "auth_ok"
-	if ok.ServerKey != challengeKey {
-		return Refuse(fault.CodePinMismatch, step, "the server changed its key within the login", ok.ServerKey)
-	}
 	if !crypto.VerifyStrict(ok.ServerKey, transcript, ok.Signature) {
 		return Refuse(fault.CodeSignature, step, "the server did not prove its key", ok.ServerKey)
+	}
+	if ok.ServerKey != challengeKey {
+		return Proved(fault.CodePinMismatch, step, "the server changed its key within the login", ok.ServerKey)
 	}
 	return nil
 }
@@ -94,7 +100,7 @@ func CheckRecovery(ok frame.AuthOK, transcript []byte, trust Trust, nowNS uint64
 	if hint == nil || trust.Pin == nil || !trust.Pin.Equal(PinOf(hint.PreviousKey)) ||
 		!crypto.VerifyStrict(hint.PreviousKey, transcript, hint.Signature) ||
 		!verifyRotation(hint.Rotation, ok.ServerKey) || !openOverlap(hint.UntilNS, nowNS) {
-		return Refuse(fault.CodePinMismatch, "auth_ok", "the pinned key does not confirm the change of the key", ok.ServerKey)
+		return Proved(fault.CodePinMismatch, "auth_ok", "the pinned key does not confirm the change of the key", ok.ServerKey)
 	}
 	return nil
 }

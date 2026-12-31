@@ -7,6 +7,10 @@ transactions, indexes and live updates. Work in progress: the public API may sti
 go get github.com/shamir-db/shamir-db-go
 ```
 
+CI tests the Go modules on Linux and Windows with Go 1.26 and Go 1.27. It does not run
+benchmarks; the small request-path benchmarks (named-form building and wire encoding) are
+available with `go test ./tests/query -run='^$' -bench='^BenchmarkSmallRequest$'`.
+
 **[The guide](docs/README.md)** begins with [First steps](docs/first-steps.md): from nothing to a
 server on your computer and a program that writes and reads. After that there is a page for each
 thing that a program does, from [transactions](docs/data/transactions.md) and
@@ -48,8 +52,10 @@ The address says how the server is reached:
 | `shamir+tcp://db.example.com:7331` | TCP with TLS 1.3 |
 | `shamir+ws://db.example.com:7332` | WebSocket with TLS 1.3 |
 | `shamir+quic://db.example.com:7331` | QUIC, over a port of UDP; needs `quic.Transport()` |
-| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, on loopback only |
+| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, only on literal loopback IP addresses |
 | `/run/shamir.sock`, `\\.\pipe\shamir` | a Unix socket, or a named pipe on Windows |
+
+`plain=1` has no encryption: a live relay can read or change traffic. On a shared host, use TLS or a local socket in a directory only the server's user can write.
 
 QUIC is the module `github.com/shamir-db/shamir-db-go/quic`: a program without it downloads and
 builds no QUIC library. The address has its scheme, and the client its option:

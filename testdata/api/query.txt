@@ -1,0 +1,265 @@
+query type Operation interface { Operation() form.Part }
+query type Batch struct {}
+query func NewBatch() Batch
+query func (b Batch) Format(state fmt.State, _ rune)
+query type AddOption func(*settings)
+query func DependsOn(aliases ...string) AddOption
+query func When(filter Filter) AddOption
+query func AbortOnSkip() AddOption
+query func NoResult() AddOption
+query func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch
+query type Branch struct { Alias string If Filter Op Operation }
+query func (b Batch) Switch(branches []Branch, otherwise Branch) Batch
+query func (b Batch) ID(id uint64) Batch
+query func (b Batch) TextID(id string) Batch
+query func (b Batch) Name(name string) Batch
+query func (b Batch) Transactional() Batch
+query type Isolation string
+query const ( Snapshot Isolation = "snapshot" Serializable Isolation = "serializable" Pessimistic Isolation = "pessimistic" )
+query func (b Batch) Isolation(level Isolation) Batch
+query type Durability string
+query const ( Buffered Durability = "buffered" Synced Durability = "synced" )
+query func (b Batch) Durability(level Durability) Batch
+query type IndexVisibility string
+query const ( IndexSync IndexVisibility = "sync" IndexAsync IndexVisibility = "async" )
+query func (b Batch) IndexVisibility(kind IndexVisibility) Batch
+query func (b Batch) WaitVisible() Batch
+query func (b Batch) WaitVisibleFor(limit time.Duration) Batch
+query func (b Batch) ReturnAll(all bool) Batch
+query func (b Batch) ReturnOnly(aliases ...string) Batch
+query type LimitOption func(*limits)
+query func MaxQueries(operations uint64) LimitOption
+query func MaxDependencyDepth(operations uint64) LimitOption
+query func MaxExecutionTime(most time.Duration) LimitOption
+query func MaxResultSize(bytes uint64) LimitOption
+query func MaxNestingDepth(levels uint64) LimitOption
+query func MaxIterations(turns uint64) LimitOption
+query func MaxTotalQueries(operations uint64) LimitOption
+query func MaxTotalWork(operations uint64) LimitOption
+query func MaxPageSize(rows uint64) LimitOption
+query func MaxOffset(rows uint64) LimitOption
+query func (b Batch) Limits(options ...LimitOption) Batch
+query type SubBatchOp struct {}
+query func SubBatch(body Batch) SubBatchOp
+query func (op SubBatchOp) Bind(name string, bound any) SubBatchOp
+query func (op SubBatchOp) Format(state fmt.State, _ rune)
+query func (op SubBatchOp) Operation() form.Part
+query type ForEachOp struct {}
+query func ForEach(list any, row string, body Batch) ForEachOp
+query func (op ForEachOp) Format(state fmt.State, _ rune)
+query func (op ForEachOp) Operation() form.Part
+query type EventMask string
+query const ( AllChanges EventMask = "all" Puts EventMask = "put" Deletes EventMask = "delete" )
+query type Source struct {}
+query func Watch(name string) Source
+query func (s Source) Repo(name string) Source
+query func (s Source) On(events EventMask) Source
+query func (s Source) Where(filters ...Filter) Source
+query func (s Source) Format(state fmt.State, _ rune)
+query type SubscribeOp struct {}
+query func Subscribe(sources ...Source) SubscribeOp
+query func (op SubscribeOp) DeliverRecords() SubscribeOp
+query func (op SubscribeOp) DeliverKeys() SubscribeOp
+query func (op SubscribeOp) DeliverBatch(batch SubBatchOp) SubscribeOp
+query func (op SubscribeOp) DeliverCall(call CallOp) SubscribeOp
+query func (op SubscribeOp) Initial() SubscribeOp
+query func (op SubscribeOp) FromVersion(version uint64) SubscribeOp
+query func (op SubscribeOp) Incarnations() SubscribeOp
+query func (op SubscribeOp) Format(state fmt.State, _ rune)
+query func (op SubscribeOp) Operation() form.Part
+query type UnsubscribeOp struct {}
+query func Unsubscribe(id uint64) UnsubscribeOp
+query func (op UnsubscribeOp) Format(state fmt.State, _ rune)
+query func (op UnsubscribeOp) Operation() form.Part
+query type Expr struct {}
+query func (e Expr) Expression() (form.Part, form.Kind)
+query func (e Expr) Format(state fmt.State, _ rune)
+query func Literal(constant any) Expr
+query func Fn(name string, args ...any) Expr
+query type ExprOp string
+query const ( OpAdd ExprOp = "add" OpSub ExprOp = "sub" OpMul ExprOp = "mul" OpDiv ExprOp = "div" OpMod ExprOp = "mod" OpNeg ExprOp = "neg" OpConcat ExprOp = "concat" OpLower ExprOp = "lower" OpUpper ExprOp = "upper" OpTrim ExprOp = "trim" OpLength ExprOp = "length" OpAnd ExprOp = "and" OpOr ExprOp = "or" OpNot ExprOp = "not" OpEq ExprOp = "eq" OpNe ExprOp = "ne" OpGt ExprOp = "gt" OpGte ExprOp = "gte" OpLt ExprOp = "lt" OpLte ExprOp = "lte" )
+query func Apply(op ExprOp, args ...any) Expr
+query func Cond(condition Filter, then, otherwise any) Expr
+query type Choice struct { If Filter Then any }
+query func (c Choice) Format(state fmt.State, _ rune)
+query func Choose(choices []Choice, otherwise any) Expr
+query func Param(name string) Expr
+query type EventField string
+query const ( EventTable EventField = "table" EventOp EventField = "op" EventKey EventField = "key" EventCommitVersion EventField = "commit_version" )
+query func Event(field EventField) Expr
+query func List[T any](items []T) value.List
+query func (e Expr) As(alias string) Column
+query func (e Expr) Eq(other any) Filter
+query func (e Expr) Ne(other any) Filter
+query func (e Expr) Gt(other any) Filter
+query func (e Expr) Gte(other any) Filter
+query func (e Expr) Lt(other any) Filter
+query func (e Expr) Lte(other any) Filter
+query type ResultRef struct {}
+query func Result(alias string) ResultRef
+query func (r ResultRef) Expression() (form.Part, form.Kind)
+query func (r ResultRef) Path(path string) Expr
+query func (r ResultRef) Column(field FieldPath) Expr
+query func (r ResultRef) Count() Expr
+query func (r ResultRef) Row(index uint64) RowRef
+query func (r ResultRef) First() RowRef
+query type RowRef struct {}
+query func (r RowRef) Expression() (form.Part, form.Kind)
+query func (r RowRef) Field(field FieldPath) Expr
+query type FieldPath struct {}
+query func Field(name string) FieldPath
+query func Path(names ...string) FieldPath
+query func Identity() FieldPath
+query func (f FieldPath) Expression() (form.Part, form.Kind)
+query func (f FieldPath) Target() form.Part
+query type Filter struct {}
+query func (f Filter) Condition() form.Part
+query func (f Filter) Format(state fmt.State, _ rune)
+query func (f FieldPath) Eq(other any) Filter
+query func (f FieldPath) Ne(other any) Filter
+query func (f FieldPath) Gt(other any) Filter
+query func (f FieldPath) Gte(other any) Filter
+query func (f FieldPath) Lt(other any) Filter
+query func (f FieldPath) Lte(other any) Filter
+query func (f FieldPath) Between(from, to any) Filter
+query func (f FieldPath) In(values ...any) Filter
+query func (f FieldPath) NotIn(values ...any) Filter
+query func (f FieldPath) Contains(item any) Filter
+query func (f FieldPath) ContainsAny(items ...any) Filter
+query func (f FieldPath) ContainsAll(items ...any) Filter
+query func (f FieldPath) Like(pattern string) Filter
+query func (f FieldPath) ILike(pattern string) Filter
+query func (f FieldPath) Regex(pattern string) Filter
+query func (f FieldPath) IsNull() Filter
+query func (f FieldPath) IsNotNull() Filter
+query func (f FieldPath) Exists() Filter
+query func (f FieldPath) NotExists() Filter
+query type TextOption func(*textSearch)
+query func MatchAny() TextOption
+query func TextLimit(records uint32) TextOption
+query func (f FieldPath) FTS(words string, options ...TextOption) Filter
+query type VectorOption func(*vectorSearch)
+query func EfSearch(width uint32) VectorOption
+query func Oversample(times float32) VectorOption
+query func (f FieldPath) VectorSimilarity(vector []float32, k uint32, options ...VectorOption) Filter
+query type ComputedField struct {}
+query func (f FieldPath) Computed(function string, args ...any) ComputedField
+query func (c ComputedField) Format(state fmt.State, _ rune)
+query func (c ComputedField) Eq(other any) Filter
+query func (c ComputedField) Ne(other any) Filter
+query func (c ComputedField) Gt(other any) Filter
+query func (c ComputedField) Gte(other any) Filter
+query func (c ComputedField) Lt(other any) Filter
+query func (c ComputedField) Lte(other any) Filter
+query func And(filters ...Filter) Filter
+query func Or(filters ...Filter) Filter
+query func Not(filter Filter) Filter
+query type Query struct {}
+query func From(name string) Query
+query func (q Query) Repo(name string) Query
+query func (q Query) Format(state fmt.State, _ rune)
+query func (q Query) Select(columns ...Selection) Query
+query func (q Query) SelectAll() Query
+query func (q Query) Distinct() Query
+query func (q Query) Where(filters ...Filter) Query
+query func (q Query) OrWhere(filter Filter) Query
+query func (q Query) GroupBy(fields ...FieldPath) Query
+query func (q Query) Having(filters ...Filter) Query
+query type Order struct {}
+query func (f FieldPath) Asc() Order
+query func (f FieldPath) Desc() Order
+query func (o Order) NullsFirst() Order
+query func (o Order) NullsLast() Order
+query func (q Query) OrderBy(keys ...Order) Query
+query func (q Query) Limit(rows uint64) Query
+query func (q Query) Offset(rows uint64) Query
+query func (q Query) Page(number, size uint64) Query
+query func (q Query) After(key ...any) Query
+query func (q Query) AfterID(id value.RecordID) Query
+query func (q Query) CountTotal() Query
+query type At struct {}
+query func AtVersion(version uint64) At
+query func AtTime(moment time.Time) At
+query func (q Query) AsOf(at At) Query
+query type HistoryOption func(*history)
+query func Since(at At) HistoryOption
+query func Until(at At) HistoryOption
+query func MaxVersions(versions uint64) HistoryOption
+query func NewestFirst() HistoryOption
+query func (q Query) History(options ...HistoryOption) Query
+query func (q Query) WithVersion() Query
+query func (q Query) Explain() Query
+query func (q Query) Operation() form.Part
+query type Selection interface { column() Column }
+query type Column struct {}
+query func (c Column) As(alias string) Column
+query func (c Column) Format(state fmt.State, _ rune)
+query func (f FieldPath) As(alias string) Column
+query type Input interface { input() (field any, expression *any, err error) }
+query func Star() Input
+query type Aggregate struct {}
+query func CountAll() Aggregate
+query func Count(of Input) Aggregate
+query func Sum(of Input) Aggregate
+query func Avg(of Input) Aggregate
+query func Min(of Input) Aggregate
+query func Max(of Input) Aggregate
+query func AggregateFn(name string, of Input, args ...any) Aggregate
+query func (a Aggregate) Distinct() Aggregate
+query func (a Aggregate) As(alias string) Column
+query func (a Aggregate) Format(state fmt.State, _ rune)
+query type Error struct { Place string Reason string }
+query func (e *Error) Error() string
+query type Request struct {}
+query func (r Request) Format(state fmt.State, _ rune)
+query func (r Request) Named() ([]byte, error)
+query func ExecuteRequest(db string, batch Batch) Request
+query type VisibilityWait struct {}
+query func StrictVisibility() VisibilityWait
+query func BoundedVisibility(limit time.Duration) VisibilityWait
+query func BeginRequest(db, repo string, isolation ...Isolation) Request
+query func ExecuteInRequest(db string, txHandle uint64, batch Batch) Request
+query func CommitRequest(db string, txHandle uint64, visibility ...VisibilityWait) Request
+query func RollbackRequest(db string, txHandle uint64) Request
+query func WaitVisibleRequest(db, repo string, version uint64, visibility ...VisibilityWait) Request
+query func PingRequest() Request
+query func GetRecordRequest(db, repo, table string, id value.RecordID) Request
+query func CreateCursorRequest(db string, query Query, pageSize uint32) Request
+query func FetchNextRequest(cursor uint64, pageSize uint32) Request
+query func CancelCursorRequest(cursor uint64) Request
+query type Record any
+query type InsertOp struct {}
+query func Insert[R Record](into string, records ...R) InsertOp
+query func (op InsertOp) Repo(name string) InsertOp
+query func (op InsertOp) Returning(fields ...FieldPath) InsertOp
+query func (op InsertOp) OnConflictSelect(target ...FieldPath) InsertOp
+query func (op InsertOp) Format(state fmt.State, _ rune)
+query func (op InsertOp) Operation() form.Part
+query type ReturnMode string
+query const ( ReturnChanged ReturnMode = "changed" ReturnUnchanged ReturnMode = "unchanged" ReturnAll ReturnMode = "all" )
+query type UpdateOp struct {}
+query func Update(name string, changes any, where Filter) UpdateOp
+query func UpdateAll(name string, changes any) UpdateOp
+query func (op UpdateOp) Repo(name string) UpdateOp
+query func (op UpdateOp) Returning(mode ReturnMode, fields ...FieldPath) UpdateOp
+query func (op UpdateOp) ExpectedVersion(version uint64) UpdateOp
+query func (op UpdateOp) Format(state fmt.State, _ rune)
+query func (op UpdateOp) Operation() form.Part
+query type UpsertOp struct {}
+query func Upsert(name string, key, record any) UpsertOp
+query func (op UpsertOp) Repo(name string) UpsertOp
+query func (op UpsertOp) Format(state fmt.State, _ rune)
+query func (op UpsertOp) Operation() form.Part
+query type DeleteOp struct {}
+query func Delete(from string, where Filter) DeleteOp
+query func DeleteAll(from string) DeleteOp
+query func (op DeleteOp) Repo(name string) DeleteOp
+query func (op DeleteOp) Returning(fields ...FieldPath) DeleteOp
+query func (op DeleteOp) ExpectedVersion(version uint64) DeleteOp
+query func (op DeleteOp) Format(state fmt.State, _ rune)
+query func (op DeleteOp) Operation() form.Part
+query type CallOp struct {}
+query func Call(name string, args ...any) CallOp
+query func (op CallOp) Repo(name string) CallOp
+query func (op CallOp) Format(state fmt.State, _ rune)
+query func (op CallOp) Operation() form.Part

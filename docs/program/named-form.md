@@ -29,8 +29,7 @@ fmt.Println(string(text))
 {"op":"execute","query_version":5,"db":"shop","batch":{"id":1,"queries":{"adults":{"from":"users","where":{"op":"gte","field":["age"],"value":18}}}}}
 ```
 
-`query.ExecuteRequest` takes a batch, also of a single operation. What is a request of its own,
-such as `admin.StatusRequest`, has the method too.
+`query.ExecuteRequest` takes a batch, also of a single operation. The public `query.Request` builders also include `BeginRequest`, `ExecuteInRequest`, `CommitRequest`, `RollbackRequest`, `WaitVisibleRequest`, `PingRequest`, `GetRecordRequest`, `CreateCursorRequest`, `FetchNextRequest` and `CancelCursorRequest`. Each gives its named JSON with `Named`; `shamir.NamedJSON` can also carry request text into `Client.Do`.
 
 A mistake is found here, and not on the server. The error says where it is, in the words of the
 builders:
@@ -107,10 +106,11 @@ A refusal of kind `error` is returned as `*shamir.Error`; its code and outcome a
 [Errors and outcomes](errors.md). If the text is truncated or otherwise unreadable, parsing fails
 with `ErrProtocol` and `OutcomeUnknown` for every request, including reads: the reply cannot prove
 what happened. Such errors are not retryable. A readable refusal is also `OutcomeUnknown` unless it
-explicitly gives `outcome`; retryability is true only when it explicitly says both `not_applied` and
-`retryable: true`. Transaction statuses that contradict that outcome make it unknown. A success
+explicitly gives `outcome`; retryability is true only when it explicitly says both `"outcome": "not_applied"` and
+`"retryable": true`. Transaction statuses that contradict that outcome make it unknown. A success
 reply is accepted only with committed transactions and receipts, including those in nested batches
-and loop turns.
+and loop turns. When an ordinary `tx_execute` result cannot be decoded, its outcome is unknown: it
+is not evidence that the transaction did not apply.
 
 JSON has no word for some values, so they are objects with one member that begins with `$`. A
 builder writes them by itself; `ParseNamedReply` restores the Go values, and `Decode` makes the
@@ -123,7 +123,14 @@ requested type:
 | bytes | `{"$bin": "AP8"}`, base64url without padding |
 | an object of the user that looks like one of these | `{"$map": {"$bin": "a text"}}` |
 
-## With a client
+`ParseNamedReply(answer, request)` checks the named answer against the original request and returns a `*shamir.Reply` or `*shamir.Error`.
+
+The decoded reply retains result metadata: `shamir.Results` has batch `ID`, execution `Plan`, `EdgeProvenance`, `Duration` and transaction; `shamir.Result` has `Page`, `Versions`, `Stats`, `Explain`, index `OperationID` and `State`, plus `CompletedAt` (`*time.Time`) when present. `shamir.PageInfo` holds optional page counts and next/previous flags. `shamir.Decode` makes a Go value from record rows.
+
+`NamedJSON` and `DoNamed` accept named requests, not a safe subset of the protocol. They can do
+anything the logged-in user can do. In particular, `"hmac": "confirm"` is honored: the client
+supplies the session's confirmation tag, so a request can drop data or grant rights. Treat named
+request text as executable, privileged input; never pass it through from an untrusted source.
 
 `Client.DoNamed` sends such a text over an ordinary connection and gives the answer as text, for a
 program that passes both on. `shamir.NamedJSON` is a request that was written as text, for

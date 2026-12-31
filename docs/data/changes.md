@@ -84,7 +84,8 @@ for event, err := range orders.Events(ctx) {
 	case err != nil:
 		return err
 	case event.Err != nil:
-		return event.Err
+		// The changed record could not be read.
+		log.Print("subscription event: ", event.Err)
 	case event.Kind == shamir.EventReady:
 		// All that was there is through. This order comes after it.
 		_, err := client.Run(ctx, db, query.Insert("orders", map[string]any{
@@ -112,6 +113,13 @@ and now the order 5
 condition looks at the new state of a record. So this subscription does not hear that an order
 was paid, because a paid order is not open any more; it hears of removed ones. Leave the
 condition out where that matters.
+
+An error yielded as the second value of `Events` ends the current iteration and may mean later changes are
+missing. Not every iteration error ends the subscription: after `ErrCanceled`, the context ending, or
+a failure to read new field names, another loop can continue on the same subscription. `event.Err` is
+an event-local error, not an iteration error. It may mean a delivery batch failed, or that a changed
+record could not be read; the latter is not a delivery failure. A failed delivery batch is not
+repeated. Handle either event-local error separately from an iteration error.
 
 ## What can be lost, and how to go on
 

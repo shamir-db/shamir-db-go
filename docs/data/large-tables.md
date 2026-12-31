@@ -36,7 +36,7 @@ all orders together: 145
   minutes. So do not wait for a person inside of the loop.
 - The query has neither `Limit` nor `Offset`: a cursor gives everything that matches.
 
-What a page costs the server depends on the query:
+`Cursor` fetches its first page when it opens. `PageSize` sets that first request; `cursor.SetPageSize(n)` changes the requested size for the next and later pages only, and refuses zero. It cannot change the first page or a page already received. The server takes at most 10,000 records per page, and a page still has to fit in one answer.
 
 | The query of the cursor | For each page the server reads |
 |---|---|

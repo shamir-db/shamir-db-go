@@ -42,9 +42,10 @@ type Event struct {
 	Version uint64
 	// Results are those of the batch. The one result of a call has the alias `call`.
 	Results *Results
-	// Err: this event is not what it should be, and the subscription goes on. Its batch has
-	// failed, or the server could not read the record, whose ID is in Change.
-	Err *Error
+	// Err is nil when this event is healthy. It is an event-local error: this event is not what it
+	// should be, but the subscription goes on. The batch failed, or the server could not read the
+	// record whose ID is in Change. The error that ends Events is yielded separately.
+	Err error
 }
 
 // Subscription gives the changes of tables while they happen.
@@ -220,9 +221,11 @@ func (s *Subscription) Position() (version uint64, known bool) {
 // subscription. The event at which a loop was left counts as handled, like in Journal.Commits,
 // and is not given again. After Close the loop ends without an error.
 //
-// Every error ends the loop. With ErrCanceled, the end of ctx, the subscription goes on, and so
-// it does when the names of a new field could not be read: then the event comes in the next
-// loop. After any other the subscription is over, and later changes are missing:
+// Iteration errors are separate from Event.Err. The latter is an error of one delivered batch
+// or one changed-record read, carried in an event, and does not by itself end the subscription.
+// Every iteration error ends this loop. With ErrCanceled, the end of ctx, the subscription goes
+// on, and so it does when the names of a new field could not be read: then the event comes in the
+// next loop. After any other iteration error the subscription is over, and later changes are missing:
 //
 //	ErrConnection          the connection is lost
 //	ErrSessionExpired      the session has ended; its Code may also be "session_invalidated",
@@ -433,7 +436,7 @@ func (s *Subscription) event(ctx context.Context, data []byte) (Event, error) {
 		results := reading{scope: s.sent.scope, unread: got.Reply.Passed}.batch(got.Reply.Members["response"], s.pushes.Operations())
 		return Event{Kind: EventDelivery, Results: results}, nil
 	case got.Reply != nil:
-		return Event{Kind: EventDelivery, Err: unrepeated(got.Reply.Refusal)}, nil
+		return Event{Kind: EventDelivery, Err: eventError(unrepeated(got.Reply.Refusal))}, nil
 	}
 	failure := unrepeated(got.Refusal)
 	if s.pushes.Operations() == nil {
@@ -441,12 +444,22 @@ func (s *Subscription) event(ctx context.Context, data []byte) (Event, error) {
 		return Event{}, s.finish(true, failure)
 	}
 	s.failure = failure
-	return Event{Kind: EventDelivery, Err: failure}, nil
+	return Event{Kind: EventDelivery, Err: eventError(failure)}, nil
+}
+
+func eventError(err *Error) error {
+	if err == nil {
+		return nil
+	}
+	return err
 }
 
 // unrepeated is the error of a batch that the server runs for each change: nobody runs it
 // again.
 func unrepeated(refusal *naming.Refusal) *Error {
+	if refusal == nil {
+		return nil
+	}
 	failure := refusalOf(refusal)
 	failure.Retryable = false
 	return failure
@@ -460,7 +473,7 @@ func (s *Subscription) change(got *naming.Change) Event {
 	event.Change.put(got.Key, got.Value)
 	copy(event.Change.Incarnation[:], got.Incarnation)
 	if !got.Told && !got.Deleted && !s.keys {
-		event.Err = &Error{Code: ErrDecode, Message: fmt.Sprintf("the server could not read the changed record %s of the table %q", event.Change.ID, got.Table), Outcome: Applied}
+		event.Err = eventError(&Error{Code: ErrDecode, Message: fmt.Sprintf("the server could not read the changed record %s of the table %q", event.Change.ID, got.Table), Outcome: Applied})
 	}
 	return event
 }
