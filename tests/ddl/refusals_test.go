@@ -26,6 +26,7 @@ const (
 	noMode       = "which has bits without a meaning: a mode is an octal number and begins with 0o"
 	noSuperuser  = "superuser is no label but a right: GrantSuperuserRequest gives it, RevokeSuperuserRequest takes it"
 	noReplicator = "replicator is no label but a right: GrantReplicatorRequest gives it, RevokeReplicatorRequest takes it"
+	longFilter   = "the text has more than 1024 bytes"
 )
 
 // checkRefusal wants a *query.Error with this text and no value in it.
@@ -148,7 +149,6 @@ func TestRefusalsOfOperations(t *testing.T) {
 			`CreateTable "t": Schema: rule 0: MinLen is more than MaxLen, so no length would do`},
 		{rule(ddl.Rule(age, ddl.Int).OneOf(1, query.Fn("datetime/now"))), `AddSchemaRule "t": rule: OneOf: item 1: only data may stand here, not an expression`},
 		{rule(ddl.Rule(age, ddl.Any).OneOf(time.Second)), `AddSchemaRule "t": rule: OneOf: item 0: a value of the Go type time.Duration has no form in a request`},
-		{rule(ddl.Rule(age, ddl.Int).Default(nil)), `AddSchemaRule "t": rule: Default: null is no default: a missing field is read as null anyway`},
 		{rule(ddl.Rule(age, ddl.Map).Default(map[string]any{"a": secretText})),
 			`AddSchemaRule "t": rule: Default: a map is no value here: only a record that is written holds maps`},
 		{rule(ddl.Rule(age, ddl.Int).Default(query.Fn("NOW"))),
@@ -261,8 +261,85 @@ func TestRefusalsOfOperations(t *testing.T) {
 		{admin.ListActivity(admin.Own, admin.Sessions).Limit(0), "ListActivity: Limit: the limit is at least 1, not 0"},
 		{admin.ListActivity(admin.Own, admin.Sessions).After(""), "ListActivity: After: the continuation is empty: the last page has none"},
 		{admin.ListShapeStats("").Limit(0), "ListShapeStats: a repository has no name"},
+		{admin.ReadLogOp{}, "it is empty: a variable of its type was never set"},
+		{admin.ReadLog().Source(""), `ReadLog: Source: "" is not one of ring, file`},
+		{admin.ReadLog().MinLevel("fatal"), `ReadLog: MinLevel: "fatal" is not one of trace, debug, info, warn, error`},
+		{admin.ReadLog().Target(strings.Repeat("a", 1025)), "ReadLog: Target: " + longFilter},
+		{admin.ReadLog().Containing("\xff"), `ReadLog: Containing: the text is not valid UTF-8`},
+		{admin.ReadLog().Since(time.Time{}), "ReadLog: Since: the time 0001-01-01T00:00:00Z is not between 1970 and 2262"},
+		{admin.ReadLog().Until(time.Unix(-1, 0)), "ReadLog: Until: the time 1969-12-31T23:59:59Z is not between 1970 and 2262"},
+		{admin.ReadLog().Until(time.Date(2262, 4, 12, 0, 0, 0, 0, time.UTC)), "ReadLog: Until: the time 2262-04-12T00:00:00Z is not between 1970 and 2262"},
+		{admin.ReadLog().Limit(0), "ReadLog: Limit: the limit is at least 1, not 0"},
+		{admin.ReadLog().After(""), "ReadLog: After: the continuation is empty: the last page has none"},
+		{admin.ReadLog().Limit(0).After(""), "ReadLog: Limit: the limit is at least 1, not 0"},
+		{admin.ReadAudit().Since(time.Unix(-1, 0)), "ReadAudit: Since: the time 1969-12-31T23:59:59Z is not between 1970 and 2262"},
+		{admin.ReadAudit().Until(time.Unix(-1, 0)), "ReadAudit: Until: the time 1969-12-31T23:59:59Z is not between 1970 and 2262"},
+		{admin.ReadAudit().User(strings.Repeat("a", 1025)), "ReadAudit: User: " + longFilter},
+		{admin.ReadAudit().Event(strings.Repeat("a", 1025)), "ReadAudit: Event: " + longFilter},
+		{admin.ReadAudit().Result(strings.Repeat("a", 1025)), "ReadAudit: Result: " + longFilter},
+		{admin.ReadAudit().Limit(0), "ReadAudit: Limit: the limit is at least 1, not 0"},
+		{admin.ReadAudit().After(""), "ReadAudit: After: the continuation is empty: the last page has none"},
+		{admin.ServerMetrics().NamePrefix(strings.Repeat("a", 1025)), "ServerMetrics: NamePrefix: " + longFilter},
+		{admin.ServerMetrics().Limit(0), "ServerMetrics: Limit: the limit is at least 1, not 0"},
 	} {
 		checkRefusal(t, alone(row.op), `operation "a": `+row.want)
+	}
+	// The longest filter that the server takes.
+	for _, op := range []query.Operation{
+		admin.ReadLog().Target(strings.Repeat("a", 1024)).Containing(strings.Repeat("a", 1024)),
+		admin.ReadAudit().User(strings.Repeat("a", 1024)), admin.ServerMetrics().NamePrefix(strings.Repeat("a", 1024)),
+	} {
+		namedText(t, alone(op))
+	}
+}
+
+func TestOperationsThatAreAlone(t *testing.T) {
+	list := ddl.ListTables()
+	controls := []struct {
+		call       string
+		op         query.Operation
+		allowsWhen bool
+	}{
+		{"ListActivity", admin.ListActivity(admin.Own, admin.Sessions), true},
+		{"CancelRequest", admin.CancelRequest(1), false},
+		{"CancelTx", admin.CancelTx(1), false},
+		{"CancelCursor", admin.CancelCursor(1), false},
+		{"ListShapeStats", admin.ListShapeStats("main"), true},
+		{"ResetShapeStats", admin.ResetShapeStats("main"), false},
+		{"ReadLog", admin.ReadLog(), false},
+		{"ReadAudit", admin.ReadAudit(), false},
+		{"ServerMetrics", admin.ServerMetrics(), false},
+	}
+	for _, control := range controls {
+		call, op := control.call, control.op
+		single := query.NewBatch().Add("d", op)
+		inside := `operation "d": ` + call + " stands in a batch of its own, not in a nested one, a loop, a subscription or a transaction"
+		type row struct {
+			batch query.Batch
+			want  string
+		}
+		rows := []row{
+			{query.NewBatch().Add("a", list).Add("d", op), `operation "d": ` + call + " has to be the only operation of its batch"},
+			{single.Add("a", list), `operation "d": ` + call + " has to be the only operation of its batch"},
+			{query.NewBatch().Add("d", op).Transactional(), `operation "d": ` + call + " is no part of a transaction"},
+			{query.NewBatch().Add("a", query.SubBatch(single)), `operation "a": ` + inside},
+			{query.NewBatch().Add("a", query.ForEach([]any{1}, "x", single)), `operation "a": ` + inside},
+			{query.NewBatch().Add("a", query.Subscribe(query.Watch("t")).DeliverBatch(query.SubBatch(single))), `operation "a": DeliverBatch: ` + inside},
+		}
+		if !control.allowsWhen {
+			rows = append(rows,
+				row{query.NewBatch().Add("a", list).Add("d", op, query.DependsOn("a")), `operation "d": ` + call + " does not support execution conditions or dependencies"},
+				row{query.NewBatch().Add("d", op, query.When(query.Literal(1).Eq(1))), `operation "d": ` + call + " does not support execution conditions or dependencies"},
+			)
+		} else {
+			request := query.ExecuteRequest("app", query.NewBatch().Add("d", op, query.When(query.Literal(1).Eq(1))))
+			if _, err := request.Named(); err != nil {
+				t.Errorf("%s should allow When: %v", call, err)
+			}
+		}
+		for _, row := range rows {
+			checkRefusal(t, query.ExecuteRequest("app", row.batch), row.want)
+		}
 	}
 }
 
@@ -341,6 +418,9 @@ func TestPrinting(t *testing.T) {
 		{admin.Subscription{Upstream: secretText, Publication: "a", Profile: "b"}, `admin.Subscription{publication "a", profile "b"}`},
 		{admin.StartBackup(secretText), "admin.Op{StartBackup}"},
 		{admin.ListShapeStats("a"), `admin.ListShapeStatsOp{ListShapeStats "a"}`},
+		{admin.ReadLog().Containing(secretText), "admin.ReadLogOp{ReadLog}"},
+		{admin.ReadAudit().User(secretText), "admin.ReadAuditOp{ReadAudit}"},
+		{admin.ServerMetrics().NamePrefix(secretText), "admin.ServerMetricsOp{ServerMetrics}"},
 		{admin.CreateScramUserRequest("a", secretText), `admin.Request{CreateScramUserRequest "a"}`},
 		{admin.DDLOpStatusRequest("a", "b", "c", recordID), `admin.Request{DDLOpStatusRequest "b", "c"}`},
 		{draft.TouchNames("a", incarnation, secretText), "draft.DictionaryOp{TouchNames}"},

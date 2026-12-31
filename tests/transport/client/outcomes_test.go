@@ -10,6 +10,7 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
@@ -920,6 +921,7 @@ func TestTransactionsThatAreWrong(t *testing.T) {
 		"a durability of its own":  write.Durability(query.Synced),
 		"a mistake of the builder": query.NewBatch().Add("a", query.From("")),
 		"a subscription":           query.NewBatch().Add("a", query.Subscribe(query.Watch("users"))),
+		"the log of the server":    query.NewBatch().Add("a", admin.ReadLog()),
 	} {
 		_, err := tx.Execute(patient(t), batch)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)

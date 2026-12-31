@@ -83,6 +83,67 @@ func (w *walk) reflected(data []byte) (any, error) {
 	return w.name(w.plan.repos[slot], id), nil
 }
 
+// maxPacked is how deep a packed value is nested at most. A text may need two levels for each
+// of them, and is no text for a request any more beyond 256.
+const maxPacked = 120
+
+// packedValue names the details of an audit record: a MessagePack value of its own inside of
+// bytes, whose members have their names. What is not exactly one value of texts, numbers, bytes,
+// lists and maps with texts as keys stays bytes: the other records are worth reading.
+func (w *walk) packedValue(v any, _ *tree.Place, _ scope) (any, error) {
+	data, _ := v.([]byte)
+	inner, err := msgpack.DecodeAnyWidth(data)
+	if err != nil {
+		return data, nil
+	}
+	start := w.open()
+	if named, ok := w.unpacked(inner, 0); ok {
+		return named, nil
+	}
+	clear(w.stack[start:])
+	w.stack = w.stack[:start]
+	return data, nil
+}
+
+func (w *walk) unpacked(v any, depth int) (named any, ok bool) {
+	if depth > maxPacked {
+		return nil, false
+	}
+	switch v := v.(type) {
+	case nil, bool, string, []byte, int64, float64:
+		return v, true
+	case uint64:
+		return integer(v), true
+	case float32:
+		return float64(v), true
+	case []any:
+		out := make([]any, len(v))
+		for i, item := range v {
+			if out[i], ok = w.unpacked(item, depth+1); !ok {
+				return nil, false
+			}
+		}
+		return out, true
+	case msgpack.Map:
+		start := w.open()
+		seen := make(map[string]struct{}, len(v))
+		for _, entry := range v {
+			name, isText := entry.Key.(string)
+			if _, twice := seen[name]; twice || !isText {
+				return nil, false
+			}
+			seen[name] = struct{}{}
+			inner, ok := w.unpacked(entry.Value, depth+1)
+			if !ok {
+				return nil, false
+			}
+			w.push(name, inner)
+		}
+		return w.closeUser(start), true
+	}
+	return nil, false
+}
+
 // document is data as a value of the tables.
 func (w *walk) document(v any, at *tree.Place, in scope) (any, error) {
 	named, err := w.data(v, in.repo)

@@ -197,9 +197,8 @@ func TestVectorAuthMessage(t *testing.T) {
 			Exporter    hexBytes  `json:"tls_exporter_hex"`
 			Version     uint8     `json:"supported_version"`
 		}
-		// auth_message_total_bytes of this file says 148 and is not read: the
-		// bytes themselves, the TOML twin and the server's own test have 149.
 		Expected struct {
+			Size    int      `json:"auth_message_total_bytes"`
 			Message hexBytes `json:"auth_message_hex"`
 		}
 	}
@@ -209,8 +208,8 @@ func TestVectorAuthMessage(t *testing.T) {
 	binding := identity.Binding{Listener: "tcp", Transport: identity.Transport(in.Transport), Mode: identity.Mode(in.Mode), Exporter: in.Exporter.secret()}
 	got := identity.AuthMessage(in.Username, challenge, in.ClientNonce.b32(), binding, in.Version)
 	same(t, "auth_message", got, v.Expected.Message)
-	if len(got) != 149 {
-		t.Errorf("%d bytes, want 149", len(got))
+	if len(got) != v.Expected.Size {
+		t.Errorf("%d bytes, want %d", len(got), v.Expected.Size)
 	}
 }
 

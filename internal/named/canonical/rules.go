@@ -16,7 +16,7 @@ var (
 	errOnlyOlder = errors.New("a new migration takes no rule with OneOf, ForeignKey or Unique: add it by an AddSchemaRule of its own")
 	errNever     = errors.New("a migration takes no rule with Scalar or Compare, which depend on more than the field: add it by an AddSchemaRule of its own")
 	errDynamic   = errors.New("the default of a rule in a migration is a constant, not a function or another expression")
-	errNull      = errors.New("the default of a rule in a migration has no null in its list")
+	errNull      = errors.New("the default of a rule in a migration is not null and has none in its list")
 	errNoLiteral = errors.New("the value has no form in the checksum of a migration")
 	errDepth     = errors.New("a value of a rule is nested deeper than 64 levels")
 )
@@ -48,7 +48,8 @@ func (e *encoder) rule(r reader, form Form) {
 		e.optionalNumber(r.optionalNumber(name))
 	}
 	e.allowed(r, form)
-	fallback, given := r.get("default")
+	// Null is a default like any other, and none of a migration.
+	fallback, given := tree.Get(r.members, "default")
 	e.flag(given)
 	if given {
 		e.literal(r, fallback, form.literals(), 0)

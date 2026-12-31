@@ -156,14 +156,13 @@ func (r FieldRule) OneOf(values ...any) FieldRule {
 // Default is stored when an inserted record has no such field: a constant, which may be a
 // list of constants, or a function of constants, such as query.Fn("datetime/now"), which
 // gives milliseconds since 1970. It works only for a field of the record itself, and in a
-// migration only with a constant.
+// migration only with a constant that is not null.
+//
+// Default(nil) stores null, so that the field is there: a rule without a default leaves it out.
+// The rule has to be Nullable then, or no record without the field would be taken.
 func (r FieldRule) Default(given any) FieldRule {
 	part := form.Value(given, form.Operand)
-	switch {
-	case part.Err != nil:
-	case part.Tree == nil:
-		part.Err = form.Refuse("null is no default: a missing field is read as null anyway")
-	default:
+	if part.Err == nil {
 		part.Err = noDefault(part.Tree, "")
 	}
 	return r.put("Default", "default", part)

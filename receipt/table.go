@@ -49,8 +49,10 @@ type Rule struct {
 	MaxLength *uint64 `shamir:"max_len"`
 	MinLength *uint64 `shamir:"min_len"`
 	OneOf     []any   `shamir:"one_of"`
-	// Default is a value, or an expression as NAMED_FORM.md writes it.
+	// Default is a value, or an expression as NAMED_FORM.md writes it. HasDefault distinguishes
+	// an absent default from an explicit null default.
 	Default    any         `shamir:"default"`
+	HasDefault bool        `shamir:"-"`
 	ArrayOf    string      `shamir:"array_of"`
 	Scalar     string      `shamir:"scalar"`
 	Format     string      `shamir:"format"`

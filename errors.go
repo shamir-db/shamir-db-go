@@ -125,7 +125,8 @@ const (
 	ErrServerBusy  Code = "server_busy"
 	ErrRateLimited Code = "rate_limited"
 	// ErrCursorNotFound: the cursor was read to its end or closed, or its session is over.
-	// ErrCursorExpired: nobody has asked it for a page for too long.
+	// ErrCursorExpired: nobody has asked it for a page for too long; or the place where
+	// admin.ReadLog or admin.ReadAudit was to go on is gone: begin again without After.
 	ErrCursorNotFound Code = "cursor_not_found"
 	ErrCursorExpired  Code = "cursor_expired"
 	// ErrSessionExpired: the session has come to its end. The next request opens another one.

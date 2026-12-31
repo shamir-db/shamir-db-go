@@ -101,6 +101,9 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	var s settings
 	form.Apply(&s, options)
 	b.first.Note(s.first.Err, step)
+	if call, allowsOptions := standaloneOperation(members); call != "" && !allowsOptions && (len(s.after) > 0 || s.when != nil) {
+		b.first.Note(form.Refuse("%s does not support execution conditions or dependencies", call), step)
+	}
 	members = slices.Clip(members)
 	add := func(name string, tree any) { members = append(members, value.Member{Name: name, Value: tree}) }
 	if s.silent {
@@ -119,6 +122,57 @@ func (b Batch) Add(alias string, op Operation, options ...AddOption) Batch {
 	}
 	b.entries = append(slices.Clip(b.entries), form.Entry{Alias: alias, Members: form.Hide(members)})
 	return b
+}
+
+// standaloneOperations are the operations that stand alone in a batch, by their wire member.
+// Only the two listing operations accept When and DependsOn.
+var standaloneOperations = map[string]struct {
+	call          string
+	allowsOptions bool
+}{
+	"list_activity":       {call: "ListActivity", allowsOptions: true},
+	"cancel_request":      {call: "CancelRequest"},
+	"cancel_tx":           {call: "CancelTx"},
+	"cancel_cursor_admin": {call: "CancelCursor"},
+	"list_shape_stats":    {call: "ListShapeStats", allowsOptions: true},
+	"reset_shape_stats":   {call: "ResetShapeStats"},
+	"read_log":            {call: "ReadLog"},
+	"read_audit":          {call: "ReadAudit"},
+	"server_metrics":      {call: "ServerMetrics"},
+}
+
+// standaloneOperation is the call and whether it takes DependsOn and When, if any.
+func standaloneOperation(members value.Object) (string, bool) {
+	if len(members) == 0 {
+		return "", false
+	}
+	operation, ok := standaloneOperations[members[0].Name]
+	return operation.call, operation.allowsOptions && ok
+}
+
+func (b Batch) checkStandaloneOps() error {
+	for _, entry := range b.entries {
+		call, _ := standaloneOperation(entry.Members.Get())
+		switch step := form.Quote("operation", entry.Alias); {
+		case call == "":
+		case len(b.entries) > 1:
+			return form.In(form.Refuse("%s has to be the only operation of its batch", call), step)
+		case b.transactional:
+			return form.In(form.Refuse("%s is no part of a transaction", call), step)
+		}
+	}
+	return nil
+}
+
+// inside is the batch as a part of another operation, or of a transaction that is open.
+func (b Batch) inside() form.Part {
+	for _, entry := range b.entries {
+		if call, _ := standaloneOperation(entry.Members.Get()); call != "" {
+			reason := form.Refuse("%s stands in a batch of its own, not in a nested one, a loop, a subscription or a transaction", call)
+			b.first.Note(reason, form.Quote("operation", entry.Alias))
+		}
+	}
+	return b.body()
 }
 
 // Branch is one case of Batch.Switch: an operation and the condition for it.
@@ -388,6 +442,7 @@ func (b Batch) body() form.Part {
 	o.Fail(b.first.Err)
 	o.Fail(form.CheckOrder(b.entries))
 	o.Fail(form.CheckCompared(b.entries))
+	o.Fail(b.checkStandaloneOps())
 	if b.indexes != "" && !b.transactional {
 		o.Fail(form.In(form.Refuse("only a transaction has it: add Transactional or Isolation"), "IndexVisibility"))
 	}
@@ -436,7 +491,7 @@ type SubBatchOp struct {
 }
 
 // SubBatch runs a batch as one operation of another one.
-func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: form.Hide(body.body())} }
+func SubBatch(body Batch) SubBatchOp { return SubBatchOp{body: form.Hide(body.inside())} }
 
 // Bind gives a value to the batch inside, where Param(name) is that value.
 func (op SubBatchOp) Bind(name string, bound any) SubBatchOp {
@@ -482,7 +537,7 @@ type ForEachOp struct {
 // Result("open").Column(Field("number")).
 // In the batch the item is Param(row).
 func ForEach(list any, row string, body Batch) ForEachOp {
-	part, inside := form.Value(list, form.Operand), body.body()
+	part, inside := form.Value(list, form.Operand), body.inside()
 	op := ForEachOp{list: form.Hide(part.Tree), row: row, body: form.Hide(inside.Tree)}
 	op.first.Note(part.Err, "list")
 	op.first.Note(form.Name(form.AliasOf(row), "the item"), "row")

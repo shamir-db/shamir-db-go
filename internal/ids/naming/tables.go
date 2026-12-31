@@ -2,7 +2,6 @@ package naming
 
 import (
 	"fmt"
-	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -28,15 +27,14 @@ const (
 )
 
 // Structs whose empty members the named form leaves out, and those whose members are
-// passed on as they came: `Absence` of the crate. A member that the wire may lack and that
-// has no value to be left out for is passed on as it came, whatever its struct is.
+// passed on as they came: `Absence` of the crate. An option inside of an option is passed on as
+// it came, whatever its struct is: the wire tells nil from nothing there.
 var (
 	structsLeftOut = strings.Fields("ActivityPage ActivityRow BatchResponse DurabilityOverride ExplainPlan " +
-		"FieldRuleDto FnCall PaginationInfo QueryResult SchemaMutationReceipt TransactionInfo")
+		"FieldRuleDto FnCall LogRecord MetricBucket MetricSample PaginationInfo QueryResult ReadAuditReply " +
+		"ReadLogReply SchemaMutationReceipt TransactionInfo")
 	structsAsSent = strings.Fields("BufferConfigDto CatalogueDestination CatalogueIdentity CatalogueReceipt " +
-		"ChangesSinceRecordChange Retention SeedCatalogueLiveStatus SubscribeGrant")
-	// structsAsNull have such members and give nil all the same.
-	structsAsNull = strings.Fields("ChangesSinceResponse")
+		"ChangesSinceRecordChange Retention SchemaIndexEntry SeedCatalogueLiveStatus SubscribeGrant")
 )
 
 // special says what the named form does with one member of a type.
@@ -98,6 +96,7 @@ func ownFunctions() map[string]valueFunc {
 		"FilterValue":              (*walk).operand,
 		"CatalogueLeaf":            (*walk).plain,
 		"RecordIdText":             (*walk).plain,
+		"PackedValue":              (*walk).packedValue,
 	}
 }
 
@@ -219,9 +218,6 @@ var load = sync.OnceValues(func() (*tables, error) {
 			t.absences[find.Type(name).Index] = how
 		}
 	}
-	for _, name := range structsAsNull {
-		find.Type(name)
-	}
 	if err := find.Err(); err != nil {
 		return nil, fmt.Errorf("naming: %w", err)
 	}
@@ -239,8 +235,7 @@ var load = sync.OnceValues(func() (*tables, error) {
 // absenceOf says how a member without a value is told.
 func (t *tables) absenceOf(owner *schema.Type, member *schema.Member) absence {
 	how := t.absences[owner.Index]
-	if how == asNull && member.Type.Op == schema.OpOption && member.Default != nil && member.AlwaysWritten() &&
-		!slices.Contains(structsAsNull, owner.Name) {
+	if how == asNull && member.Type.Op == schema.OpOption && member.Type.Item().Op == schema.OpOption {
 		return asSent
 	}
 	return how

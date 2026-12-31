@@ -8,6 +8,7 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
@@ -169,9 +170,16 @@ func goOnAfterRestart(t *testing.T, way wayToStop) {
 	want("the journal", journalOf(t, journal, 2), "put Ada <nil>", "put Bo <nil>")
 	want("the subscription", nextEvents(t, users, 1), "put Bo <nil>")
 	before, end := history(), journal.Position()
+	log := fetch[receipt.Log](t, client, db, admin.ReadLog())
 
 	startAgain(t, own, way)
 	wantRefusal(t, "the subscription", endOf(t, users), shamir.ErrConnection, shamir.NotApplied)
+
+	// The lines from before are gone with the memory of the server, and the reader hears of it.
+	again := fetch[receipt.Log](t, client, db, admin.ReadLog().After(log.Continuation))
+	if !again.Restarted || len(again.Lines) == 0 || log.RingID == nil || again.RingID == nil || *again.RingID == *log.RingID {
+		t.Errorf("the log goes on with %+v", again)
+	}
 
 	insert("Kim")
 	want("the same journal", journalOf(t, journal, 1), "put Kim <nil>")

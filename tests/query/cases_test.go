@@ -3,6 +3,7 @@ package query_test
 import (
 	"bytes"
 	"reflect"
+	"slices"
 	"testing"
 
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
@@ -11,13 +12,15 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/tests/wire/vectors"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
 // testCase is a request of the builders and the named form that it has to give.
 //
 // A name that named_vectors.json of the server repository has too stands for the same
-// request there, so that both can be compared by it. The others are marked `go:`.
+// request there, and TestRowsOfTheSharedVectors compares the bytes. The others are marked
+// `go:`.
 type testCase struct {
 	name    string
 	request query.Request
@@ -37,7 +40,6 @@ func refusedByServer(why string, c testCase) testCase {
 // notBuilt are the rows of named_vectors.json in the scope of this package that its
 // builders refuse or have no call for.
 var notBuilt = map[string]string{
-	"insert maps that look like tags":    "one of them has a field `$ref`, and the server takes no new record with a word of its expressions, so the builder refuses it",
 	"read the record id":                 "the server refuses every filter on the record id, so the builder does",
 	"read field":                         "the operator `field` is another name of `eq`, which Eq writes",
 	"read literal list":                  "a list is equal to nothing on the server, so the builder refuses it",
@@ -181,6 +183,25 @@ func TestCases(t *testing.T) {
 				t.Errorf("no request of the wire: %v", err)
 			}
 		})
+	}
+}
+
+// The builders and the TypeScript client give the same bytes for the same request.
+func TestRowsOfTheSharedVectors(t *testing.T) {
+	rows, err := vectors.Read("../../testdata/contract/docs/guide-docs/client-server-protocol-spec/named_vectors.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows = slices.DeleteFunc(rows, func(row vectors.Request) bool { return !row.OfQuery })
+	cases := map[string]*named.Request{}
+	for _, c := range allCases() {
+		cases[c.name] = lower(t, c.request)
+	}
+	for _, wrong := range vectors.Compare(rows, cases, notBuilt, "read select an aggregate of the value null") {
+		t.Error(wrong)
+	}
+	if len(rows) < 196 {
+		t.Errorf("only %d rows were compared", len(rows))
 	}
 }
 

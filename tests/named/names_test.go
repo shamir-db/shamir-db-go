@@ -323,14 +323,27 @@ func TestUnknownNameOfAReadMatchesNothing(t *testing.T) {
 	}
 }
 
-// One id for both would be one grouping key twice, and the server refuses that.
+// One id for both would be one grouping key twice, and the server refuses that. The ids go by the
+// order of the names, not by that of the request, so every client writes the same bytes. Each
+// repository has its own.
 func TestUnknownNamesOfAReadHaveDifferentIDs(t *testing.T) {
-	text := entryOf(`{"from": "t", "group_by": {"fields": [["x"], ["y"]]}}`)
-	queries, _ := queriesOf(t, encode(t, text, named.Names{"main": {}}))
-	for _, id := range []string{"18446744073709551615", "18446744073709551614"} {
-		if got := render(queries); !strings.Contains(got, id) {
-			t.Errorf("%s is not in %s", id, got)
+	text := batchOf(`{
+		"a": {"from": "t", "group_by": {"fields": [["y"], ["known"], ["x"]]}},
+		"b": {"from": ["second", "t"], "where": {"op": "exists", "field": ["z"]}},
+		"c": {"from": "t", "where": {"op": "exists", "field": ["b"]}}
+	}`)
+	queries, _ := queriesOf(t, encode(t, text, named.Names{"main": {IDs: map[string]uint64{"known": 7}}, "second": {}}))
+	got := render(queries)
+	for _, part := range []string{
+		"[[18446744073709551613], [7], [18446744073709551614]]", // y, known, x
+		"{17: {0: [18446744073709551615]}}",                     // z and b
+	} {
+		if !strings.Contains(got, part) {
+			t.Errorf("%s is not in %s", part, got)
 		}
+	}
+	if count := strings.Count(got, "18446744073709551615"); count != 2 {
+		t.Errorf("the first unknown name of a repository stands %d times in %s", count, got)
 	}
 }
 

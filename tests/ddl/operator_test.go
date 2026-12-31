@@ -123,6 +123,46 @@ func jobCases() []testCase {
 	return cases
 }
 
+// observeCases ask the server about itself.
+func observeCases() []testCase {
+	from, through := time.Unix(1_700_000_000, 0), time.Unix(1_700_000_060, 0)
+	const times = `"from_time_ns": {"$i64": "1700000000000000000"}, "through_time_ns": {"$i64": "1700000060000000000"}`
+	cases := []testCase{
+		operation("read_log", admin.ReadLog().Source(admin.LogFile).MinLevel(admin.LogWarn).Target("shamir_server").Containing("refused").
+			Since(from).Until(through).Limit(50).After("page-2"), `{
+			"read_log": true,
+			"source": "file",
+			"min_level": "warn",
+			"target_prefix": "shamir_server",
+			"substring": "refused",
+			`+times+`,
+			"limit": 50,
+			"continuation": "page-2"
+		}`),
+		operation("read_log of the newest lines", admin.ReadLog(), `{"read_log": true}`),
+		operation("go: read_log of the beginning of 1970", admin.ReadLog().Since(time.Unix(0, 0)).Until(time.Unix(0, 1)),
+			`{"read_log": true, "from_time_ns": 0, "through_time_ns": 1}`),
+		operation("read_audit", admin.ReadAudit().Since(from).Until(through).User("alice").Event("restore").Result("ok").Limit(50).After("page-2"), `{
+			"read_audit": true,
+			`+times+`,
+			"user": "alice",
+			"event": "restore",
+			"result": "ok",
+			"limit": 50,
+			"continuation": "page-2"
+		}`),
+		operation("read_audit of the newest records", admin.ReadAudit(), `{"read_audit": true}`),
+		operation("go: read_audit of events without a user", admin.ReadAudit().User(""), `{"read_audit": true, "user": ""}`),
+		operation("server_metrics", admin.ServerMetrics().NamePrefix("shamir_").Limit(50), `{"server_metrics": true, "name_prefix": "shamir_", "limit": 50}`),
+		operation("server_metrics without a filter", admin.ServerMetrics(), `{"server_metrics": true}`),
+	}
+	for _, level := range []admin.LogLevel{admin.LogTrace, admin.LogDebug, admin.LogInfo, admin.LogError} {
+		cases = append(cases, operation("read_log from "+string(level), admin.ReadLog().Source(admin.LogRing).MinLevel(level),
+			fmt.Sprintf(`{"read_log": true, "source": "ring", "min_level": %q}`, string(level))))
+	}
+	return cases
+}
+
 func rootCases() []testCase {
 	// The bytes 1 to 32 and 1 to 64, as the rows of named_vectors.json have them.
 	const keyBin = `{"$bin": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA"}`

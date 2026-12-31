@@ -10,44 +10,12 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 )
 
-// unresolved is a default that is still the name of a function; "" is the default of
-// the type.
-type unresolved string
-
-// written is a default that is still the JSON text of `value=`.
-type written string
-
-// defaultVariants are the variants an enum stands for when its member is left out. They
-// and defaultValues hold where the tables have no `value=`.
-var defaultVariants = map[string]string{
-	"DeliverMode":      "records",
-	"FkAction":         "no_action",
-	"OrderDirection":   "asc",
-	"Pagination":       "None",
-	"ReplDirection":    "pull",
-	"ReplMode":         "read_only",
-	"Temporal":         "latest",
-	"UpdateReturnMode": "changed",
-}
-
-// defaultValues are the default functions of the codec that give a plain value.
-var defaultValues = map[string]any{
-	"default_query_version":           uint64(0),
-	"default_repo":                    "main",
-	"default_return_all":              true,
-	"default_materialized":            true,
-	"default_fts_mode":                "and",
-	"default_max_queries":             uint64(50),
-	"default_max_dependency_depth":    uint64(10),
-	"default_max_execution_time_secs": uint64(30),
-	"default_max_result_size":         uint64(10 << 20),
-	"default_max_nesting_depth":       uint64(4),
-	"default_max_iterations":          uint64(1000),
-	"default_max_total_queries":       uint64(10_000),
-	"default_max_total_work":          uint64(1_000_000),
-	"default_max_page_size":           uint64(100_000),
-	"default_max_offset":              uint64(1_000_000),
-}
+// zero is a default that is still to become the zero of its type, written one that is still
+// the JSON text of `value=`.
+type (
+	zero    struct{}
+	written string
+)
 
 // readSkip reads the name of a predicate.
 func (member *Member) readSkip(predicate string) error {
@@ -73,10 +41,17 @@ func (member *Member) readSkip(predicate string) error {
 	return nil
 }
 
-// resolveDefault finds the value of the default, which may depend on other types.
-func (member *Member) resolveDefault(types map[string]*Type) error {
+// resolveDefault finds the value of the default. All types of the tables are known by now.
+func (member *Member) resolveDefault() error {
 	if member.Default != nil {
-		if err := member.Default.resolve(member.Type, types); err != nil {
+		var err error
+		switch text := member.Default.Value.(type) {
+		case zero:
+			member.Default.Value, err = zeroOf(member.Type)
+		case written:
+			member.Default.Value, err = readValue(member.Type, string(text))
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -94,31 +69,6 @@ func isUnit(ref *Ref, value any) bool {
 	}
 	variant := ref.Type.VariantAt(number)
 	return variant != nil && variant.Shape == ShapeUnit
-}
-
-func (value *Default) resolve(ref *Ref, types map[string]*Type) error {
-	var err error
-	switch name := value.Value.(type) {
-	case written:
-		value.Value, err = readValue(ref, string(name))
-	case unresolved:
-		value.Value = nil
-		switch name {
-		case "":
-			value.Value, err = defaultOf(ref)
-		case "BatchLimits::default":
-			value.Value, err = allDefaults(types["BatchLimits"], types)
-		case "default_select":
-			err = value.selectEverything(types)
-		default:
-			plain, known := defaultValues[string(name)]
-			if !known {
-				return fmt.Errorf("the default %q is not known", string(name))
-			}
-			value.Value = plain
-		}
-	}
-	return err
 }
 
 // readValue reads a value of the wire that is written as JSON.
@@ -200,36 +150,8 @@ func membersOf(typ *Type, data map[string]any) (any, error) {
 	return members, nil
 }
 
-// allDefaults is a struct whose members are all left out.
-func allDefaults(typ *Type, types map[string]*Type) (any, error) {
-	if typ == nil {
-		return nil, errors.New("the type of the default is not there")
-	}
-	members := msgpack.Map{}
-	for _, member := range typ.Members.list {
-		if err := member.resolveDefault(types); err != nil {
-			return nil, err
-		}
-		if member.Default == nil {
-			return nil, fmt.Errorf("%s.%s has no default", typ.Name, member.Name)
-		}
-		members = append(members, msgpack.Entry{Key: member.Number, Value: member.Default.Value})
-	}
-	return members, nil
-}
-
-// selectEverything is `SELECT *`: the one item `all`, not distinct.
-func (value *Default) selectEverything(types map[string]*Type) error {
-	find := NewFinder(&Tables{byName: types})
-	value.Value = msgpack.Map{
-		{Key: find.Member("Select", "items"), Value: []any{find.Variant("SelectItem", "all")}},
-		{Key: find.Member("Select", "distinct"), Value: false},
-	}
-	return find.Err()
-}
-
-// defaultOf is the value of a bare `default` of a type.
-func defaultOf(ref *Ref) (any, error) {
+// zeroOf is the value of a bare `default`. An enum has none: its variant stands in `value=`.
+func zeroOf(ref *Ref) (any, error) {
 	switch ref.Op {
 	case OpBool:
 		return false, nil
@@ -243,14 +165,8 @@ func defaultOf(ref *Ref) (any, error) {
 		return []any{}, nil
 	case OpMap:
 		return msgpack.Map{}, nil
-	case OpNamed:
-		if variant := ref.Type.Variant(defaultVariants[ref.Type.Name]); variant != nil {
-			return variant.Number, nil
-		}
-		return nil, errors.New("the default variant of this type is not known")
-	default:
-		return nil, errors.New("a member of this type has no default")
 	}
+	return nil, errors.New("a member of this type has no default but one with a value")
 }
 
 // Finder looks up types and numbers by name and remembers what it did not find, so that code

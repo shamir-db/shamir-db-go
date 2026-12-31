@@ -19,7 +19,7 @@ func load(t *testing.T) *Tables {
 
 func TestTablesOfTheModule(t *testing.T) {
 	tables := load(t)
-	for name, variants := range map[string]int{"DbRequest": 27, "DbResponse": 31, "BatchOp": 91, "Filter": 27, "FilterValue": 17, "TypedReplyDto": 20, "QueryRecord": 23} {
+	for name, variants := range map[string]int{"DbRequest": 27, "DbResponse": 34, "BatchOp": 94, "Filter": 27, "FilterValue": 17, "TypedReplyDto": 20, "QueryRecord": 23} {
 		typ := tables.Type(name)
 		if typ == nil || typ.Kind != KindEnum {
 			t.Fatalf("%s is no enum of the tables", name)
@@ -94,6 +94,7 @@ func TestDefaultsAndSkippedValues(t *testing.T) {
 		{"QueryEntry", "return_result", true, false},
 		{"BatchLimits", "max_queries", uint64(50), false},
 		{"ForeignKeyDto", "on_delete", uint64(0), true},
+		{"SubscriptionSource", "events", uint64(0), false},
 	} {
 		found := member(test.typeName, test.name)
 		if found.Default == nil || found.Default.Value != test.value {
@@ -122,9 +123,11 @@ func TestDefaultsAndSkippedValues(t *testing.T) {
 	if found := member("InsertOp", "values"); !found.Optional || found.Default != nil {
 		t.Error("the wire may lack the rows, a named request may not")
 	}
-	retired := tables.Type("BatchResponse").Members.At(6)
-	if retired == nil || !retired.Retired || tables.Type("BatchResponse").Members.Named(retired.Name) != nil {
-		t.Error("a retired member is found by its number only")
+	for typeName, number := range map[string]uint64{"BatchResponse": 6, "SubscriptionSource": 3} {
+		members := tables.Type(typeName).Members
+		if retired := members.At(number); retired == nil || !retired.Retired || members.Named(retired.Name) != nil {
+			t.Errorf("%s: a retired member is found by its number only", typeName)
+		}
 	}
 }
 
@@ -210,34 +213,34 @@ func TestTypeExpressions(t *testing.T) {
 
 func TestTablesThatAreRefused(t *testing.T) {
 	for text, words := range map[string]string{
-		"thing Row":                                        "no kind",
-		"struct":                                           "a kind and a name",
-		"struct Row loud":                                  "not known",
-		"struct Row | 0 a u8 | 0 b u8":                     "given twice",
-		"struct Row | x a u8":                              "invalid syntax",
-		"struct Row | 5000 a u8":                           "too large",
-		"struct Row | 0 a":                                 "a number, a name and a type",
-		"struct Row | 0 a u8 loud":                         "not known",
-		"struct Row | 0 a u8 default=other":                "not known",
-		"struct Row | 0 a u8 skip=Other::is_none":          "not known",
-		"struct Row | 0 a Row default":                     "default variant",
-		"struct Row | 0 a f64 default":                     "no default",
-		"struct Row | 0 a Other":                           "no type",
-		"struct Row\nstruct Row":                           "given twice",
-		"newtype Row":                                      "one member",
-		"- 0 a unit":                                       "without its enum",
-		"enum Row\n- 0 a":                                  "a number, a name and a shape",
-		"enum Row\n- 0 a round":                            "no shape",
-		"enum Row\n- 0 a newtype":                          "one member",
-		"enum Row\n- 0 a unit\n- 0 b unit":                 "given twice",
-		"enum Row\n- 0 a unit\n- 1 a unit":                 "given twice",
-		"enum Row pair\n- 0 a unit":                        "one member",
-		"enum Row\nstruct Other\n- 0 a unit":               "without its enum",
-		"envelope Row":                                     "role",
-		"envelope Row 0 | Other":                           "no type",
-		"struct Row | 0 a u8 default=default_select":       "have no Select.items",
-		"struct Row | 0 a u8 default=BatchLimits::default": "is not there",
-		"struct Row | 0 a u8 default=BatchLimits::default\nstruct BatchLimits | 0 one u8": "BatchLimits.one has no default",
+		"thing Row":                                            "no kind",
+		"struct":                                               "a kind and a name",
+		"struct Row loud":                                      "not known",
+		"struct Row | 0 a u8 | 0 b u8":                         "given twice",
+		"struct Row | x a u8":                                  "invalid syntax",
+		"struct Row | 5000 a u8":                               "too large",
+		"struct Row | 0 a":                                     "a number, a name and a type",
+		"struct Row | 0 a u8 loud":                             "not known",
+		"struct Row | 0 a u8 default=other":                    "not known",
+		"struct Row | 0 a u8 optional=yes":                     "not known",
+		"struct Row | 0 a u8 value":                            "has no value",
+		"struct Row | 0 a u8 skip=Other::is_none":              "not known",
+		"struct Row | 0 a Row default":                         "no default",
+		"struct Row | 0 a Mode default\nenum Mode\n- 0 a unit": "no default",
+		"struct Row | 0 a f64 default":                         "no default",
+		"struct Row | 0 a Other":                               "no type",
+		"struct Row\nstruct Row":                               "given twice",
+		"newtype Row":                                          "one member",
+		"- 0 a unit":                                           "without its enum",
+		"enum Row\n- 0 a":                                      "a number, a name and a shape",
+		"enum Row\n- 0 a round":                                "no shape",
+		"enum Row\n- 0 a newtype":                              "one member",
+		"enum Row\n- 0 a unit\n- 0 b unit":                     "given twice",
+		"enum Row\n- 0 a unit\n- 1 a unit":                     "given twice",
+		"enum Row pair\n- 0 a unit":                            "one member",
+		"enum Row\nstruct Other\n- 0 a unit":                   "without its enum",
+		"envelope Row":                                         "role",
+		"envelope Row 0 | Other":                               "no type",
 	} {
 		_, err := parse(text)
 		if err == nil || !strings.Contains(err.Error(), words) {

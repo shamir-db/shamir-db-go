@@ -117,8 +117,8 @@ var words = map[string]string{
 
 // adminReplies are the members of the replies that travel as their values alone, by the
 // operation: ADMIN_REPLY_MEMBERS of the server (shamir-query-types,
-// read/receipts/base/admin_reply.rs). The lists of one operation differ in length. The
-// contract copy does not have test-vectors/admin_reply_members.json yet.
+// read/receipts/base/admin_reply.rs). The lists of one operation differ in length. A test
+// compares them with admin_reply_members.json of the contract copy.
 var adminReplies = map[string][][]string{
 	"create_db":                  {{"created", "existed", "db"}},
 	"drop_db":                    {{"dropped", "existed"}},

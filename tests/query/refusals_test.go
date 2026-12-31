@@ -309,7 +309,6 @@ func TestRefusedReads(t *testing.T) {
 		{"result that is not there in a column", in(users.Select(query.Fn("a/f", 1, query.Result("b")))), selected + `: column 0: Fn "a/f": argument 1: Result "b"`, `there is no operation "b" here`},
 		{"aggregate of nothing", in(users.Select(query.Sum(nil))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
 		{"aggregate of a nil field", in(users.Select(query.Sum(nilField))), selected + ": column 0: Sum", "the input is nil: give a field, an expression or Star"},
-		{"aggregate of null", in(users.Select(query.Max(query.Literal(nil)))), selected + ": column 0: Max", "null has no aggregate"},
 		{"aggregate of the record id", in(users.Select(query.Count(query.Identity()))), selected + ": column 0: Count", "the record id has no aggregate: CountAll counts the records"},
 		{"distinct rows", in(users.Select(query.CountAll().Distinct())), selected + ": column 0: CountAll", "it counts rows and cannot leave out equal ones: use Count of a field"},
 		{"wrong argument of an aggregate", in(users.Select(query.AggregateFn("percentile", age, struct{}{}))), selected + `: column 0: AggregateFn "percentile": argument 0`, noForm},

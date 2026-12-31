@@ -55,6 +55,9 @@ func filterCases() []testCase {
 		where("read vector_similarity",
 			query.Field("embedding").VectorSimilarity([]float32{0.1, 1, -2.5}, 5, query.EfSearch(64), query.Oversample(2)),
 			`{"op": "vector_similarity", "field": ["embedding"], "query": [0.1, 1, -2.5], "k": 5, "ef_search": 64, "oversample": 2}`),
+		where("read vector_similarity of floats that look like integers",
+			query.Field("embedding").VectorSimilarity([]float32{1, 1 << 60, float32(math.Copysign(0, -1))}, 5),
+			`{"op": "vector_similarity", "field": ["embedding"], "query": [1, {"$f64": "1152921500000000000"}, {"$f64": "-0"}], "k": 5}`),
 		where("go: vector_similarity with numbers of every size",
 			query.Field("embedding").VectorSimilarity([]float32{16777216, 1e10, 1e20, float32(math.Copysign(0, -1)), 1e-7}, 1, nil, query.Oversample(1.5)),
 			`{
@@ -136,6 +139,7 @@ func literalCases() []testCase {
 		literal("read literal int beyond 2^53", int64(-1<<53), `{"$i64": "-9007199254740992"}`),
 		literal("read literal least i64", int64(math.MinInt64), `{"$i64": "-9223372036854775808"}`),
 		literal("read literal float", 1.25, `1.25`),
+		literal("read literal whole float", 5.0, `{"$f64": "5"}`),
 		literal("read literal bytes", []byte{1, 2, 3}, `{"$bin": "AQID"}`),
 		literal("read literal text", "Ada", `"Ada"`),
 		literal("read literal text of the greatest u64", uint64(math.MaxUint64), `{"$u64": "18446744073709551615"}`),
@@ -327,6 +331,10 @@ func selectionCases() []testCase {
 			"distinct": false,
 			"input": {"$expr": {"op": "add", "args": [{"$ref": ["age"]}, 1]}}
 		}]`, query.Max(query.Apply(query.OpAdd, age, 1))),
+		columns("read select an aggregate of the value null", `[
+			{"type": "aggregate", "func": "count", "field": null, "distinct": false, "input": null},
+			{"type": "aggregate_fn", "name": "median", "field": null, "args": [], "distinct": false, "input": null}
+		]`, query.Count(query.Literal(nil)), query.AggregateFn("median", query.Literal(nil))),
 		columns("read select aggregate_fn", `[{"type": "aggregate_fn", "name": "percentile", "field": ["age"], "args": [0.9], "distinct": false}]`,
 			query.AggregateFn("percentile", age, 0.9)),
 		columns("go: select aggregate_fn of a value", `[{

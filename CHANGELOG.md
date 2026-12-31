@@ -66,6 +66,17 @@
 - Waiting for what the server does on its own, bounded by the context: `Client.WaitBackup`,
   `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
   `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
+- What a server tells a superuser about itself: `admin.ReadLog` with the lines of its log,
+  `admin.ReadAudit` with the records of its audit log, whose details have their names, and
+  `admin.ServerMetrics`. `Client.FollowLog` makes a follower with `Pages(ctx)` and `Position()`;
+  it tracks empty filtered progress, reports gaps and may repeat lines after making a new follower.
+  It immediately repolls new lines up to 1024 before pausing, and pauses on idle pages. `Until` is
+  refused. The database name only serves the request; the ring holds at most 1024 lines across all
+  levels, and `Limit` is bounded by the ring and reply. `Lost` includes lines excluded by filters.
+  Check `FileChange` before `Continuation`: `rotated` means restart without passing a continuation,
+  and `unavailable` means wait and retry, even for an empty page or unchanged continuation. Log
+  messages may contain user data, and causes can repeat request data. Each of the three operations
+  is alone in its batch, and all nine standalone controls are documented below.
 - The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
 - A guide in `docs`, from the start of a server to a program with migrations, subscriptions and
   login keys. Its examples run against a real server, and a test compares the pages with them.
@@ -81,9 +92,19 @@
   too. The option `omitzero` leaves out the zero value of a field, and `nullzero` writes it as null.
   The `_id` that a record has from reading is left out of a change, and refused in a new record.
   The key of an upsert is no struct.
+- `receipt.Rule.HasDefault` distinguishes an absent default from an explicit null default.
+- `ListActivity`, `CancelRequest`, `CancelTx`, `CancelCursor`, `ListShapeStats`,
+  `ResetShapeStats`, `ReadLog`, `ReadAudit` and `ServerMetrics` are standalone controls: each must
+  be the only top-level operation, outside a transaction and not nested. Only `ListActivity` and
+  `ListShapeStats` allow execution conditions.
 - The changes of an update can be a row of another operation, `query.Result("a").First()`.
 
 ### Changed
+- In a read, names that nobody has written yet get ids by name order as in the Rust named-form
+  crate; that ordering is not a claim about all clients.
+- `null` is a value as the default of a rule, `ddl.FieldRule.Default(nil)`, and as what an aggregate
+  counts, `query.Count(query.Literal(nil))`. It was refused, or taken for nothing given. In a
+  migration the default null is still refused.
 - `query.Record` is a constraint that every type meets, because Go has none for a struct with tags.
   `query.Update`, `UpdateAll` and `Upsert` have no type parameters any more and take any value, so
   `query.Change` is gone. What is no record is refused with the request, no longer by the compiler.

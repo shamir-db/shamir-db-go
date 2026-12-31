@@ -735,35 +735,31 @@ func arithmetic(node any, depth int) (any, error) {
 // Input is what an aggregate works on: a FieldPath, an Expr that is worked out for each
 // row, or Star.
 type Input interface {
-	// input gives the field, or the expression in the place of one.
-	input() (field, expression any, err error)
+	// input gives the field, or the expression in the place of one: null is one too.
+	input() (field any, expression *any, err error)
 }
 
-func (f FieldPath) input() (field, expression any, err error) {
+func (f FieldPath) input() (field any, expression *any, err error) {
 	return f.tree(), nil, f.field("the record id has no aggregate: CountAll counts the records")
 }
 
-func (e Expr) input() (field, expression any, err error) {
+func (e Expr) input() (field any, expression *any, err error) {
 	part := form.Value(e, form.Operand)
-	if part.Err == nil && part.Tree == nil {
-		// Without an expression the wire means whole rows.
-		part.Err = form.Refuse("null has no aggregate")
-	}
-	return nil, part.Tree, part.Err
+	return nil, &part.Tree, part.Err
 }
 
 type star struct{}
 
-func (star) input() (field, expression any, err error) { return nil, nil, nil }
+func (star) input() (field any, expression *any, err error) { return nil, nil, nil }
 
 // Star is the whole row, the `*` of COUNT(*).
 func Star() Input { return star{} }
 
 // Aggregate is a value of all rows, or of all rows of a group.
 type Aggregate struct {
-	// head are the members before `distinct`, input is what stands for the field.
+	// head are the members before `distinct`, input is what stands for the field, or nil.
 	head     value.Object
-	input    any
+	input    *any
 	distinct bool
 	// rows: this is CountAll, which has no other members.
 	rows bool
@@ -816,7 +812,7 @@ func aggregate(function, call string, of Input) Aggregate {
 
 // over adds what an aggregate works on.
 func over(o form.Object, of Input, step string) Aggregate {
-	var expression any
+	var expression *any
 	if form.IsNil(of) {
 		o.Fail(form.Refuse("the input is nil: give a field, an expression or Star"))
 		o.Set("field", nil)
@@ -865,7 +861,7 @@ func (a Aggregate) column() Column {
 	}
 	item := append(slices.Clip(a.head), value.Member{Name: "distinct", Value: a.distinct})
 	if a.input != nil {
-		item = append(item, value.Member{Name: "input", Value: a.input})
+		item = append(item, value.Member{Name: "input", Value: *a.input})
 	}
 	return Column{item: item}
 }

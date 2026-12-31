@@ -102,6 +102,34 @@ before are not looked at.
 | `ForeignKey` | a value that a record of another table has; that table needs an index |
 | `Default`, `AutoNow`, `AutoNowAdd` | nothing: they fill the field in |
 
+`receipt.Rule.HasDefault` is true when the rule has a default, including an explicit null. `Default == nil` alone cannot tell that from no default. The separate `settings` table below uses field type, nullability, and defaults; for a table with more constraints, copy those too. Build the rules with `ddl.Rule`, preserve `Nullable`, and call `Default` only when `HasDefault` is true:
+
+```go
+schema, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
+if err != nil {
+	return err
+}
+rules := make([]ddl.FieldRule, len(schema.Rules))
+for i, read := range schema.Rules {
+	rule := ddl.Rule(query.Path(read.Path...), ddl.FieldType(read.Type))
+	if read.Nullable != nil && *read.Nullable {
+		rule = rule.Nullable()
+	}
+	if read.HasDefault {
+		rule = rule.Default(read.Default)
+	}
+	rules[i] = rule
+}
+if _, err := client.Run(ctx, db, ddl.SetTableSchema("settings", rules...).ExpectedVersion(schema.SchemaVersion)); err != nil {
+	return err
+}
+fmt.Println("settings schema restored")
+```
+
+```text
+settings schema restored
+```
+
 A new table has no index yet, so `Unique` and a `ForeignKey` to itself come later, by
 `ddl.AddSchemaRule`. These two, `OneOf`, `Scalar` and `Compare` stand in no migration.
 

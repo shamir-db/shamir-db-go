@@ -457,6 +457,9 @@ func TestMembersThatDependOnEachOther(t *testing.T) {
 		{"InternerTouchOp", m(0, "main", 1, list(strings.Repeat("n", 257)), 2, make([]byte, 16)), "1 to 256 bytes"},
 		{"InternerTouchOp", m(0, "main", 1, many(257, "n"), 2, make([]byte, 16)), "at most 256 names"},
 		{"ChgrpOp", m(0, m(0, m(0, "app"))), "member 1 (group) is missing"},
+		// No operation has this number, and none is about to get it.
+		{"BatchOp", m(127, m()), "unknown variant 127"},
+		{"BatchOp", m(95, m()), ""},
 		{"RequestEnvelope", list(u(1), []byte{1}, nil, []byte{1}), "the role is not 0"},
 		{"RequestEnvelope", list(u(0), []byte{1}, nil), "an array of 4"},
 	} {

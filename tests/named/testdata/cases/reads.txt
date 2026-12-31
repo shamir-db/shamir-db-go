@@ -386,6 +386,30 @@
   }
 }
 
+=== operation [main] | select aggregates of the value null
+{
+    "from": "users",
+    "select": {
+        "items": [
+            {"type": "aggregate", "func": "count", "field": null, "input": null, "alias": "none"},
+            {"type": "aggregate_fn", "name": "percentile", "field": null, "input": null, "args": [null], "alias": "median"}
+        ]
+    }
+}
+---
+{
+  0: {
+    0: "users",
+    1: {
+      0: [
+        {2: {0: 0, 1: 1, 2: 0, 3: 0, 4: false}},
+        {4: {0: "percentile", 1: 1, 2: 0, 3: [0], 4: 1, 5: false}}
+      ],
+      1: false
+    }
+  }
+}
+
 === operation [main] | select other aggregates
 {
     "from": "users",

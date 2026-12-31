@@ -5,7 +5,7 @@
     "crates/net/shamir-connect/test-vectors/argon2id_default.json": "2db89c108c80b0031466e9db5804e0a8695d9e35e50b38eb462f8ada3555faa0",
     "crates/net/shamir-connect/test-vectors/auth_key_enrollment_v1.json": "004537a1624879e1c2a1916a66e03f83af8964b36516eb9a9e63f8393b4ab4e7",
     "crates/net/shamir-connect/test-vectors/auth_key_session_v1.json": "71a32f06703361e938d82f812386f79e4586312415897498f65bac391cb57fe7",
-    "crates/net/shamir-connect/test-vectors/auth_message_default.json": "7f201e14a72b83a2c8553ceb9403d9f3ae602766a7ea153f2ed552396e8fe23a",
+    "crates/net/shamir-connect/test-vectors/auth_message_default.json": "26ca88b258da630b10983c23927360239233dbab7a1317cedd43509b95667fb7",
     "crates/net/shamir-connect/test-vectors/auth_ok_base.msgpack": "a9b16837594be210696a37c16cef47025ef524f55e30654fb4a4272a1574f664",
     "crates/net/shamir-connect/test-vectors/auth_ok_hinted.msgpack": "f1c9bb0f04b0502c6f0a71c07f0edcc3f7f9408f85712f53bac0678201606f2d",
     "crates/net/shamir-connect/test-vectors/challenge_identity_v2.json": "331281a839c4d6346336447071548baf5f3801ee2f39ffd44b0a8edb101d9737",
@@ -22,9 +22,12 @@
     "crates/net/shamir-connect/test-vectors/scram_flow_default.json": "a0dad163416b2a8a5f4f2fb46695e8a6a9443ea8b82b63b72e298febc0e96899",
     "crates/net/shamir-connect/test-vectors/session_frames_v1.json": "7797dcddb65b82497065de9dcde9e4a2be551be25a20c1df3dde889391e0554f",
     "crates/query/shamir-query-builder/tests/fixtures/schema_migration_canonical_vectors.json": "45fad40fbe20bb3502ba2e823ea6a2805a1d83acca22f41901f0241a1904971c",
-    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json": "104614bbf9738f1b09b273c546d12757a46d39b86799aeaff4b06a27295224c2",
+    "crates/query/shamir-query-types/src/wire/tests/wire_dictionary/vectors/numeric_vectors.json": "8f486650e571ba626d51f037bd3e95d502c0b99ee440449b0f77eb95499bf273",
+    "crates/query/shamir-query-types/test-vectors/admin_hmac_v2.json": "4c5b4406e9e9505305ce86b6652953d8ec9673f44d0d6a1b1ba6940ca1277655",
+    "crates/query/shamir-query-types/test-vectors/admin_reply_members.json": "208eeb15455719aabc05672b997d52421a8e51d7665233e42ec9eb34ba212a8b",
     "docs/guide-docs/client-server-protocol-spec/future-replies.txt": "24e8d0d8976a9f73b2a5c2e332911b5142dc9d6cb787c42b0cdb08b3ace0c2f9",
-    "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json": "6917fa4f36fd47540615196ff429129f8964c132a083b81759bdd2beee8d1ce8"
+    "docs/guide-docs/client-server-protocol-spec/named_vectors.json": "37d28dcc72b85a4b7bd71e7ad6b158852746680b7ba0d1425988f38fc3c37d44",
+    "docs/guide-docs/client-server-protocol-spec/wire-dictionary.json": "95050c3ff220d0dfbf4ea858c8707ffe7b895ae0323b4ff8496b5205716cb31f"
   },
-  "source_commit": "83ba6ff520eef11b58fcae2f9ec9dbbff8629952"
+  "source_commit": "e02c997f18bb60ed7f3ab8679d904ad2fb7ebc32"
 }

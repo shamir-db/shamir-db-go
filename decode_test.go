@@ -1,6 +1,7 @@
 package shamir_test
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"math/big"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
@@ -85,6 +88,85 @@ func TestDecodeARecord(t *testing.T) {
 	}
 	if got.hidden != 0 {
 		t.Error("a field that is not exported was written")
+	}
+}
+
+func TestDecodeSchemaDefaultPresenceRoundTrips(t *testing.T) {
+	got, err := shamir.Decode[receipt.Schema](&shamir.Result{Receipt: map[string]any{
+		"get_table_schema": "settings", "repo": "main", "schema_version": uint64(4),
+		"schema": []any{
+			map[string]any{"path": []any{"missing"}, "type": "any"},
+			map[string]any{"path": []any{"null"}, "type": "any", "nullable": true, "default": nil},
+			map[string]any{"path": []any{"set"}, "type": "any", "default": "ready"},
+		},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Rules[0].HasDefault || !got.Rules[1].HasDefault || got.Rules[1].Default != nil ||
+		got.Rules[1].Nullable == nil || !*got.Rules[1].Nullable ||
+		!got.Rules[2].HasDefault || got.Rules[2].Default != "ready" {
+		t.Fatalf("decoded defaults: absent=%+v explicit-null=%+v value=%+v", got.Rules[0], got.Rules[1], got.Rules[2])
+	}
+
+	rules := make([]ddl.FieldRule, len(got.Rules))
+	for i, read := range got.Rules {
+		rule := ddl.Rule(query.Path(read.Path...), ddl.FieldType(read.Type))
+		if read.Nullable != nil && *read.Nullable {
+			rule = rule.Nullable()
+		}
+		if read.HasDefault {
+			rule = rule.Default(read.Default)
+		}
+		rules[i] = rule
+	}
+	body, err := query.ExecuteRequest("db", query.NewBatch().Add("rules", ddl.SetTableSchema("settings", rules...).ExpectedVersion(got.SchemaVersion))).Named()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var request map[string]any
+	if err := json.Unmarshal(body, &request); err != nil {
+		t.Fatal(err)
+	}
+	batch, ok := request["batch"].(map[string]any)
+	if !ok {
+		t.Fatalf("request has no batch: %s", body)
+	}
+	queries, ok := batch["queries"].(map[string]any)
+	if !ok {
+		t.Fatalf("batch has no queries: %s", body)
+	}
+	setSchema, ok := queries["rules"].(map[string]any)
+	if !ok {
+		t.Fatalf("query has no schema set: %s", body)
+	}
+	records, ok := setSchema["schema"].([]any)
+	if !ok || len(records) != 3 {
+		t.Fatalf("schema rules are %#v", setSchema["schema"])
+	}
+	absent, ok := records[0].(map[string]any)
+	if !ok {
+		t.Fatalf("first rule is %#v", records[0])
+	}
+	explicitNull, ok := records[1].(map[string]any)
+	if !ok {
+		t.Fatalf("second rule is %#v", records[1])
+	}
+	if version, ok := setSchema["expected_version"].(float64); !ok || version != 4 {
+		t.Errorf("schema version was not carried into the set: %#v", setSchema["expected_version"])
+	}
+	if _, found := absent["default"]; found {
+		t.Errorf("absent default was written: %#v", absent)
+	}
+	if value, found := explicitNull["default"]; !found || value != nil {
+		t.Errorf("explicit null default was not written: %#v", explicitNull)
+	}
+	if nullable, found := explicitNull["nullable"]; !found || nullable != true {
+		t.Errorf("nullable was not written: %#v", explicitNull)
+	}
+	withValue, ok := records[2].(map[string]any)
+	if !ok || withValue["default"] != "ready" {
+		t.Errorf("explicit value default was not written: %#v", records[2])
 	}
 }
 

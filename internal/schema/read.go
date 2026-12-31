@@ -55,12 +55,15 @@ func parse(text string) (*Tables, error) {
 			return nil, fmt.Errorf("schema: tables.txt:%d: %w", index+1, err)
 		}
 	}
+	for _, typ := range tables.list {
+		if err := typ.resolve(tables.byName); err != nil {
+			return nil, fmt.Errorf("schema: type %s: %w", typ.Name, err)
+		}
+	}
 	// A default may be a value of another type, so all types are known before the first.
-	for _, resolve := range []func(*Type, map[string]*Type) error{(*Type).resolve, (*Type).resolveDefaults} {
-		for _, typ := range tables.list {
-			if err := resolve(typ, tables.byName); err != nil {
-				return nil, fmt.Errorf("schema: type %s: %w", typ.Name, err)
-			}
+	for _, typ := range tables.list {
+		if err := typ.resolveDefaults(); err != nil {
+			return nil, fmt.Errorf("schema: type %s: %w", typ.Name, err)
 		}
 	}
 	return tables, nil
@@ -285,11 +288,17 @@ func readMember(text string) (*Member, error) {
 }
 
 func (member *Member) readFact(fact string) error {
-	name, value, _ := strings.Cut(fact, "=")
+	name, value, hasValue := strings.Cut(fact, "=")
+	switch {
+	case hasValue && name != "value" && name != "skip":
+		return fmt.Errorf("the fact %q is not known", fact)
+	case !hasValue && (name == "value" || name == "skip"):
+		return fmt.Errorf("the fact %q has no value", fact)
+	}
 	switch name {
 	case "default":
 		member.Optional = true
-		member.Default = &Default{Value: unresolved(value)}
+		member.Default = &Default{Value: zero{}}
 	case "value":
 		member.Optional = true
 		member.Default = &Default{Value: written(value)}
@@ -330,9 +339,9 @@ func (typ *Type) resolve(types map[string]*Type) error {
 	return nil
 }
 
-func (typ *Type) resolveDefaults(types map[string]*Type) error {
+func (typ *Type) resolveDefaults() error {
 	for _, member := range typ.members() {
-		if err := member.resolveDefault(types); err != nil {
+		if err := member.resolveDefault(); err != nil {
 			return fmt.Errorf("member %s: %w", member.Name, err)
 		}
 	}

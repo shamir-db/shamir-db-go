@@ -16,7 +16,7 @@ shorter, and the server somewhat slower.
 ```sh
 git clone https://github.com/shamir-db/shamir-db
 cd shamir-db
-git checkout 83ba6ff520eef11b58fcae2f9ec9dbbff8629952
+git checkout e02c997f18bb60ed7f3ab8679d904ad2fb7ebc32
 cargo build --release -p shamir-server
 ```
 

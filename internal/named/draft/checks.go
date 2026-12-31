@@ -1,6 +1,7 @@
 package draft
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -61,6 +62,15 @@ func Moment(moment time.Time) form.Part {
 		return form.Part{Err: form.Refuse("the time %s is before 1970", moment.UTC().Format(time.RFC3339))}
 	}
 	return form.Part{Tree: uint64(since)}
+}
+
+// Nanoseconds counts the nanoseconds since 1970, which 64 bits hold until 2262.
+func Nanoseconds(moment time.Time) form.Part {
+	since := moment.Unix()
+	if since < 0 || since >= math.MaxInt64/int64(time.Second) {
+		return form.Part{Err: form.Refuse("the time %s is not between 1970 and 2262", moment.UTC().Format(time.RFC3339))}
+	}
+	return form.Part{Tree: uint64(moment.UnixNano())}
 }
 
 // ID takes the new id that a program gives to an operation.

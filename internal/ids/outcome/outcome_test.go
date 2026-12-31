@@ -74,7 +74,9 @@ func check(t *testing.T, request string, want Outcome, retryable bool, codes ...
 }
 
 func TestRequestsThatChangeNothing(t *testing.T) {
-	for _, request := range []string{ping, batch(read, read)} {
+	for _, request := range []string{
+		ping, batch(read, read), batch(`{"read_log": true}`), batch(`{"read_audit": true}`), batch(`{"server_metrics": true}`),
+	} {
 		check(t, request, NotApplied, false, "internal", "timeout")
 		check(t, request, NotApplied, true, "lock_timeout")
 		if e := effects(t, request); !e.ReadsOnly() || e.WithoutReply() != NotApplied || e.Refused("later", false, false) != NotApplied {

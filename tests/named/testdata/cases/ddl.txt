@@ -383,6 +383,20 @@
   }
 }
 
+=== operation [main] | add_schema_rule with the default null
+{
+    "add_schema_rule": "users",
+    "repo": "main",
+    "rule": {
+        "path": ["address", "zip"],
+        "type": "int",
+        "nullable": true,
+        "default": null
+    }
+}
+---
+{53: {0: "users", 1: "main", 2: {0: [5, 70000], 1: "int", 4: true, 12: 0}}}
+
 === operation [second] | remove_schema_rule
 {
     "remove_schema_rule": "users",
