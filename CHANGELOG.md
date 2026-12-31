@@ -103,5 +103,8 @@
 - The comment of `query.Query.After` says when the server takes it: outside of a transaction only
   with a sorted index of the one field of `OrderBy`, a `Limit` and no condition.
 - The comment of `admin.StartExport` says what the server does not export.
+- The comment of `Cursor`: a page costs the whole query only with an order that no index has, with
+  groups or with sums. Those of `PageSize` and `query.MaxResultSize`: an answer above 16 MiB breaks
+  the connection.
 - The comment of `query.Batch`: its operations run one after the other.
 - `OutcomeUnknown` advises no more to send what is missing: it may still come.

@@ -346,10 +346,12 @@ func MaxExecutionTime(most time.Duration) LimitOption {
 	}
 }
 
-// MaxResultSize limits the bytes of the results, 10 MiB by default.
+// MaxResultSize limits the bytes of the results, 10 MiB by default. An answer holds 16 MiB: when
+// what comes back is larger, the server can not send it, and the connection breaks.
 func MaxResultSize(bytes uint64) LimitOption { return limit(maxResultSize, bytes) }
 
-// MaxNestingDepth limits batches inside of batches, 4 by default; 0 allows none.
+// MaxNestingDepth limits batches inside of batches, 4 by default; 0 allows none, and the server
+// reads no more than 9.
 func MaxNestingDepth(levels uint64) LimitOption { return limit(maxNestingDepth, levels) }
 
 // MaxIterations limits the turns of one ForEach, 1000 by default.

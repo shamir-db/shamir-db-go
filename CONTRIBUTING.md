@@ -86,7 +86,7 @@ None of its tests can go missing in silence:
   would have passed.
 - The job refuses a log with a skipped test or a skipped part of one.
 - It compares, for each module, the names of all tests and examples in the
-  sources with the names of those that passed.
+  sources, whatever their files are called, with the names of those that passed.
 
 A manual run of the workflow takes another commit in `server_commit`: so a change
 of the server is tried against this client before it is merged. The gate of such
@@ -102,7 +102,11 @@ a helper: the test program itself, started once more. `Main` is prepared for
 that; a `TestMain` of another kind calls `livetest.Helper` first, and
 `Server.Interrupt` refuses to work without. In a console of its own the server
 does not hear the Ctrl+C that ends the tests, so it is in a job of the test
-program, with which Windows ends it.
+program, with which Windows ends it (`TestServerEndsWithItsTests`).
+
+Two things may stay behind when a test program ends in the middle, by a panic,
+its `-timeout` or a kill: on Linux the server, which nobody ends then, and on both
+systems its directory `shamir-go…` in the one for temporary files.
 
 ## The guide
 
@@ -130,11 +134,18 @@ No example of a page is only text:
   live job: with its configuration, its password and its two starts of the
   server. It makes the module of the reader, saves the two programs there and
   runs them, and compares what the page says that they print.
-- The numbers in the tables of `docs/program/limits.md` and the digits in
-  `docs/server/users.md` are tried on the server: so much goes, and one more does
-  not. A new row needs a check.
+- The digits in `docs/server/users.md` and the numbers in the tables of
+  `docs/program/limits.md` are tried on the server: so much goes, and one more
+  does not. A new row needs a check, or a reason in `numbers_test.go` why it has
+  none.
 
-What the text says beside these tables nobody checks.
+Not tried on the server are, in `limits.md`, the time that a batch may take, and
+in the column "Most" the operations and the bytes, because a server as it is
+delivered allows less; of that only the 100 operations are tried, not the 60
+seconds and the 64 MiB. That a request has 16 MiB at most is compared with a
+constant of the client, an answer of that size is tried. The defaults of a client
+are compared with the comments of `shamir.Limits`, not with the constants behind
+them. And nobody checks what the text says beside these tables.
 
 So write the example first, then copy it into the page.
 
@@ -297,6 +308,9 @@ of truth for protocol and client-facing contracts.
 - Without `--repo`, update reads from the canonical upstream repository
   `https://github.com/shamir-db/shamir-db`; other GitHub repositories are
   rejected. `--commit SHA` selects the requested upstream commit.
+- After an update change the line `git checkout` in `docs/first-steps.md` to the
+  same commit: `TestFirstSteps` compares it with the manifest, so that the page
+  builds the server that is tested.
 - `python3 -B scripts/contract.py check --repo ../..` checks the snapshot
   against the commit recorded in its manifest using committed blobs only;
   `check` also accepts `--commit SHA`, but refuses if it differs from that

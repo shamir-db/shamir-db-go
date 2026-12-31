@@ -3,6 +3,7 @@ package firststeps_test
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -115,10 +116,15 @@ func (r *reader) do(line string) bool {
 	r.t.Helper()
 	first := start.FindStringSubmatch(line)
 	value, isExport := strings.CutPrefix(line, "export ")
+	commit, isCheckout := strings.CutPrefix(line, "git checkout ")
 	switch {
 	case ofTheServer[line] != "":
 		if !strings.Contains(r.workflow, ofTheServer[line]) {
 			r.t.Errorf("the live job does not do %q: it has no %q", line, ofTheServer[line])
+		}
+	case isCheckout:
+		if want := tested(r.t); commit != want {
+			r.t.Errorf("the page builds the server of the commit %s, and the contract is that of %s: change the line in %s", commit, want, page)
 		}
 	case first != nil:
 		if !strings.Contains(r.workflow, program) {
@@ -153,6 +159,22 @@ func (r *reader) do(line string) bool {
 		return false
 	}
 	return true
+}
+
+// tested is the commit of the server that the live job builds.
+func tested(t *testing.T) string {
+	t.Helper()
+	text, err := os.ReadFile(filepath.Join(root, "testdata", "contract", "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct {
+		Commit string `json:"source_commit"`
+	}
+	if err := json.Unmarshal(text, &manifest); err != nil || manifest.Commit == "" {
+		t.Fatalf("the manifest of the contract names no commit: %v", err)
+	}
+	return manifest.Commit
 }
 
 // save writes a file of the module.

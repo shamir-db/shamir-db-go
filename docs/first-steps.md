@@ -1,18 +1,22 @@
 # First steps
 
 At the end of this page a server runs on your computer, and a Go program of yours keeps books
-in it. You need Go 1.26 or later, and Rust with `rustup` to build the server: there are no
-finished programs of it yet.
+in it. You need Go 1.26 or later. There are no finished programs of the server yet, so you also
+need what builds it: Rust with `rustup`, and a C compiler, such as `gcc`, `clang` or the C++ build
+tools of Visual Studio.
 
 The commands are for a Unix shell; on Windows use Git Bash.
 
 ## 1. The server
 
-Build it from its sources:
+Build it from its sources. The third line chooses the version of the server with which this client
+is tested. The build takes long; with `CARGO_PROFILE_RELEASE_LTO=false` before the last line it is
+shorter, and the server somewhat slower.
 
 ```sh
 git clone https://github.com/shamir-db/shamir-db
 cd shamir-db
+git checkout 83ba6ff520eef11b58fcae2f9ec9dbbff8629952
 cargo build --release -p shamir-server
 ```
 
