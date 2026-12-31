@@ -138,6 +138,23 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	if proofs.Credential, err = credential.Sign(ctx, k.signer, CredentialTranscript(k.hash)); err != nil {
 		return nil, at(step, err)
 	}
+	now, err = k.now.nowNS()
+	if err != nil {
+		return nil, at(step, err)
+	}
+	if now > c.ExpiresAtNS {
+		return nil, expired(step)
+	}
+	k.Handshake.setProofCheck(func() error {
+		proofNow, err := k.now.nowNS()
+		if err != nil {
+			return at(step, err)
+		}
+		if proofNow > c.ExpiresAtNS {
+			return expired(step)
+		}
+		return nil
+	})
 	if proofs.Holder, err = k.holder.Prove(SessionKeyTranscript(k.hash)); err != nil {
 		return nil, at(step, err)
 	}

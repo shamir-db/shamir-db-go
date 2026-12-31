@@ -25,6 +25,8 @@ type PasswordConfig struct {
 	Random io.Reader
 }
 
+const passwordChallengeWindowNS uint64 = 15 * 1_000_000_000
+
 type passwordLogin struct {
 	*Handshake
 	account  string
@@ -41,9 +43,10 @@ type passwordLogin struct {
 	// rotation leads from the pin to the key of the server, change says that one is under way.
 	rotation, change *fault.Rotation
 
-	sessionID [32]byte
-	upgrade   bool
-	holder    credential.Holder
+	sessionID     [32]byte
+	upgrade       bool
+	holder        credential.Holder
+	challengeAtNS uint64
 }
 
 // NewPassword prepares a login with a password: SCRAM version 2 over the
@@ -96,6 +99,7 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 	if err != nil {
 		return nil, at(step, err)
 	}
+	p.challengeAtNS = now
 	if p.rotation, err = identity.CheckChallenge(c, p.nonce, p.binding, p.trust, now); err != nil {
 		return nil, err
 	}
@@ -109,13 +113,30 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 	}
 	p.password.Wipe()
 	// Argon2id does not look at ctx: no proof leaves after the deadline.
+	now, err = p.now.nowNS()
+	if err != nil {
+		return nil, at(step, err)
+	}
+	if now >= p.challengeAtNS && now-p.challengeAtNS >= passwordChallengeWindowNS {
+		return nil, expired(step)
+	}
 	if err := p.stopped(ctx); err != nil {
 		return nil, at(step, err)
 	}
+	p.Handshake.setProofCheck(func() error {
+		proofNow, err := p.now.nowNS()
+		if err != nil {
+			return at(step, err)
+		}
+		if proofNow >= p.challengeAtNS && proofNow-p.challengeAtNS >= passwordChallengeWindowNS {
+			return expired(step)
+		}
+		return nil
+	})
 	p.serverKey = c.ServerKey
 	p.message = identity.AuthMessage(p.account, c, p.nonce, p.binding, frame.LoginVersion)
 	p.await(p.onAuthOK, frame.MaxBeforeLogin, loginRefused("auth_ok",
-		"wrong account or password, or the account is locked after repeated failures"))
+		"wrong account or password"))
 	return frame.ClientProof(p.keys.Proof(p.message))
 }
 

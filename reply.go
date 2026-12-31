@@ -5,6 +5,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/shamir-db/shamir-db-go/internal/ids/dictionary"
@@ -37,6 +38,32 @@ type Reply struct {
 	Unread []string
 }
 
+type transactionOutcome struct {
+	state atomic.Uint32
+}
+
+func (state *transactionOutcome) store(result Outcome) {
+	value := uint32(0)
+	switch result {
+	case OutcomeUnknown:
+		value = 1
+	case Applied:
+		value = 2
+	}
+	state.state.Store(value)
+}
+
+func (state *transactionOutcome) load() Outcome {
+	switch state.state.Load() {
+	case 1:
+		return OutcomeUnknown
+	case 2:
+		return Applied
+	default:
+		return NotApplied
+	}
+}
+
 // Results are those of a batch, by the aliases of its operations.
 type Results struct {
 	// Duration is how long the server took.
@@ -44,9 +71,10 @@ type Results struct {
 	// Transaction is what became of a transactional batch.
 	Transaction *Transaction
 	// Unread is that of the Reply.
-	Unread      []string
-	order       []*Result
-	administers bool
+	Unread    []string
+	order     []*Result
+	txOutcome *transactionOutcome
+	effects   outcome.Effects
 }
 
 // Get gives the result of an operation, or nil when there is none: the operation has left it
@@ -105,7 +133,8 @@ type Result struct {
 	// Transaction is the commit of a write that belongs to no transaction.
 	Transaction *Transaction
 	inTx        bool
-	immediate   bool
+	txOutcome   *transactionOutcome
+	effects     outcome.Effects
 	// Stats says what the operation has cost, Explain how the query was run, where it asks
 	// for that.
 	Stats   *Stats
@@ -125,8 +154,7 @@ type Result struct {
 
 // Row is one record, or one row of what Select asks for. Decode makes a value of a type of it.
 type Row struct {
-	inTx      bool
-	immediate bool
+	txOutcome *transactionOutcome
 	// ID is the id of the record. It is zero for a row that is no stored record, such as a
 	// group. It is no field, and no filter finds a record by it: query.GetRecordRequest reads
 	// one, and to change or delete one ask for a field of its own.
@@ -213,6 +241,9 @@ func text(v any) string {
 func replyOf(named *naming.Reply, request *named.Request, scope *dictionary.Scope) *Reply {
 	reply := &Reply{Kind: named.Kind, Members: named.Members, Unread: named.Passed}
 	r := reading{scope: scope, unread: named.Passed, inTx: request != nil && request.Op() == "tx_execute"}
+	if r.inTx {
+		r.txOutcome = &transactionOutcome{}
+	}
 	switch named.Kind {
 	case "batch", "tx_batch":
 		reply.Results = r.batch(named.Members["response"], request.Operations())
@@ -236,9 +267,10 @@ func microseconds(v any) time.Duration {
 
 // reading is what the results of one reply have in common.
 type reading struct {
-	scope  *dictionary.Scope
-	unread []string
-	inTx   bool
+	scope     *dictionary.Scope
+	unread    []string
+	inTx      bool
+	txOutcome *transactionOutcome
 }
 
 // batch reads the results of a whole batch.
@@ -255,6 +287,9 @@ func (common reading) batch(v any, operations []named.Operation) *Results {
 // results orders results by the operations of their body.
 func (common reading) results(v any, operations []named.Operation) *Results {
 	named, _ := v.(map[string]any)
+	if common.inTx && common.txOutcome == nil {
+		common.txOutcome = &transactionOutcome{}
+	}
 	results := &Results{Unread: common.unread}
 	for i := range operations {
 		if members, ok := named[operations[i].Alias].(map[string]any); ok {
@@ -266,9 +301,15 @@ func (common reading) results(v any, operations []named.Operation) *Results {
 
 func (common reading) result(alias string, members map[string]any, op *named.Operation) *Result {
 	r := &Result{Alias: alias, Skipped: members["skipped"] == true, OperationID: text(members["op_id"]), Unread: common.unread}
-	if common.inTx && op != nil {
-		r.immediate = outcome.AdministersOperation(*op)
-		r.inTx = !r.immediate
+	if common.inTx {
+		r.inTx = true
+		if op != nil {
+			r.effects = outcome.ForOperation(*op, true)
+		}
+		if common.txOutcome == nil {
+			common.txOutcome = &transactionOutcome{}
+		}
+		r.txOutcome = common.txOutcome
 	}
 	r.Unnumbered = op != nil && op.History && common.scope.Lacks(op.Repo, named.HistoryNames...)
 	records, _ := members["records"].([]naming.Record)
@@ -342,7 +383,7 @@ func (r *Result) take(records []naming.Record, op *named.Operation) {
 			plain = append(plain, record.Value)
 		case isData:
 			row := rowOf(record)
-			row.inTx, row.immediate = r.inTx, r.immediate
+			row.txOutcome = r.txOutcome
 			r.Rows = append(r.Rows, row)
 		case r.Receipt == nil:
 			r.Receipt = record.Fields
@@ -361,6 +402,30 @@ func (r *Result) take(records []naming.Record, op *named.Operation) {
 }
 
 func rowOf(record naming.Record) Row { return Row{ID: recordID(record.ID), Fields: record.Fields} }
+
+// setTransactionOutcome shares the transaction's live outcome with every result and row.
+func (results *Results) setTransactionOutcome(state *transactionOutcome, effects outcome.Effects) {
+	if results == nil {
+		return
+	}
+	if state == nil {
+		state = &transactionOutcome{}
+	}
+	results.txOutcome = state
+	results.effects = effects
+	for _, result := range results.order {
+		result.txOutcome = state
+		if result.Results != nil {
+			result.Results.setTransactionOutcome(state, result.effects)
+		}
+		for _, turn := range result.Turns {
+			turn.setTransactionOutcome(state, result.effects)
+		}
+		for i := range result.Rows {
+			result.Rows[i].txOutcome = result.txOutcome
+		}
+	}
+}
 
 func recordID(text string) value.RecordID {
 	id, err := value.ParseRecordID(text)

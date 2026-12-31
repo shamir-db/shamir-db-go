@@ -216,6 +216,9 @@ that key, and the password itself is never sent. A certificate is not looked at,
 can read or change traffic. On a shared host use TLS, or a local socket in a directory only the
 server's user can write.
 
+A DNS name may end in a dot, for example `db.example.com.`; the client removes that final dot.
+A running client remembers a key it has proved even if its pin-store entry is lost.
+
 | Give the pin by | When |
 |---|---|
 | `?pin=` in the address, or `shamir.WithPin` | the program has it in its configuration |

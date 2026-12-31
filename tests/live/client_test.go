@@ -383,8 +383,8 @@ func TestTransactionErrorOutcomes(t *testing.T) {
 	callbackReturned := &shamir.Error{Code: shamir.ErrDecode, Message: "callback failed", Outcome: shamir.Applied}
 	_, err = shamir.Transact(patient(t), client, db, func(context.Context, *shamir.Tx) error { return callbackReturned })
 	var callbackCopy *shamir.Error
-	if !errors.As(err, &callbackCopy) || callbackCopy == callbackReturned || callbackCopy.Outcome != shamir.NotApplied || callbackCopy.Err != callbackReturned || callbackReturned.Outcome != shamir.Applied {
-		t.Errorf("Transact callback error copy is %+v, original is %+v", callbackCopy, callbackReturned)
+	if err != callbackReturned || !errors.As(err, &callbackCopy) || callbackCopy != callbackReturned || callbackCopy.Outcome != shamir.Applied {
+		t.Errorf("Transact callback error is %+v, original is %+v", callbackCopy, callbackReturned)
 	}
 
 	_, err = shamir.Transact(patient(t), client, db, func(ctx context.Context, tx *shamir.Tx) error {
@@ -431,6 +431,7 @@ func TestTransactionErrorOutcomes(t *testing.T) {
 	}
 }
 
+// Operations that read the results of others, in one round trip.
 func TestBatchWithReferences(t *testing.T) {
 	client := openAdmin(t)
 	db := newDatabase(t, client, "users", "orders", "notes")

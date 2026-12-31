@@ -44,9 +44,10 @@ type relay struct {
 	open []net.Conn
 	live atomic.Int64
 
-	gateMu  sync.Mutex
-	gate    chan struct{}
-	gateHit chan struct{}
+	gateMu       sync.Mutex
+	gate         chan struct{}
+	gateHit      chan struct{}
+	gateResponse bool
 }
 
 func newRelay(t *testing.T, to address.Endpoint) *relay {
@@ -84,10 +85,12 @@ func newRelay(t *testing.T, to address.Endpoint) *relay {
 			remaining.Store(2)
 			for i, way := range [][2]net.Conn{{client, server}, {server, client}} {
 				way := way
-				requestTraffic := i == 1
+				responseTraffic := i == 0
 				r.work.Go(func() {
 					reader := io.Reader(way[1])
-					if requestTraffic {
+					if responseTraffic {
+						reader = gatedRelayReader{relay: r, source: way[1], response: true}
+					} else {
 						reader = gatedRelayReader{relay: r, source: way[1]}
 					}
 					_, _ = io.Copy(way[0], reader)
@@ -107,10 +110,11 @@ func newRelay(t *testing.T, to address.Endpoint) *relay {
 	return r
 }
 
-// gatedRelayReader pauses client-to-server bytes when a traffic gate is held.
+// gatedRelayReader pauses bytes in the selected direction at the relay.
 type gatedRelayReader struct {
-	relay  *relay
-	source net.Conn
+	relay    *relay
+	source   net.Conn
+	response bool
 }
 
 func (r gatedRelayReader) Read(p []byte) (int, error) {
@@ -120,6 +124,9 @@ func (r gatedRelayReader) Read(p []byte) (int, error) {
 	}
 	r.relay.gateMu.Lock()
 	gate, hit := r.relay.gate, r.relay.gateHit
+	if r.relay.gateResponse != r.response {
+		gate, hit = nil, nil
+	}
 	r.relay.gateMu.Unlock()
 	if gate != nil {
 		select {
@@ -134,9 +141,18 @@ func (r gatedRelayReader) Read(p []byte) (int, error) {
 // holdTraffic gates request bytes on the relay until release is called, and reports when
 // actual client traffic reaches the gate.
 func (r *relay) holdTraffic() (<-chan struct{}, func()) {
+	return r.holdDirection(false)
+}
+
+// holdResponses gates server-to-client bytes until release is called.
+func (r *relay) holdResponses() (<-chan struct{}, func()) {
+	return r.holdDirection(true)
+}
+
+func (r *relay) holdDirection(response bool) (<-chan struct{}, func()) {
 	gate, hit := make(chan struct{}), make(chan struct{}, 1)
 	r.gateMu.Lock()
-	r.gate, r.gateHit = gate, hit
+	r.gate, r.gateHit, r.gateResponse = gate, hit, response
 	r.gateMu.Unlock()
 	return hit, func() {
 		r.gateMu.Lock()

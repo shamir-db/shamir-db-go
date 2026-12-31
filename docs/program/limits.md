@@ -118,5 +118,7 @@ Requests beyond those of a second [wait a moment](goroutines.md#many-at-once) by
 
 The login of a 17th session ends the one that has asked for nothing for the longest time, when
 that is a minute or more: mostly one whose program has gone without `Client.Close`. A client that
-lives asks for a sign of life every minute. If all 16 are in use, the password login gets retryable
-`ErrLoginFull`; try it again later without changing the password.
+lives asks for a sign of life every minute. When all 16 are in use, a password login gets retryable
+`ErrLoginFull`; try again later without changing the password. A key login is refused with
+`ErrLoginRefused`. `ErrLoginFull` mostly means session capacity, but shutdown or account changes can
+also cause it.

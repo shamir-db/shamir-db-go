@@ -323,6 +323,10 @@ func (x exchange) run(ctx, within context.Context, ch channel.Channel, h *login.
 		if out != nil {
 			if stage == StageAnswered {
 				// Before the write: also one that fails may have arrived.
+				if err = h.BeforeProof(); err != nil {
+					clear(out)
+					return nil, StageAnswered, err
+				}
 				stage = StageProof
 				if x.answer > 0 {
 					var cancel context.CancelFunc

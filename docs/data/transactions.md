@@ -187,14 +187,23 @@ fmt.Println(len(after.Rows), "orders after the rollback")
 
 ## Errors from a transaction
 
-`Decode` reports `NotApplied` immediately for a result from an open transaction: its work is not
-committed yet. This applies to a missing record and a value that does not fit, and to a `Row`
-copied out of `Result.Rows`. The result keeps its transaction provenance after `Rollback`, so
-manual `Begin` works the same way. If the callback returns an `Applied` `*Error` for another
-reason, `Transact` compares conflicts first, rolls back, then returns a copy marked `NotApplied`;
-the callback's original error is unchanged. An administrative operation is the exception because
-it takes effect at once and is not rolled back. A call canceled while the client is resolving field
-names is also `NotApplied` through `Transact`.
+A `Decode` error from a transaction's `Result` or a copied `Row` reads the transaction's outcome
+when `Decode` runs; it is not frozen when the result or row is made. While the transaction is open
+or broken, and after a rollback or known abort, it is `NotApplied`. While commit is in progress, or
+after an indeterminate commit, it is `OutcomeUnknown`. After a known successful commit it is
+`Applied`. An administrative result takes effect immediately, so its decode errors are `Applied`
+regardless of the transaction. A missing result or alias has no transaction provenance and decodes
+as `OutcomeUnknown`.
+
+When a failed request mixes immediate administrative effects with transactional writes, its outcome
+can be `OutcomeUnknown`: the administrative effect may have happened even when the transaction's
+writes did not. A successful commit establishes `Applied` for the transaction's ordinary results.
+
+`Transact` rolls back when its callback returns an error, but returns that callback error unchanged;
+it does not copy an `Applied` error and mark it `NotApplied`. Errors that are not client errors are
+also left untouched. `Error.Restart` is actionable only for the exact proven conflict still owned
+by that transaction. If the callback returns a stale restart-marked error, `Transact` returns a
+copy with `Restart` cleared; it repeats only for a current conflict.
 
 For `Client.Begin`, the result or row can be decoded after an explicit rollback. A conflict is
 checked before rollback and remains the only reason `TxRepeats` starts the callback again.

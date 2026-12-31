@@ -61,11 +61,12 @@ type Handshake struct {
 	wipe    func()
 	session *Session
 
-	mu       sync.Mutex
-	running  bool
-	over     bool
-	aborted  bool
-	accepted bool
+	mu         sync.Mutex
+	running    bool
+	over       bool
+	aborted    bool
+	accepted   bool
+	proofCheck func() error
 }
 
 // Start returns the first frame.
@@ -93,6 +94,31 @@ func (h *Handshake) Next(ctx context.Context, in []byte) ([]byte, error) {
 		return h.leave(nil, fault.New(fault.Protocol, fault.CodeWrongState, "", "no frame of the server is due"))
 	}
 	return h.leave(next(ctx, in))
+}
+
+// BeforeProof is checked while the exchange is claimed, before proof construction
+// returns to the transport for writing.
+func (h *Handshake) BeforeProof() error {
+	if err := h.enter(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	check := h.proofCheck
+	h.mu.Unlock()
+	if check != nil {
+		if err := check(); err != nil {
+			_, err = h.leave(nil, err)
+			return err
+		}
+	}
+	_, err := h.leave(nil, nil)
+	return err
+}
+
+func (h *Handshake) setProofCheck(check func() error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.proofCheck = check
 }
 
 // Limit is the largest payload the server may send next: give it to
@@ -196,7 +222,7 @@ func (h *Handshake) leave(out []byte, err error) ([]byte, error) {
 // finish needs the mutex.
 func (h *Handshake) finish() {
 	h.over = true
-	h.begin, h.next, h.limit = nil, nil, 0
+	h.begin, h.next, h.limit, h.proofCheck = nil, nil, 0, nil
 	h.wipe()
 }
 

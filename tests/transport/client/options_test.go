@@ -64,9 +64,11 @@ func TestPinFile(t *testing.T) {
 
 // memory is a store of the caller.
 type memory struct {
-	mu    sync.Mutex
-	pins  map[string]shamir.Pin
-	reads int
+	mu           sync.Mutex
+	pins         map[string]shamir.Pin
+	reads        int
+	lastPrevious *shamir.Pin
+	saves        int
 }
 
 func (m *memory) Pin(_ context.Context, server string) (*shamir.Pin, error) {
@@ -85,6 +87,13 @@ func (s *memory) Save(_ context.Context, server string, previous *shamir.Pin, pi
 	if stored, known := s.pins[server]; known != (previous != nil) || known && stored != *previous {
 		return shamir.ErrPinChanged
 	}
+	if previous == nil {
+		s.lastPrevious = nil
+	} else {
+		copy := *previous
+		s.lastPrevious = &copy
+	}
+	s.saves++
 	s.pins[server] = pin
 	return nil
 }
@@ -152,9 +161,11 @@ func TestPinIsBoundAcrossLinks(t *testing.T) {
 		t.Fatalf("following a verified rotation on a full login: %v", err)
 	}
 	name := ""
+	store.mu.Lock()
 	for candidate := range store.pins {
 		name = candidate
 	}
+	store.mu.Unlock()
 	rotated := shamir.Pin(server.Pin())
 	store.mu.Lock()
 	stored := store.pins[name]
@@ -166,6 +177,20 @@ func TestPinIsBoundAcrossLinks(t *testing.T) {
 		t.Errorf("the peer did not force a second full login: %q", got)
 	}
 
+	store.mu.Lock()
+	delete(store.pins, name)
+	store.mu.Unlock()
+	server.Rotate(t)
+	if err := forceFullLogin(); err != nil {
+		t.Fatalf("following a verified rotation after store loss with WithPin: %v", err)
+	}
+	store.mu.Lock()
+	stored = store.pins[name]
+	if stored != shamir.Pin(server.Pin()) || store.lastPrevious != nil || store.saves != 3 {
+		t.Errorf("rotation after store loss has pin %v and previous %v in %d saves, want the new pin and nil previous", stored, store.lastPrevious, store.saves)
+	}
+	store.mu.Unlock()
+
 	server.ReplaceKey(t)
 	store.mu.Lock()
 	store.pins[name] = shamir.Pin(server.Pin())
@@ -173,15 +198,15 @@ func TestPinIsBoundAcrossLinks(t *testing.T) {
 	store.mu.Lock()
 	reads := store.reads
 	store.mu.Unlock()
-	wantError(t, "a store change beyond the pin supplied to Open", forceFullLogin(), shamir.ErrPinMismatch, shamir.NotApplied)
+	wantError(t, "a foreign store pin after WithPin", forceFullLogin(), shamir.ErrPinMismatch, shamir.NotApplied)
 	store.mu.Lock()
 	readDelta := store.reads - reads
 	store.mu.Unlock()
 	if readDelta != 1 {
 		t.Errorf("the link-open pin mismatch was retried: store read %d times", readDelta)
 	}
-	if got := server.Events(); len(slices.DeleteFunc(got, func(event string) bool { return event != "password" })) != 2 {
-		t.Errorf("the peer did not force a full login after the pin-store change: %q", got)
+	if got := server.Events(); len(slices.DeleteFunc(got, func(event string) bool { return event != "password" })) != 3 {
+		t.Errorf("the peer did not force full logins after the followed rotations: %q", got)
 	}
 }
 
@@ -205,6 +230,65 @@ func TestPinsOfTheCaller(t *testing.T) {
 	for name, option := range map[string]shamir.Option{"no store": shamir.WithPins(nil), "no function": shamir.WithPinFunc(nil)} {
 		_, err := shamir.Open(patient(t), addr, password, option)
 		wantError(t, name, err, shamir.ErrInvalid, shamir.NotApplied)
+	}
+}
+
+func TestRememberedPinAfterStoreLossWithoutExplicitPin(t *testing.T) {
+	d := newDatabase()
+	server, addr := serve(t, d)
+	store := &memory{pins: map[string]shamir.Pin{}}
+	client, err := shamir.Open(patient(t), addr, shamir.Password(peer.Account, peer.Password),
+		shamir.WithPins(store), shamir.TrustNewServer(), shamir.TrustRotation())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close(patient(t)) })
+
+	name := ""
+	store.mu.Lock()
+	for candidate := range store.pins {
+		name = candidate
+	}
+	store.mu.Unlock()
+	if name == "" {
+		t.Fatal("the first proven pin was not saved")
+	}
+	forceFullLogin := func() error {
+		d.swap(func(a *asked) error {
+			d.swap(nil)
+			server.ForgetSession()
+			return errors.Join(a.Refuse(a.id, "session_expired"), errCut)
+		})
+		_, err := client.Execute(patient(t), "app", inBatch["write"])
+		wantError(t, "the peer ends the session", err, shamir.ErrSessionExpired, shamir.NotApplied)
+		return client.Ping(patient(t))
+	}
+
+	store.mu.Lock()
+	delete(store.pins, name)
+	store.mu.Unlock()
+	server.Rotate(t)
+	if err := forceFullLogin(); err != nil {
+		t.Fatalf("following a verified rotation after store loss: %v", err)
+	}
+	store.mu.Lock()
+	stored := store.pins[name]
+	store.mu.Unlock()
+	if stored != shamir.Pin(server.Pin()) {
+		t.Errorf("the rotated pin after store loss is %v", stored)
+	}
+	store.mu.Lock()
+	if store.lastPrevious != nil || store.saves != 2 {
+		t.Errorf("rotation after store loss saved previous pin %v in %d saves, want nil in the second save", store.lastPrevious, store.saves)
+	}
+	store.mu.Unlock()
+
+	store.mu.Lock()
+	delete(store.pins, name)
+	store.mu.Unlock()
+	server.ReplaceKey(t)
+	if err := forceFullLogin(); !errors.Is(err, shamir.ErrPinMismatch) {
+		t.Errorf("a new key after store loss was accepted without WithPin: %v", err)
 	}
 }
 
@@ -250,6 +334,11 @@ func TestAPinForAStore(t *testing.T) {
 	if store.pins[name] != shamir.Pin(server.Pin()) {
 		t.Errorf("the store has %v", store.pins)
 	}
+	store.mu.Lock()
+	if store.lastPrevious != nil || store.saves != 2 {
+		t.Errorf("explicit-pin rotation after store loss saved previous pin %v in %d saves, want nil in the second save", store.lastPrevious, store.saves)
+	}
+	store.mu.Unlock()
 }
 
 // Without roots the certificate is not looked at, because the login proves the pin.

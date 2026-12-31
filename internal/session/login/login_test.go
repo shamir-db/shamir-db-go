@@ -365,6 +365,95 @@ func TestNoProofAfterTheDeadline(t *testing.T) {
 	}
 }
 
+func TestPasswordProofExpiresDuringDerivation(t *testing.T) {
+	p := fuzzPassword()
+	base := testClock()
+	calls := 0
+	p.now = func() time.Time {
+		calls++
+		if calls == 1 {
+			return base
+		}
+		return base.Add(15 * time.Second)
+	}
+	p.keys = nil
+	private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+	challenge := frame.Challenge{
+		Salt: [crypto.SaltBytes]byte{1}, ServerNonce: [32]byte{2}, ServerKey: [32]byte(private[32:]),
+		KDF: crypto.KDFParams{MemoryKB: crypto.MinMemoryKB, Time: crypto.MinTime, Parallelism: 1, Version: crypto.Argon2Version},
+	}
+	signature := ed25519.Sign(private, identity.ChallengeTranscript(challenge, p.nonce, p.binding))
+	copy(challenge.Signature[:], signature)
+	in, err := msgpack.Encode([]any{
+		challenge.Salt[:], uint64(challenge.KDF.MemoryKB), uint64(challenge.KDF.Time), uint64(challenge.KDF.Parallelism), uint64(challenge.KDF.Version),
+		challenge.ServerNonce[:], challenge.ServerKey[:], challenge.Signature[:], []byte{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.await(p.onChallenge, frame.MaxBeforeLogin, nil)
+	out, err := p.Next(context.Background(), in)
+	var got *fault.Error
+	if out != nil || !errors.As(err, &got) || got.Code != fault.CodeExpired || calls != 2 {
+		t.Fatalf("proof after 15 seconds: %x, %v, clock calls %d", out, err, calls)
+	}
+}
+
+type advancingSigner struct {
+	private ed25519.PrivateKey
+	advance func()
+}
+
+func (s advancingSigner) PublicKey() (public [32]byte) {
+	copy(public[:], s.private[ed25519.SeedSize:])
+	return public
+}
+
+func (s advancingSigner) Sign(_ context.Context, message []byte) ([]byte, error) {
+	s.advance()
+	return ed25519.Sign(s.private, message), nil
+}
+
+func TestKeyProofExpiresDuringSigner(t *testing.T) {
+	serverKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
+	loginKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	base := testClock()
+	now := base
+	holder, sessionKey, err := credential.NewSessionKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &keyLogin{
+		hello:   frame.KeyHello{Account: "alice", KeyID: "kid-1", Audience: Audience, SessionKey: sessionKey, Authority: "db:1"},
+		signer:  advancingSigner{private: loginKey, advance: func() { now = base.Add(2 * time.Second) }},
+		binding: identity.LocalSocket(), trust: identity.Trust{Pin: ptrPin(identity.PinOf([32]byte(serverKey[32:])))},
+		now: func() time.Time { return now }, holder: holder,
+	}
+	k.Handshake = &Handshake{wipe: k.forget}
+	k.await(k.onChallenge, frame.MaxBeforeLogin, nil)
+	challenge := frame.KeyChallenge{
+		ConnectionNonce: [32]byte{1}, ServerNonce: [32]byte{2}, ChallengeID: [16]byte{3},
+		ExpiresAtNS: uint64(base.Add(time.Second).UnixNano()), ServerKey: [32]byte(serverKey[32:]), ServerVersion: 1,
+	}
+	transcript := KeyChallengeTranscript(KeyHelloTranscript(k.hello, challenge, frame.Origin{}, k.binding), challenge)
+	challengeSignature := ed25519.Sign(serverKey, transcript)
+	copy(challenge.Signature[:], challengeSignature)
+	in, err := msgpack.Encode([]any{
+		uint64(0x11), challenge.ConnectionNonce[:], challenge.ServerNonce[:], challenge.ChallengeID[:], challenge.ExpiresAtNS,
+		challenge.ServerKey[:], challenge.ServerVersion, nil, challenge.Signature[:],
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := k.Next(context.Background(), in)
+	var got *fault.Error
+	if out != nil || !errors.As(err, &got) || got.Code != fault.CodeExpired || now != base.Add(2*time.Second) {
+		t.Fatalf("proof after signer: %x, %v, clock %v", out, err, now)
+	}
+}
+
+func ptrPin(pin identity.Pin) *identity.Pin { return &pin }
+
 func TestHandshakeWipesItsSecrets(t *testing.T) {
 	password := crypto.NewSecret([]byte("a password"))
 	h, err := NewPassword(PasswordConfig{Account: "alice", Password: password, Binding: identity.LocalSocket(), Now: testClock})

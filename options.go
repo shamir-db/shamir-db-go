@@ -336,46 +336,80 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 		// It lasts as long as the client: after a reconnect it is the same server.
 		trust.Pins = identity.NewMemoryStore()
 	}
+	server := target.Endpoint.Authority()
 	if pin == nil {
+		if _, isFunction := o.store.(asked); !isFunction {
+			trust.Pins = &pinBoundStore{
+				store: trust.Pins, acceptNew: trust.AcceptNew, rotation: trust.AcceptRotation,
+			}
+		}
 		return trust, nil
 	}
 	trust.First = pin
-	server := target.Endpoint.Authority()
-	if stored, err := trust.Pins.Pin(ctx, server); err != nil {
+	stored, err := trust.Pins.Pin(ctx, server)
+	if err != nil {
 		return trust, fault.Wrap(fault.Local, fault.CodeEnvironment, "pin", "the pin of the server can not be read", err)
 	} else if stored != nil && !stored.Equal(*pin) {
 		return trust, &Error{Code: ErrPinMismatch, Message: fmt.Sprintf("the store has the pin %s of the server %s, and the program expects %s: "+
 			"when the server has changed its key, leave out the older one", stored, server, pin), Outcome: NotApplied}
 	}
-	trust.Pins = &pinBoundStore{store: trust.Pins, pin: *pin, rotation: trust.AcceptRotation}
+	initial := (*identity.Pin)(nil)
+	if stored != nil {
+		copy := *stored
+		initial = &copy
+	}
+	trust.Pins = &pinBoundStore{
+		store: trust.Pins, pin: *pin, bound: true, remember: stored != nil,
+		rotation: trust.AcceptRotation, initialRead: true, initial: initial,
+	}
 	return trust, nil
 }
 
 type pinBoundStore struct {
-	mu       sync.Mutex
-	store    identity.Store
-	pin      identity.Pin
-	saved    bool
-	rotation bool
+	mu          sync.Mutex
+	store       identity.Store
+	pin         identity.Pin
+	bound       bool
+	remember    bool
+	acceptNew   bool
+	rotation    bool
+	initialRead bool
+	initial     *identity.Pin
+	fallback    *identity.Pin
+	lostPins    map[*identity.Pin]struct{}
 }
 
 func (s *pinBoundStore) Pin(ctx context.Context, server string) (*identity.Pin, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	stored, err := s.store.Pin(ctx, server)
-	if err != nil {
-		return nil, err
+	var stored *identity.Pin
+	if s.initialRead {
+		stored, s.initialRead, s.initial = s.initial, false, nil
+	} else {
+		var err error
+		stored, err = s.store.Pin(ctx, server)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if stored == nil {
-		if s.saved {
-			pin := s.pin
-			return &pin, nil
+		if s.remember {
+			if s.fallback == nil || *s.fallback != s.pin {
+				pin := s.pin
+				s.fallback = &pin
+				if s.lostPins == nil {
+					s.lostPins = make(map[*identity.Pin]struct{})
+				}
+				s.lostPins[s.fallback] = struct{}{}
+			}
+			return s.fallback, nil
 		}
 		return nil, nil
 	}
-	if !stored.Equal(s.pin) {
-		return nil, fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin")
+	if s.bound && !stored.Equal(s.pin) {
+		return nil, fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin or its verified rotation")
 	}
+	s.pin, s.bound, s.remember = *stored, true, true
 	copy := *stored
 	return &copy, nil
 }
@@ -383,15 +417,30 @@ func (s *pinBoundStore) Pin(ctx context.Context, server string) (*identity.Pin, 
 func (s *pinBoundStore) Save(ctx context.Context, server string, previous *identity.Pin, pin identity.Pin) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !pin.Equal(s.pin) && !s.rotation {
-		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server no longer matches WithPin or its verified rotation")
+	if s.bound {
+		if !pin.Equal(s.pin) && !s.rotation {
+			return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server no longer matches WithPin or its verified rotation")
+		}
+	} else if !s.acceptNew && !s.rotation {
+		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server has no proven previous pin for a rotation")
 	}
-	if previous != nil && !previous.Equal(s.pin) {
+	if previous != nil && (!s.bound || !previous.Equal(s.pin)) {
 		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin")
 	}
-	if err := s.store.Save(ctx, server, previous, pin); err != nil {
+	actual := previous
+	var lostPin *identity.Pin
+	if previous != nil {
+		if _, lost := s.lostPins[previous]; lost {
+			actual, lostPin = nil, previous
+		}
+	}
+	if err := s.store.Save(ctx, server, actual, pin); err != nil {
 		return err
 	}
-	s.pin, s.saved = pin, true
+	if lostPin != nil {
+		delete(s.lostPins, lostPin)
+	}
+	s.pin, s.bound, s.remember = pin, true, true
+	s.fallback = nil
 	return nil
 }

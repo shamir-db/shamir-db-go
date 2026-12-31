@@ -117,7 +117,7 @@ func (s Shop) Ready(w http.ResponseWriter, r *http.Request) {
 
 The client logs in again after a loss, and when a session has come to its end, which is after 8
 hours. When somebody has changed the password meanwhile, the server refuses that with
-`ErrLoginRefused`. The server counts wrong passwords and locks the account, so the client does not
+`ErrLoginRefused`. The server counts wrong passwords, so the client does not
 send the same one again: from then on every call fails, until `Client.SetCredentials` gives it
 another one. A program that is to outlast that reads its password anew where it is kept, sets it,
 and goes on; or it ends, and what has started it does so again.

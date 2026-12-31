@@ -237,6 +237,28 @@ func TestAdministrativeOperations(t *testing.T) {
 	check(t, batch(create, create), Unknown, false, "exists")
 }
 
+func TestEffectsOfNestedBodies(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		entries     []string
+		administers bool
+		writes      bool
+	}{
+		{name: "administrative write", entries: []string{create, insert}, administers: true, writes: true},
+		{name: "administrative read", entries: []string{read, create}, administers: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			effects := effects(t, batch(nested(body("", test.entries...))))
+			if got := effects.Administers(); got != test.administers {
+				t.Errorf("Administers() = %v, want %v", got, test.administers)
+			}
+			if got := effects.Writes(); got != test.writes {
+				t.Errorf("Writes() = %v, want %v", got, test.writes)
+			}
+		})
+	}
+}
+
 func TestAdministrativeRequests(t *testing.T) {
 	const superuser = `{"op": "set_superuser", "user": "ann", "on": true}`
 	check(t, superuser, NotApplied, false, "invalid_owner", "not_found", "hmac_mismatch")

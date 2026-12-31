@@ -113,6 +113,7 @@ type Effects struct {
 	administers, migrates, calls bool
 	// activates: subscriptions start when its writes are committed.
 	activates bool
+	writes    bool
 }
 
 // Of gives the effects of a request.
@@ -122,6 +123,11 @@ func Of(request *named.Request) Effects {
 		return ofBatch(request.Operations(), request.Get("batch", "transactional") == true, op == "tx_execute")
 	}
 	return OfOp(op)
+}
+
+// ForOperation gives the effects of an operation, including its nested body.
+func ForOperation(op named.Operation, inTx bool) Effects {
+	return ofBatch([]named.Operation{op}, false, inTx)
 }
 
 // OfOp gives the effects of a request that is no batch, by its name.
@@ -146,6 +152,7 @@ func ofBatch(ops []named.Operation, transactional, inTx bool) Effects {
 	e := Effects{
 		repeatable: !anyOf(ops, func(op named.Operation) bool { return deedOf(op) >= deedWrites }),
 		inTx:       inTx, administers: administers(ops), migrates: has(migration), calls: has("call"),
+		writes: anyOf(ops, func(op named.Operation) bool { return deedOf(op) == deedWrites }),
 	}
 	e.reach, e.alone = reachOf(ops, transactional, inTx)
 	e.activates = has("subscribe") && !onlySubscribes(ops)
@@ -176,10 +183,6 @@ func anyOf(ops []named.Operation, test func(op named.Operation) bool) bool {
 func administers(ops []named.Operation) bool {
 	return anyOf(ops, func(op named.Operation) bool { return deedOf(op) == deedAdministers })
 }
-
-// AdministersOperation reports whether an operation takes effect on its own, also inside a
-// transaction.
-func AdministersOperation(op named.Operation) bool { return administers([]named.Operation{op}) }
 
 func reachOf(ops []named.Operation, transactional, inTx bool) (r reach, alone string) {
 	if !anyOf(ops, func(op named.Operation) bool { return deedOf(op) != deedReads }) {
@@ -279,12 +282,14 @@ func (e Effects) WithoutReply() Outcome {
 	return Unknown
 }
 
+// Administers reports whether a request has an operation that takes effect on its own.
+func (e Effects) Administers() bool { return e.administers }
+
 // ReadsOnly reports whether the request changes nothing.
 func (e Effects) ReadsOnly() bool { return e.reach == reachNothing }
 
-// Administers reports whether the request has an operation that takes effect on its own, also
-// inside of a transaction.
-func (e Effects) Administers() bool { return e.administers }
+// Writes reports whether any operation stages record writes.
+func (e Effects) Writes() bool { return e.writes }
 
 // Retryable reports whether the same request can succeed later, with nothing else done
 // for it.

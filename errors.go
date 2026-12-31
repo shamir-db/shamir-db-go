@@ -31,24 +31,29 @@ func (c Code) Error() string { return "shamir: " + string(c) }
 
 // Codes of this client.
 const (
-	// ErrInvalid: the request, the address or an option is wrong. Nothing was sent.
+	// ErrInvalid: the request, the address or an option is wrong. Nothing was sent; a
+	// session exchange step used out of order is also reported this way.
 	ErrInvalid Code = "invalid_input"
 	// ErrClosed: this program has closed the client.
 	ErrClosed Code = "closed"
 	// ErrCanceled: the context of the call has ended. Its own error is in the chain too.
 	ErrCanceled Code = "canceled"
-	// ErrConnection: there was no connection, or it broke.
+	// ErrConnection: there was no connection, or it broke; low-level close, end, I/O and
+	// truncated-frame causes are reported with this public code too.
 	ErrConnection Code = "connection_failed"
-	// ErrProtocol: the server has sent what this client does not understand.
+	// ErrProtocol: the server has sent what this client does not understand, including a bad
+	// wire layout, KDF parameters, session binding or request sequence.
 	ErrProtocol Code = "protocol_violation"
 	// ErrDecode: a result does not fit the Go type it is decoded into.
 	ErrDecode Code = "decode_failed"
-	// ErrLoginRefused: a proof was judged wrong, or the account is locked. A silent close
-	// before judgment is ErrLoginSilent; a close after acceptance is ErrLoginFull.
+	// ErrLoginRefused: a password proof was judged wrong, or a key may have all its sessions in use.
+	// A silent close before judgment is ErrLoginSilent; a close after acceptance is ErrLoginFull.
 	ErrLoginRefused Code = "login_refused"
-	// ErrLoginSilent: the server closed before judging credentials, so the login may be retried.
+	// ErrLoginSilent: no proof was judged and the login may be retried. It can still mean a
+	// permanent authority, version or binding mismatch, or a locked account.
 	ErrLoginSilent Code = "login_silent"
-	// ErrLoginFull: credentials were accepted, but no session place was available.
+	// ErrLoginFull: proof was accepted but admission failed, mostly because sessions are full;
+	// shutdown or account changes can have the same result. It may be retried.
 	ErrLoginFull Code = "login_full"
 	// ErrInvalidPassword: the new password is too weak. It needs 12 characters at least and
 	// 1024 at most, and is neither only white space nor one character repeated. The server
@@ -60,30 +65,26 @@ const (
 	ErrEnvironment Code = "environment"
 	// ErrSigner: the login-key signer failed.
 	ErrSigner Code = "signer_failed"
-	// ErrWrongState: a session-layer step was called out of order.
-	ErrWrongState Code = "wrong_state"
-	// ErrConnectionClosed and ErrConnectionEnded are low-level connection causes; public
-	// request errors normally use ErrConnection.
-	ErrConnectionClosed         Code = "connection_closed"
-	ErrConnectionEnded          Code = "connection_ended"
-	ErrIO                       Code = "io_failed"
-	ErrTruncatedFrame           Code = "truncated_frame"
-	ErrFrameTooLarge            Code = "frame_too_large"
-	ErrInvalidLayout            Code = "invalid_layout"
-	ErrKDFParamsRejected        Code = "kdf_params_rejected"
-	ErrChallengeExpired         Code = "challenge_expired"
-	ErrSessionMismatch          Code = "session_mismatch"
+	// ErrFrameTooLarge: a frame exceeded the client's limit.
+	ErrFrameTooLarge Code = "frame_too_large"
+	// ErrChallengeExpired: a signed short-lived challenge expired; the login may be retried.
+	ErrChallengeExpired Code = "challenge_expired"
+	// ErrQueryVersionIncompatible: client and server have no compatible query version.
 	ErrQueryVersionIncompatible Code = "query_version_incompatible"
-	ErrSequenceExhausted        Code = "sequence_exhausted"
-	ErrPrimaryLoginRequired     Code = "primary_login_required"
-	ErrReconnectRefused         Code = "reconnect_refused"
-	ErrReconnectInProgress      Code = "reconnect_in_progress"
-	ErrIdentitySignature        Code = "identity_sig_invalid"
-	ErrServerAuthentication     Code = "server_authentication_failed"
+	// ErrPrimaryLoginRequired: the session ended and needs a new login.
+	ErrPrimaryLoginRequired Code = "primary_login_required"
+	// ErrReconnectRefused: reconnect was refused or another reconnect is in progress; retry later.
+	ErrReconnectRefused Code = "reconnect_refused"
+	// ErrIdentitySignature: the server identity signature did not verify. Treat this and
+	// ErrPinMismatch as a possible attack; stop and investigate before trusting the server.
+	ErrIdentitySignature Code = "identity_sig_invalid"
+	// ErrServerAuthentication: the server did not prove knowledge of the account key.
+	ErrServerAuthentication Code = "server_authentication_failed"
 	// ErrUnknownServer: there is no pin of the server yet. ErrPinRotated: the server has
 	// another key than that of the pin, which has signed the change; TrustRotation follows
-	// it. ErrPinMismatch: it is another server, or somebody in its place. Error.ServerPin has
-	// the pin that the server has shown.
+	// it. ErrPinMismatch: it is another server, or somebody in its place. Treat either
+	// ErrIdentitySignature or ErrPinMismatch as a possible attack; Error.ServerPin has the
+	// pin that the server has shown.
 	ErrUnknownServer Code = "unknown_server"
 	ErrPinRotated    Code = "pin_rotated"
 	ErrPinMismatch   Code = "pin_mismatch"
@@ -227,10 +228,14 @@ type Error struct {
 	// Retryable: the same request can succeed later without anything else being done, at
 	// once or after a pause. It is never set when a write may be in effect.
 	Retryable bool
-	// Restart: a Tx has met a conflict with another transaction. Nothing of it is in effect,
-	// and all of it can be done again in a new one, its reads too: TxRepeats lets Transact do
-	// that.
+	// Restart: a conflict proved that the transaction's non-administrative work was not applied,
+	// so it can be rerun in a new transaction, reads too. Transact does this only while no later
+	// administrative operation or commit has intervened. For a manual Begin, later administrative
+	// work or a later commit can invalidate an earlier Restart: administrative work takes effect at
+	// once, and a subsequent commit may apply the transaction.
 	Restart bool
+	// restartTx is a transaction-private key marking a conflict from its origin.
+	restartTx *Tx
 	// Gap says what the journal of a repository lacks, with ErrJournalGap.
 	Gap *Gap
 	// Fault is all that the server has said, nil when it has not refused the request.
@@ -456,16 +461,23 @@ func failed(err error, effects outcome.Effects, left Outcome) *Error {
 	var cause *fault.Error
 	var opening *link.OpenError
 	var password *keeper.RefusedError
+	var loginCause *fault.Error
 	if errors.As(err, &opening) && errors.Is(err, fault.ErrLoginRefused) &&
 		(opening.Stage == link.StageSilent || opening.Stage == link.StageAccepted) {
 		// These stages are distinct: no credentials were judged at StageSilent, while
 		// StageAccepted means the credentials were accepted but admission failed.
 		if opening.Stage == link.StageSilent {
 			e.Code, e.Message, e.Retryable = ErrLoginSilent, "the server closed before judging the login; try again later", true
+			if errors.As(opening.Err, &loginCause) && loginCause.Detail != "" {
+				e.Message += ": " + loginCause.Detail
+			}
 		} else {
-			e.Code, e.Message, e.Retryable = ErrLoginFull, "credentials were accepted but no session place was available; try again later", true
+			e.Code, e.Message, e.Retryable = ErrLoginFull, "credentials were accepted but admission failed; try again later", true
+			if errors.As(opening.Err, &loginCause) && loginCause.Detail != "" {
+				e.Message += ": " + loginCause.Detail
+			}
 		}
-		e.Err = nil
+		e.Err = err
 		return e
 	}
 	if errors.As(err, &password) {
@@ -506,18 +518,52 @@ func (e *Error) held() {
 func (e *Error) take(cause *fault.Error) {
 	e.Code = Code(cause.Code)
 	switch cause.Kind {
+	case fault.Local:
+		switch cause.Code {
+		case fault.CodeInput:
+			e.Code = ErrInvalid
+		case fault.CodeAccount:
+			e.Code = ErrInvalidUsername
+		case fault.CodePassword:
+			e.Code = ErrInvalidPassword
+		case fault.CodeEnvironment:
+			e.Code = ErrEnvironment
+		case fault.CodeSigner:
+			e.Code = ErrSigner
+		case fault.CodeWrongState:
+			e.Code = ErrInvalid
+		case fault.CodeTooLarge:
+			e.Code = ErrFrameTooLarge
+		case fault.CodeSequence:
+			e.Code = ErrProtocol
+		case fault.CodeReconnectBusy:
+			e.Code, e.Retryable = ErrReconnectRefused, e.Outcome == NotApplied
+		}
 	case fault.Transport:
-		e.Code = ErrConnection
-		e.Retryable = e.Outcome == NotApplied
+		e.Code, e.Retryable = ErrConnection, e.Outcome == NotApplied
 	case fault.Protocol:
-		if cause.Code != fault.CodeQueryVersion && cause.Code != fault.CodeExpired {
+		switch cause.Code {
+		case fault.CodeTooLarge:
+			e.Code = ErrFrameTooLarge
+		case fault.CodeExpired:
+			e.Code, e.Retryable = ErrChallengeExpired, e.Outcome == NotApplied
+		case fault.CodeQueryVersion:
+			e.Code = ErrQueryVersionIncompatible
+		default:
 			e.Code = ErrProtocol
 		}
 	case fault.Refused:
-		// Another session is opened for the next request.
-		switch e.Code {
-		case ErrSessionExpired, "session_invalidated", fault.CodePrimaryLogin:
+		switch cause.Code {
+		case fault.CodePrimaryLogin:
+			e.Code, e.Retryable = ErrPrimaryLoginRequired, e.Outcome == NotApplied
+		case fault.CodeReconnect:
+			e.Code, e.Retryable = ErrReconnectRefused, e.Outcome == NotApplied
+		case "session_expired", "session_invalidated":
 			e.Retryable = e.Outcome == NotApplied
+		}
+	case fault.Identity:
+		if cause.Code == fault.CodePinStoreChange {
+			e.Code = ErrPinChanged
 		}
 	}
 	if cause.Detail != "" {

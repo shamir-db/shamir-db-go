@@ -452,6 +452,8 @@ func TestUnreadNameCancellation(t *testing.T) {
 	wantError(t, "a canceled name read from a transaction reply", peer.Soon(t, "the canceled transaction", failed), shamir.ErrCanceled, shamir.NotApplied)
 }
 
+// The server has opened a transaction, and nobody has heard of it. It ends that by itself, and
+// until then the client asks again.
 func TestACutWhileATransactionBegins(t *testing.T) {
 	d := newDatabase("name")
 	l := playTransactions(d)

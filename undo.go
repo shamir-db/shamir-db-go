@@ -99,7 +99,7 @@ func isUnderWay(err error) bool {
 // storesNothing is the error of a request that changes no data whatever becomes of it.
 func storesNothing(err error) error {
 	var failure *Error
-	if errors.As(err, &failure) && failure.Outcome == OutcomeUnknown {
+	if errors.As(err, &failure) && failure.Outcome != NotApplied {
 		failure.Outcome = NotApplied
 	}
 	return err

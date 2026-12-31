@@ -137,9 +137,9 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 	wantRefusal(t, "the cursor", last, shamir.ErrCanceled, shamir.NotApplied)
 }
 
-// Two hundred concurrent operations run in every relay-cut wave. Request bytes are gated on a
-// live relay connection before each cut. Writes that succeeded are stored once; a write refused
-// as NotApplied is absent when read from the server.
+// Two hundred concurrent operations run in each relay-cut wave. One cut gates request bytes
+// before the server; the other gates server replies until a second client sees a known write.
+// Successful writes are stored once and writes refused as NotApplied are absent.
 func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 	own := startOwn(t)
 	setup := openOwn(t, own, "local")
@@ -204,7 +204,7 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 		t.Fatalf("close subscription before relay cuts: %v", err)
 	}
 
-	const callers, cuts = 200, 5
+	const callers, cuts = 200, 2
 	type outcome struct {
 		kind   int
 		marker string
@@ -216,6 +216,45 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 	for wave := range waveStart {
 		waveStart[wave] = make(chan struct{})
 	}
+	const responseMarker = "response-gated-known-insert"
+	const successMarker = "successful-write-during-wave"
+	observer := openOwn(t, own, "local")
+	watch, err := observer.Subscribe(ctx, db, query.Subscribe(query.Watch("users")).Initial())
+	if err != nil {
+		t.Fatalf("subscribe observer: %v", err)
+	}
+	watchReady := make(chan struct{})
+	markerSeen := make(chan struct{}, 1)
+	watchErr := make(chan error, 1)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		for event, err := range watch.Events(ctx) {
+			if err != nil {
+				watchErr <- err
+				return
+			}
+			if event.Kind == shamir.EventReady {
+				close(watchReady)
+				continue
+			}
+			if name, ok := event.Change.Fields["name"].(string); ok && name == responseMarker {
+				markerSeen <- struct{}{}
+				return
+			}
+		}
+	}()
+	select {
+	case <-watchReady:
+	case err := <-watchErr:
+		t.Fatalf("observer subscription: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("observer subscription did not become ready: %v", ctx.Err())
+	}
+
+	waveTriggered := make(chan struct{}, callers)
+	successResult := make(chan error, 1)
+	requestWave0 := make(chan struct{})
 	var work sync.WaitGroup
 	for i := range callers {
 		i := i
@@ -226,6 +265,22 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 				case <-waveStart[wave]:
 				case <-ctx.Done():
 					return
+				}
+				if wave == 0 && i == 0 {
+					_, err := client.Run(ctx, db, query.Insert("users", map[string]any{"name": successMarker}))
+					results <- outcome{kind: 0, marker: successMarker, err: err}
+					successResult <- err
+					continue
+				}
+				if wave == 0 {
+					select {
+					case <-requestWave0:
+					case <-ctx.Done():
+						return
+					}
+				}
+				if wave == 1 {
+					waveTriggered <- struct{}{}
 				}
 				kind := i % 4
 				marker := ""
@@ -275,34 +330,112 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 		}
 	}
 
-	for wave := range cuts {
-		hit, release := relay.holdTraffic()
-		close(waveStart[wave])
-		select {
-		case <-hit:
-		case <-ctx.Done():
-			release()
-			t.Fatalf("no workload request reached the relay gate for cut %d: %v", wave+1, ctx.Err())
-		}
-		if cut := relay.cut(); cut == 0 {
-			release()
-			t.Fatalf("relay cut %d found no connected workload link", wave+1)
-		}
-		release()
-		if err := pingUntilConnected(ctx, client); err != nil {
-			t.Fatalf("client did not recover after relay cut %d: %v", wave+1, err)
-		}
-	}
-
 	got := make([]outcome, 0, callers*cuts)
-	for range callers * cuts {
+	close(waveStart[0])
+	select {
+	case err := <-successResult:
+		if err != nil {
+			t.Fatalf("the first relayed write did not succeed: %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatalf("the relayed success marker did not finish before wave 1: %v", ctx.Err())
+	}
+	hit, release := relay.holdTraffic()
+	close(requestWave0)
+	select {
+	case <-hit:
+	case <-ctx.Done():
+		release()
+		t.Fatalf("no workload request reached the request gate for cut 1: %v", ctx.Err())
+	}
+	if cut := relay.cut(); cut == 0 {
+		release()
+		t.Fatal("relay cut 1 found no connected workload link")
+	}
+	release()
+	if err := pingUntilConnected(ctx, client); err != nil {
+		t.Fatalf("client did not recover after relay cut 1: %v", err)
+	}
+	for range callers {
 		select {
 		case result := <-results:
 			got = append(got, result)
 		case <-ctx.Done():
-			t.Fatalf("received %d of %d operation outcomes before deadline: %v", len(got), callers*cuts, ctx.Err())
+			t.Fatalf("received %d of %d first-wave outcomes before response gating: %v", len(got), callers, ctx.Err())
 		}
 	}
+
+	// The dedicated success marker is the first workload write, run on the relay before the
+	// request gate. All other first-wave callers start only after its success has been signaled.
+	// It also warms the relay for the response-gated insert below.
+	hit, release = relay.holdResponses()
+	markerResult := make(chan error, 1)
+	go func() {
+		_, err := client.Run(ctx, db, query.Insert("users", map[string]any{"name": responseMarker}))
+		markerResult <- err
+	}()
+	select {
+	case <-hit:
+	case <-ctx.Done():
+		release()
+		t.Fatalf("the known insert did not reach the response gate: %v", ctx.Err())
+	}
+	select {
+	case <-markerSeen:
+	case err := <-watchErr:
+		release()
+		t.Fatalf("observer did not see %q: %v", responseMarker, err)
+	case <-ctx.Done():
+		release()
+		t.Fatalf("observer did not see %q before the response-gated cut: %v", responseMarker, ctx.Err())
+	}
+	close(waveStart[1])
+	for range callers {
+		select {
+		case <-waveTriggered:
+		case <-ctx.Done():
+			release()
+			t.Fatalf("only %d of %d second-wave callers were triggered: %v", len(waveTriggered), callers, ctx.Err())
+		}
+	}
+	if cut := relay.cut(); cut == 0 {
+		release()
+		t.Fatal("relay cut 2 found no connected workload link")
+	}
+	release()
+	if err := pingUntilConnected(ctx, client); err != nil {
+		t.Fatalf("client did not recover after relay cut 2: %v", err)
+	}
+	var responseErr error
+	select {
+	case responseErr = <-markerResult:
+	case <-ctx.Done():
+		t.Fatalf("the response-gated insert did not return after the cut: %v", ctx.Err())
+	}
+	var responseFailure *shamir.Error
+	if !errors.As(responseErr, &responseFailure) || responseFailure.Outcome != shamir.OutcomeUnknown {
+		t.Errorf("the known insert returned %v, want OutcomeUnknown", responseErr)
+	}
+	for range callers {
+		select {
+		case result := <-results:
+			got = append(got, result)
+		case <-ctx.Done():
+			t.Fatalf("received %d of %d total operation outcomes before deadline: %v", len(got), callers*cuts, ctx.Err())
+		}
+	}
+	if err := watch.Close(ctx); err != nil {
+		t.Errorf("close observer subscription: %v", err)
+	}
+	if err := observer.Close(ctx); err != nil {
+		t.Errorf("close observer client: %v", err)
+	}
+	select {
+	case <-watchDone:
+	case <-ctx.Done():
+		t.Errorf("observer subscription goroutine did not finish: %v", ctx.Err())
+	}
+
 	if len(got) != callers*cuts {
 		t.Fatalf("got %d operation outcomes, want %d", len(got), callers*cuts)
 	}
@@ -371,12 +504,14 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 			counts[name]++
 		}
 	}
+	unknownWrites, successfulWrites := 1, 0 // The response-gated insert is explicitly unknown.
 	for _, result := range got {
 		if result.marker == "" {
 			continue
 		}
 		count := counts[result.marker]
 		if result.err == nil {
+			successfulWrites++
 			if count != 1 {
 				t.Errorf("successful write %q is stored %d times, want once", result.marker, count)
 			}
@@ -394,6 +529,11 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 			if count != 0 {
 				t.Errorf("NotApplied write %q is stored %d times, want absent", result.marker, count)
 			}
+		case shamir.OutcomeUnknown:
+			unknownWrites++
+			if count > 1 {
+				t.Errorf("write %q with unknown outcome is stored %d times", result.marker, count)
+			}
 		case shamir.Applied:
 			if count != 1 {
 				t.Errorf("Applied write %q is stored %d times, want once", result.marker, count)
@@ -403,6 +543,18 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 				t.Errorf("write %q with unknown outcome is stored %d times", result.marker, count)
 			}
 		}
+	}
+	if unknownWrites == 0 {
+		t.Error("no relay-cut write had OutcomeUnknown")
+	}
+	if successfulWrites == 0 {
+		t.Error("no workload write succeeded during the relay-cut waves")
+	}
+	if counts[responseMarker] != 1 {
+		t.Errorf("response-gated insert is stored %d times, want once", counts[responseMarker])
+	}
+	if counts[successMarker] != 1 {
+		t.Errorf("successful relayed write is stored %d times, want once", counts[successMarker])
 	}
 	wantNoClientGoroutines(t, baseline)
 }

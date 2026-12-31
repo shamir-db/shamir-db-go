@@ -1,6 +1,7 @@
 package shamir
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"slices"
@@ -19,6 +20,15 @@ type object = map[string]any
 func requestOf(t *testing.T, queries string) *named.Request {
 	t.Helper()
 	request, err := named.Parse([]byte(`{"op": "execute", "query_version": 5, "db": "app", "batch": {"id": 1, "queries": ` + queries + `}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return request
+}
+
+func txRequestOf(t *testing.T, queries string) *named.Request {
+	t.Helper()
+	request, err := named.Parse([]byte(`{"op": "tx_execute", "query_version": 5, "db": "app", "tx_handle": 9, "batch": {"id": 1, "queries": ` + queries + `}}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,26 +212,26 @@ func TestTransactionsReadResultAndRowProvenance(t *testing.T) {
 	}
 }
 
-func TestAfterRollbackCopiesAppliedCallbackError(t *testing.T) {
-	original := &Error{Code: ErrDecode, Message: "misfit", Outcome: Applied}
-	transaction := &Tx{state: txOpen, left: NotApplied}
-	copy := transaction.afterRollback(original)
-	var returned *Error
-	if !errors.As(copy, &returned) || returned == original || returned.Outcome != NotApplied || returned.Err != original {
-		t.Errorf("returned error is %p (%+v), original is %p", returned, returned, original)
+func TestDecodeNilResultIsUnknown(t *testing.T) {
+	for name, from := range map[string]Answer{
+		"result": (*Result)(nil),
+		"reply":  (*Reply)(nil),
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Decode[int](from); !errors.Is(err, ErrDecode) {
+				t.Fatalf("nil %s: %v", name, err)
+			} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != OutcomeUnknown {
+				t.Errorf("nil %s outcome: %+v", name, failure)
+			}
+		})
 	}
-	if original.Outcome != Applied {
-		t.Errorf("callback error changed to %v", original.Outcome)
-	}
+}
 
-	administered := &Tx{state: txOpen, left: NotApplied, administers: true}
-	if got := administered.afterRollback(original); got == original || !errors.As(got, &returned) || returned.Outcome != NotApplied {
-		t.Errorf("ordinary callback error after administration was not copied: %v", got)
-	}
-
-	immediate := &Error{Code: ErrDecode, Outcome: Applied, Err: &immediateEffectError{}}
-	if got := administered.afterRollback(immediate); got != immediate {
-		t.Errorf("immediate administrative error was copied: %v", got)
+func TestForeignRestartIsLeftUntouched(t *testing.T) {
+	foreign := &Error{Code: ErrTransactionConflict, Restart: true}
+	transaction := &Tx{}
+	if again, result := transaction.restartResult(foreign); again || result != foreign || !foreign.Restart {
+		t.Fatalf("foreign restart changed: again=%v, result=%v", again, result)
 	}
 }
 
@@ -296,14 +306,6 @@ func TestAdministrativeDecodeErrorIsApplied(t *testing.T) {
 			}
 		})
 	}
-
-	callback := &Error{Code: ErrDecode, Message: "misfit", Outcome: Applied}
-	transaction := &Tx{state: txOpen, left: NotApplied, administers: true}
-	if got := transaction.afterRollback(callback); got == callback {
-		t.Fatal("ordinary callback error was not copied after rollback")
-	} else if failure := new(Error); !errors.As(got, &failure) || failure.Outcome != NotApplied {
-		t.Errorf("ordinary callback error after rollback has %+v", failure)
-	}
 }
 
 func TestStatesOfAnIndex(t *testing.T) {
@@ -321,5 +323,225 @@ func TestStatesOfAnIndex(t *testing.T) {
 		if got.OperationID != "7" || got.State != test.state || !reflect.DeepEqual(got.StateFault, test.fault) {
 			t.Errorf("%v: got %+v", test.status, got)
 		}
+	}
+}
+
+func TestTransactionOutcomeIsLiveForResultsAndCopiedRows(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		begin func(*Tx, outcome.Effects)
+		end   Outcome
+	}{
+		{"open", func(tx *Tx, _ outcome.Effects) { tx.start(txOpen) }, NotApplied},
+		{"broken", func(tx *Tx, effects outcome.Effects) {
+			tx.start(txOpen)
+			tx.succeeded(effects)
+			tx.protocolFailure("unexpected reply", effects)
+		}, NotApplied},
+		{"committing", func(tx *Tx, _ outcome.Effects) { tx.start(txCommitting) }, OutcomeUnknown},
+		{"committed", func(tx *Tx, _ outcome.Effects) {
+			tx.start(txCommitting)
+			tx.mu.Lock()
+			tx.done()
+			tx.finish(Applied, whyCommitted)
+			tx.mu.Unlock()
+		}, Applied},
+		{"rolled back", func(tx *Tx, _ outcome.Effects) {
+			tx.start(txOpen)
+			tx.mu.Lock()
+			tx.done()
+			tx.finish(NotApplied, whyRolledBack)
+			tx.mu.Unlock()
+		}, NotApplied},
+		{"unknown", func(tx *Tx, _ outcome.Effects) {
+			tx.start(txCommitting)
+			tx.mu.Lock()
+			tx.done()
+			tx.finish(OutcomeUnknown, whyUnknown)
+			tx.mu.Unlock()
+		}, OutcomeUnknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			alias, request := "read", txRequestOf(t, `{"read": {"from": "users"}}`)
+			if test.name == "broken" {
+				alias, request = "write", txRequestOf(t, `{"write": {"insert_into": "users", "values": [{"count": 1}]}}`)
+			}
+			results := replyOf(batchReply(object{alias: object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}}}), request, nil).Results
+			tx := &Tx{state: txOpen, outcome: &transactionOutcome{}, link: &link.Link{}}
+			effects := outcome.Of(request)
+			results.setTransactionOutcome(tx.outcome, effects)
+			row := results.Get(alias).Rows[0]
+			test.begin(tx, effects)
+			if got := tx.outcome.load(); got != test.end {
+				t.Fatalf("transaction outcome is %v, want %v", got, test.end)
+			}
+			for name, answer := range map[string]Answer{"result": results.Get(alias), "copied row": row} {
+				if _, err := Decode[struct {
+					Count int `shamir:"count"`
+				}](answer); err == nil {
+					t.Errorf("%s decoded a text as an integer", name)
+				} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != test.end {
+					t.Errorf("%s decode outcome is %+v, want %v", name, failure, test.end)
+				}
+			}
+		})
+	}
+}
+
+func TestNestedAndLoopResultsKeepIndividualOutcomes(t *testing.T) {
+	write := `{"insert_into": "users", "values": [{"count": "wrong"}]}`
+	admin := `{"create_index": "by_name", "table": "users", "fields": [["name"]]}`
+	read := `{"from": "users"}`
+	for _, test := range []struct {
+		name, queries string
+		response      object
+		state         Outcome
+		parent        Outcome
+		children      map[string]Outcome
+	}{
+		{
+			name:    "nested mixed write and administration",
+			queries: `{"nested": {"batch": {"id": 2, "queries": {"write": ` + write + `, "admin": ` + admin + `}}}}`,
+			response: object{"nested": object{"records": []naming.Record{}, "value": object{
+				"write": object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}},
+				"admin": object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}},
+			}}},
+			state: NotApplied, parent: OutcomeUnknown, children: map[string]Outcome{"write": NotApplied, "admin": Applied},
+		},
+		{
+			name:    "for_each administration and read",
+			queries: `{"loop": {"over": [1], "bind_row": "row", "for_each": {"id": 3, "queries": {"admin": ` + admin + `, "read": ` + read + `}}}}`,
+			response: object{"loop": object{"records": []naming.Record{}, "value": []any{object{
+				"admin": object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}},
+				"read":  object{"records": []naming.Record{{Fields: object{"count": "wrong"}}}},
+			}}}},
+			state: NotApplied, parent: Applied, children: map[string]Outcome{"admin": Applied, "read": NotApplied},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := txRequestOf(t, test.queries)
+			results := replyOf(batchReply(test.response), request, nil).Results
+			state := &transactionOutcome{}
+			state.store(test.state)
+			results.setTransactionOutcome(state, outcome.Of(request))
+			parent := results.Get("nested")
+			var children *Results
+			if parent != nil {
+				children = parent.Results
+			} else {
+				parent = results.Get("loop")
+				children = parent.Turns[0]
+			}
+			if _, err := Decode[int](parent); err == nil {
+				t.Errorf("parent decoded without an error")
+			} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != test.parent {
+				t.Errorf("parent decode outcome is %+v, want %v", failure, test.parent)
+			}
+			if got := state.load(); got != test.state {
+				t.Errorf("transaction outcome is %v, want %v", got, test.state)
+			}
+			for alias, want := range test.children {
+				child := children.Get(alias)
+				if child == nil {
+					t.Fatalf("missing child %q", alias)
+				}
+				if _, err := Decode[struct {
+					Count int `shamir:"count"`
+				}](child); err == nil {
+					t.Errorf("%s decoded a text as an integer", alias)
+				} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != want {
+					t.Errorf("%s decode outcome is %+v, want %v", alias, failure, want)
+				}
+			}
+		})
+	}
+}
+
+func TestProtocolFailureOutcomeByBatchEffects(t *testing.T) {
+	for _, test := range []struct {
+		name, queries string
+		want          Outcome
+		state         txState
+	}{
+		{"read", `{"read": {"from": "users"}}`, NotApplied, txOpen},
+		{"write", `{"write": {"insert_into": "users", "values": [{"n": 1}]}}`, NotApplied, txBroken},
+		{"mixed", `{"write": {"insert_into": "users", "values": [{"n": 1}]}, "admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`, OutcomeUnknown, txBroken},
+		{"admin", `{"admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`, Applied, txBroken},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			request := txRequestOf(t, test.queries)
+			tx := &Tx{state: txOpen, outcome: &transactionOutcome{}}
+			failure := tx.protocolFailure("unexpected reply", outcome.Of(request))
+			if failure.Outcome != test.want || tx.state != test.state || tx.outcome.load() != NotApplied {
+				t.Errorf("failure=%+v state=%d shared=%v, want outcome %v and state %d", failure, tx.state, tx.outcome.load(), test.want, test.state)
+			}
+		})
+	}
+}
+
+func TestAppliedCanceledWriteMakesCommitRollbackOnly(t *testing.T) {
+	request := txRequestOf(t, `{"write": {"insert_into": "users", "values": [{"n": 1}]}}`)
+	tx := &Tx{db: "app", id: 1, state: txOpen, working: 1, turn: make(chan struct{}, 1), link: &link.Link{}}
+	failure := &Error{Code: ErrCanceled, Outcome: Applied}
+	tx.judgeBatch(failure, outcome.Of(request))
+	if failure.Outcome != NotApplied || tx.state != txBroken {
+		t.Fatalf("canceled write left %+v and transaction state %d", failure, tx.state)
+	}
+	if _, err := tx.Commit(context.Background()); !errors.Is(err, ErrTransactionRollbackOnly) {
+		t.Errorf("commit of rollback-only transaction: %v", err)
+	}
+}
+
+func TestCanceledConcurrentCommitKeepsCommittingTurn(t *testing.T) {
+	tx := &Tx{db: "app", id: 1, state: txCommitting, turn: make(chan struct{}, 1)}
+	tx.turn <- struct{}{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := tx.Commit(ctx); !errors.Is(err, ErrCanceled) {
+		t.Fatalf("commit waiting for the turn: %v", err)
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != OutcomeUnknown {
+		t.Errorf("canceled waiting commit outcome: %+v, want %v", failure, OutcomeUnknown)
+	}
+	if tx.state != txCommitting || len(tx.turn) != 1 {
+		t.Errorf("canceled waiter changed in-flight commit: state=%d held turns=%d", tx.state, len(tx.turn))
+	}
+}
+
+func TestStaleRestartIsCopiedAfterAdministrationOrCommit(t *testing.T) {
+	ordinary := txRequestOf(t, `{"ordinary": {"from": "users"}}`)
+	admin := txRequestOf(t, `{"admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`)
+	for _, test := range []struct {
+		name string
+		act  func(*Tx)
+	}{
+		{"successful administration", func(tx *Tx) {
+			tx.mu.Lock()
+			tx.working = 1
+			tx.mu.Unlock()
+			tx.succeeded(outcome.Of(admin))
+		}},
+		{"commit unknown", func(tx *Tx) {
+			tx.start(txCommitting)
+			tx.judgeCommit(&Error{Code: ErrConnection, Outcome: OutcomeUnknown})
+		}},
+		{"commit applied", func(tx *Tx) {
+			tx.start(txCommitting)
+			tx.judgeCommit(&Error{Code: ErrProtocol, Outcome: Applied})
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			tx := &Tx{state: txOpen, working: 1, link: &link.Link{}}
+			conflict := &Error{Code: ErrTransactionConflict, Fault: &Fault{}, Outcome: NotApplied}
+			tx.judgeBatch(conflict, outcome.Of(ordinary))
+			if !conflict.Restart || tx.conflict != conflict {
+				t.Fatalf("initial conflict was not restartable: %+v", conflict)
+			}
+			test.act(tx)
+			again, result := tx.restartResult(conflict)
+			copy, ok := result.(*Error)
+			if again || !ok || copy == conflict || copy.Restart || !conflict.Restart {
+				t.Errorf("stale restart result: again=%v result=%+v original=%+v", again, result, conflict)
+			}
+		})
 	}
 }
