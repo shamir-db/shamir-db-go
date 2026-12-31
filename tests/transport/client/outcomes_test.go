@@ -934,3 +934,18 @@ func TestTransactionsThatAreWrong(t *testing.T) {
 		t.Error(err)
 	}
 }
+
+// Client.Do has carried a batch of a transaction out, and nothing of it is in effect before the
+// commit.
+func TestADamagedReplyInATransactionByDo(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	l.batch = func(*asked) (any, error) { return m(replyInTx, m(0, "bad")), nil }
+	client, _ := start(t, d)
+	if _, err := client.Do(patient(t), shamir.NamedJSON(`{"op": "tx_begin", "query_version": 5, "db": "app", "repo": "main"}`)); err != nil {
+		t.Fatal(err)
+	}
+	_, err := client.Do(patient(t), shamir.NamedJSON(`{"op": "tx_execute", "query_version": 5, "db": "app", "tx_handle": 1, `+
+		`"batch": {"id": 1, "queries": {"a": {"insert_into": "users", "values": [{"name": "Ada"}]}}}}`))
+	wantError(t, "an unreadable reply", err, shamir.ErrProtocol, shamir.OutcomeUnknown)
+}

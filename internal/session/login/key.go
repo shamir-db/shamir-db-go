@@ -40,6 +40,7 @@ type keyLogin struct {
 	binding identity.Binding
 	trust   identity.Trust
 	now     clock
+	since   stopwatch
 	random  io.Reader
 
 	holder    credential.Holder
@@ -106,6 +107,7 @@ func (k *keyLogin) start() ([]byte, error) {
 // onChallenge signs nothing before the server has passed every check.
 func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	const step = "key login challenge"
+	began := time.Now()
 	c, err := frame.ReadKeyChallenge(in)
 	if err != nil {
 		return nil, err
@@ -119,7 +121,7 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 		return nil, identity.Refuse(fault.CodeSignature, step, "the server did not prove the key it shows", c.ServerKey)
 	}
 	if now > c.ExpiresAtNS {
-		return nil, expired(step)
+		return nil, ahead(step)
 	}
 	rotation, err := identity.CheckPin(step, c.ServerKey, c.Rotation, k.trust, now)
 	if err != nil {
@@ -138,23 +140,23 @@ func (k *keyLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	if proofs.Credential, err = credential.Sign(ctx, k.signer, CredentialTranscript(k.hash)); err != nil {
 		return nil, at(step, err)
 	}
-	now, err = k.now.nowNS()
-	if err != nil {
-		return nil, at(step, err)
-	}
-	if now > c.ExpiresAtNS {
-		return nil, expired(step)
-	}
-	k.Handshake.setProofCheck(func() error {
-		proofNow, err := k.now.nowNS()
+	inTime := func() error {
+		now, err := k.now.nowNS()
 		if err != nil {
 			return at(step, err)
 		}
-		if proofNow > c.ExpiresAtNS {
+		if k.since.of(began) >= keyWindow {
 			return expired(step)
 		}
+		if now > c.ExpiresAtNS {
+			return ahead(step)
+		}
 		return nil
-	})
+	}
+	if err := inTime(); err != nil {
+		return nil, err
+	}
+	k.Handshake.setProofCheck(inTime)
 	if proofs.Holder, err = k.holder.Prove(SessionKeyTranscript(k.hash)); err != nil {
 		return nil, at(step, err)
 	}

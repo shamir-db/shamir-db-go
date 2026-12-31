@@ -202,8 +202,11 @@ writes did not. A successful commit establishes `Applied` for the transaction's 
 `Transact` rolls back when its callback returns an error, but returns that callback error unchanged;
 it does not copy an `Applied` error and mark it `NotApplied`. Errors that are not client errors are
 also left untouched. `Error.Restart` is actionable only for the exact proven conflict still owned
-by that transaction. If the callback returns a stale restart-marked error, `Transact` returns a
-copy with `Restart` cleared; it repeats only for a current conflict.
+by that transaction. If the callback returns a stale restart-marked error, `Transact` returns it
+with its wrapping kept and `Restart` cleared; it repeats only for a current conflict.
+
+A transaction that is driven by `Client.Do` has no `Tx` to follow it: what its batches write
+decodes as `OutcomeUnknown`, also after its commit.
 
 For `Client.Begin`, the result or row can be decoded after an explicit rollback. A conflict is
 checked before rollback and remains the only reason `TxRepeats` starts the callback again.

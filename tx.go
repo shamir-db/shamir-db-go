@@ -114,6 +114,8 @@ type Tx struct {
 	conflict *Error
 	// unwanted: Rollback was called while the commit was at work.
 	unwanted bool
+	// commits counts the calls of Commit that have not returned.
+	commits int
 	// begun is zero until the server has opened it, used is when the last request was over, and
 	// working counts those that are not.
 	begun, used time.Time
@@ -144,6 +146,8 @@ const (
 	whyRolledBack = "the transaction was rolled back before"
 	whyAborted    = "the transaction was not committed, and it is over"
 	whyUnanswered = "a batch of the transaction has no answer, so nobody knows what the transaction has written: " +
+		"only a rollback is left"
+	whyUnreadable = "a batch of the transaction has failed in a way that leaves unknown what it has written: " +
 		"only a rollback is left"
 	whyUnknown   = "the commit of the transaction has no answer: nobody knows whether it is in effect"
 	whyCommitted = "the transaction was committed before"
@@ -217,7 +221,7 @@ func (c *Client) begin(ctx context.Context, db string, settings txSettings) (*Tx
 		if !o.underWay {
 			tx.at.give(tx)
 		}
-		return nil, storesNothing(err)
+		return nil, changesNothing(err)
 	}
 }
 
@@ -409,7 +413,7 @@ func (tx *Tx) protocolAfterExecution(failure *Error, effects outcome.Effects) {
 		tx.conflict = nil
 	}
 	if tx.state != txOver && !effects.ReadsOnly() {
-		tx.state, tx.why = txBroken, whyUnanswered
+		tx.state, tx.why = txBroken, whyUnreadable
 		tx.publish(NotApplied)
 	}
 }
@@ -465,12 +469,25 @@ func (tx *Tx) Commit(ctx context.Context) (*Transaction, error) {
 	if err != nil {
 		return nil, err
 	}
+	tx.mu.Lock()
+	tx.commits++
+	tx.mu.Unlock()
+	defer func() {
+		tx.mu.Lock()
+		tx.commits--
+		tx.mu.Unlock()
+	}()
 	if err := tx.enter(ctx); err != nil {
 		var failure *Error
 		if errors.As(err, &failure) {
 			tx.mu.Lock()
 			tx.look()
 			switch tx.state {
+			case txOpen:
+				// Another Commit is waiting, and may still put it into effect.
+				if tx.commits > 1 {
+					failure.Outcome = OutcomeUnknown
+				}
 			case txCommitting:
 				failure.Outcome = OutcomeUnknown
 			case txOver:
@@ -634,7 +651,7 @@ func (tx *Tx) Rollback(ctx context.Context) error {
 		tx.passOn()
 	}
 	failure.Retryable = false
-	return storesNothing(err)
+	return changesNothing(err)
 }
 
 // rollback is the request that ends the transaction. Its members were checked by the one that
@@ -834,6 +851,7 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 	defer tx.mu.Unlock()
 	tx.done()
 	requestAdministers := effects.Administers() && failure.Outcome != NotApplied
+	wasNotApplied := failure.Outcome == NotApplied
 	isApplied := failure.Outcome == Applied
 	if requestAdministers {
 		tx.administers = true
@@ -867,8 +885,11 @@ func (tx *Tx) judgeBatch(failure *Error, effects outcome.Effects) (confirmed boo
 		failure.Message, confirmed = tx.reason(), true
 	case isOver(tx.link):
 		tx.lookAfter(failure)
-	case isUnknown || isApplied && !effects.ReadsOnly() || isProtocol && !effects.ReadsOnly():
-		tx.state, tx.why = txBroken, whyUnanswered
+	case isUnknown || isApplied && !effects.ReadsOnly() || isProtocol && !wasNotApplied && !effects.ReadsOnly():
+		tx.state, tx.why = txBroken, whyUnreadable
+		if !isRefusal && !isProtocol {
+			tx.why = whyUnanswered
+		}
 		tx.publish(NotApplied)
 	}
 	tx.judge(failure)
@@ -908,15 +929,36 @@ func (tx *Tx) restartResult(err error) (again bool, result error) {
 		return false, err
 	}
 	tx.mu.Lock()
-	again = failure.restartTx == tx && failure == tx.conflict && failure.Restart
+	// Any conflict that still counts allows it: the batches of a transaction can meet several.
+	again = failure.restartTx == tx && tx.conflict != nil && failure.Restart
 	tx.mu.Unlock()
 	if failure.Restart && failure.restartTx == tx && !again {
-		copy := *failure
-		copy.Restart = false
-		copy.restartTx = nil
-		return false, &copy
+		stale := *failure
+		stale.Restart, stale.restartTx = false, nil
+		if err == error(failure) {
+			return false, &stale
+		}
+		return false, &withoutRestart{err, &stale}
 	}
 	return again, err
+}
+
+// withoutRestart is an error around a conflict that no longer allows a repetition. errors.Is
+// sees all that was wrapped around it, and errors.As the conflict without Restart.
+type withoutRestart struct {
+	error
+	failure *Error
+}
+
+func (e *withoutRestart) Unwrap() error { return e.error }
+
+// As gives the copy of the conflict.
+func (e *withoutRestart) As(target any) bool {
+	failure, ok := target.(**Error)
+	if ok {
+		*failure = e.failure
+	}
+	return ok
 }
 
 func (c *Client) transact(ctx context.Context, db string, fn func(ctx context.Context, tx *Tx) error, settings txSettings) (done *Transaction, again bool, err error) {

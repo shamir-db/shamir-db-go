@@ -94,7 +94,7 @@ func (c *Client) ChangePassword(ctx context.Context, old, fresh string, keys Act
 	}
 	asked, err := c.tell(ctx, l, "change_password_challenge", body, "change_password_challenge", nil)
 	if err != nil {
-		return storesNothing(err)
+		return changesNothing(err)
 	}
 	challenge := credential.PasswordChallenge{KDF: crypto.KDFParams{
 		MemoryKB: uint32(unsigned(asked.Get("kdf_memory_kb"))), Time: uint32(unsigned(asked.Get("kdf_time"))),

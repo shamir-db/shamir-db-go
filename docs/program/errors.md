@@ -45,8 +45,8 @@ so it may go into a log.
 | `ErrInvalidUsername` | the account name is invalid before login |
 | `ErrEnvironment` | the local clock or pin store failed; on Unix the pin file must not be group/other-writable and must be owned by this user or root; its parent directory must be so owned and not group/other-writable unless sticky. On Windows, access lists are not checked: put the file where only its user can write |
 | `ErrSigner` | the local login-key signer failed |
-| `ErrFrameTooLarge` | a frame exceeds the client's limit |
-| `ErrChallengeExpired` | a signed short-lived challenge expired; retryable for a late proof. If the local clock is more than 15 seconds ahead, correct it and try again |
+| `ErrFrameTooLarge` | a request of this program is larger than a frame; a server that sends such a frame is `ErrProtocol` |
+| `ErrChallengeExpired` | a signed short-lived challenge expired; retryable when the proof was late. Else the clock of this computer is wrong: set it right |
 | `ErrQueryVersionIncompatible` | client and server have no compatible query version |
 | `ErrPrimaryLoginRequired`, `ErrReconnectRefused` | a session ended or continuation was refused; reconnect refusal is retryable later |
 | `ErrIdentitySignature` | the server identity signature is invalid; treat this or `ErrPinMismatch` as a possible attack and investigate before trusting the server. `Error.ServerPin` is nil if no key was proved, but a later invalid receipt can retain an earlier proved pin |
@@ -54,7 +54,7 @@ so it may go into a log.
 | `ErrPinChanged` | another writer changed the saved pin before this client's update |
 | `ErrUnknownServer` | there is no pin of the server yet |
 | `ErrPinRotated` | the server has another key than that of the pin, which has signed the change; `TrustRotation` follows it |
-| `ErrPinMismatch` | a proved server key is not the configured pin or its signed rotation is not acceptable; treat it or `ErrIdentitySignature` as a possible attack and investigate before trusting the server |
+| `ErrPinMismatch` | a proved server key is not the configured pin or its signed rotation is not acceptable, or the store has another pin than `WithPin`; treat it or `ErrIdentitySignature` as a possible attack and investigate before trusting the server |
 | `ErrCertificate` | the TLS certificate of the server is not one of `WithRoots` |
 | `ErrValidation`, and codes such as `out_of_range` | a rule of the table refuses the record |
 | `ErrUniqueViolation` | another record has this value |

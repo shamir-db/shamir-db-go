@@ -77,7 +77,7 @@ func (r *Result) decodeOutcome() Outcome {
 	if !r.inTx {
 		return Applied
 	}
-	live := NotApplied
+	live := OutcomeUnknown
 	if r.txOutcome != nil {
 		live = r.txOutcome.load()
 	}
@@ -123,7 +123,8 @@ func (r *Result) decodeOutcome() Outcome {
 // result's outcome is Applied outside a transaction and reflects the transaction state within
 // one. Administrative operations take effect immediately. Only a composite result that mixes
 // administrative operations and ordinary writes has OutcomeUnknown until the transaction is
-// known to have committed; individual ordinary results continue to reflect the transaction
+// known to have committed, and so has every ordinary result of a transaction that Client.Do has
+// sent, which nobody follows. Else individual ordinary results continue to reflect the transaction
 // state. A nil Answer or missing result has OutcomeUnknown.
 func Decode[T any](from Answer) (T, error) {
 	var out T

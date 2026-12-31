@@ -3,8 +3,11 @@ package shamir
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
+	"runtime"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -179,7 +182,9 @@ func TestPagesAndRecords(t *testing.T) {
 }
 
 func TestMissingDecodeInTransactionIsNotApplied(t *testing.T) {
-	results := &Results{order: []*Result{{Alias: "missing", Rows: []Row{}, Unread: []string{"QueryResult 77"}, inTx: true}}}
+	state := &transactionOutcome{}
+	state.store(NotApplied)
+	results := &Results{order: []*Result{{Alias: "missing", Rows: []Row{}, Unread: []string{"QueryResult 77"}, inTx: true, txOutcome: state}}}
 	if _, err := Decode[int](results.Get("missing")); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing record: %v", err)
 	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
@@ -187,6 +192,7 @@ func TestMissingDecodeInTransactionIsNotApplied(t *testing.T) {
 	}
 }
 
+// Nobody follows a transaction that no Tx has, so nothing is known of its writes.
 func TestTransactionsReadResultAndRowProvenance(t *testing.T) {
 	request := requestOf(t, `{"read": {"from": "users"}}`)
 	result := (reading{unread: []string{"QueryResult 77"}, inTx: true}).results(object{
@@ -197,14 +203,14 @@ func TestTransactionsReadResultAndRowProvenance(t *testing.T) {
 		Count int `shamir:"count"`
 	}](result); err == nil {
 		t.Fatal("a text decoded as an integer")
-	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != OutcomeUnknown {
 		t.Errorf("transactional decode has %v", err)
 	}
 	if _, err := Decode[struct {
 		Count int `shamir:"count"`
 	}](result.Rows[0]); err == nil {
 		t.Fatal("a copied row decoded a text as an integer")
-	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != NotApplied {
+	} else if failure := new(Error); !errors.As(err, &failure) || failure.Outcome != OutcomeUnknown {
 		t.Errorf("transactional row decode has %v", err)
 	}
 	if !slices.Equal(result.Unread, []string{"QueryResult 77"}) {
@@ -471,6 +477,7 @@ func TestProtocolFailureOutcomeByBatchEffects(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			request := txRequestOf(t, test.queries)
 			tx := &Tx{state: txOpen, outcome: &transactionOutcome{}}
+			tx.outcome.store(NotApplied) // as start does
 			failure := tx.protocolFailure("unexpected reply", outcome.Of(request))
 			if failure.Outcome != test.want || tx.state != test.state || tx.outcome.load() != NotApplied {
 				t.Errorf("failure=%+v state=%d shared=%v, want outcome %v and state %d", failure, tx.state, tx.outcome.load(), test.want, test.state)
@@ -543,5 +550,80 @@ func TestStaleRestartIsCopiedAfterAdministrationOrCommit(t *testing.T) {
 				t.Errorf("stale restart result: again=%v result=%+v original=%+v", again, result, conflict)
 			}
 		})
+	}
+}
+
+// A wrapper keeps its words and its errors around a conflict that no longer allows a repetition.
+func TestAStaleRestartKeepsItsWrapper(t *testing.T) {
+	busy := errors.New("the order is busy")
+	tx := &Tx{state: txOpen}
+	conflict := &Error{Code: ErrTransactionConflict, Fault: &Fault{}, Outcome: NotApplied, Restart: true, restartTx: tx}
+	again, result := tx.restartResult(fmt.Errorf("order 7: %w: %w", busy, conflict))
+	var failure *Error
+	if again || !errors.Is(result, busy) || !errors.Is(result, ErrTransactionConflict) || !strings.HasPrefix(result.Error(), "order 7: ") ||
+		!errors.As(result, &failure) || failure.Restart || failure == conflict || !conflict.Restart {
+		t.Errorf("again=%v result=%v failure=%+v", again, result, failure)
+	}
+}
+
+// The first of two conflicts of one transaction still allows its repetition.
+func TestTheFirstOfTwoConflictsRestarts(t *testing.T) {
+	ordinary := outcome.Of(txRequestOf(t, `{"ordinary": {"from": "users"}}`))
+	tx := &Tx{state: txOpen, working: 2, link: &link.Link{}}
+	first := &Error{Code: ErrLockTimeout, Fault: &Fault{}, Outcome: NotApplied}
+	tx.judgeBatch(first, ordinary)
+	tx.judgeBatch(&Error{Code: ErrLockTimeout, Fault: &Fault{}, Outcome: NotApplied}, ordinary)
+	if again, result := tx.restartResult(first); !again || result != error(first) || !first.Restart {
+		t.Errorf("again=%v result=%+v", again, result)
+	}
+}
+
+// Why only a rollback is left is told as it is, and what was never sent breaks nothing.
+func TestWhyATransactionIsBroken(t *testing.T) {
+	write := outcome.Of(txRequestOf(t, `{"write": {"insert_into": "users", "values": [{"n": 1}]}}`))
+	mixed := outcome.Of(txRequestOf(t, `{"write": {"insert_into": "users", "values": [{"n": 1}]}, "admin": {"create_index": "by_name", "table": "users", "fields": [["name"]]}}`))
+	for name, test := range map[string]struct {
+		failure *Error
+		effects outcome.Effects
+		state   txState
+		why     string
+	}{
+		"no answer":           {&Error{Code: ErrConnection, Outcome: OutcomeUnknown}, write, txBroken, whyUnanswered},
+		"an unreadable reply": {&Error{Code: ErrProtocol, Outcome: Applied}, write, txBroken, whyUnreadable},
+		"a refused mixed one": {&Error{Code: ErrValidation, Fault: &Fault{}, Outcome: OutcomeUnknown}, mixed, txBroken, whyUnreadable},
+		"nothing was sent":    {&Error{Code: ErrProtocol, Outcome: NotApplied}, write, txOpen, ""},
+	} {
+		tx := &Tx{state: txOpen, working: 1, link: &link.Link{}}
+		tx.judgeBatch(test.failure, test.effects)
+		if tx.state != test.state || tx.why != test.why {
+			t.Errorf("%s: state %d, %q", name, tx.state, tx.why)
+		}
+	}
+}
+
+// A Commit that gives up beside another one that waits can not say what that one will do.
+func TestACommitBesideAWaitingCommit(t *testing.T) {
+	tx := &Tx{db: "app", id: 1, state: txOpen, turn: make(chan struct{}, 1), link: &link.Link{}}
+	tx.turn <- struct{}{} // a batch is at work
+	waiting, stop := context.WithCancel(context.Background())
+	first := make(chan error, 1)
+	go func() {
+		_, err := tx.Commit(waiting)
+		first <- err
+	}()
+	for counted := 0; counted == 0; runtime.Gosched() {
+		tx.mu.Lock()
+		counted = tx.commits
+		tx.mu.Unlock()
+	}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	var failure *Error
+	if _, err := tx.Commit(ended); !errors.As(err, &failure) || failure.Outcome != OutcomeUnknown {
+		t.Errorf("beside a waiting commit: %v", err)
+	}
+	stop()
+	if err := <-first; !errors.As(err, &failure) || failure.Outcome != NotApplied {
+		t.Errorf("the only commit left: %v", err)
 	}
 }

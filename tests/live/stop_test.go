@@ -218,6 +218,7 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 	}
 	const responseMarker = "response-gated-known-insert"
 	const successMarker = "successful-write-during-wave"
+	const recoveredMarker = "write-after-the-second-cut"
 	observer := openOwn(t, own, "local")
 	watch, err := observer.Subscribe(ctx, db, query.Subscribe(query.Watch("users")).Initial())
 	if err != nil {
@@ -406,6 +407,9 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 	if err := pingUntilConnected(ctx, client); err != nil {
 		t.Fatalf("client did not recover after relay cut 2: %v", err)
 	}
+	if _, err := client.Run(ctx, db, query.Insert("users", map[string]any{"name": recoveredMarker})); err != nil {
+		t.Errorf("a write after the second cut did not succeed: %v", err)
+	}
 	var responseErr error
 	select {
 	case responseErr = <-markerResult:
@@ -504,14 +508,12 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 			counts[name]++
 		}
 	}
-	unknownWrites, successfulWrites := 1, 0 // The response-gated insert is explicitly unknown.
 	for _, result := range got {
 		if result.marker == "" {
 			continue
 		}
 		count := counts[result.marker]
 		if result.err == nil {
-			successfulWrites++
 			if count != 1 {
 				t.Errorf("successful write %q is stored %d times, want once", result.marker, count)
 			}
@@ -530,7 +532,6 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 				t.Errorf("NotApplied write %q is stored %d times, want absent", result.marker, count)
 			}
 		case shamir.OutcomeUnknown:
-			unknownWrites++
 			if count > 1 {
 				t.Errorf("write %q with unknown outcome is stored %d times", result.marker, count)
 			}
@@ -544,11 +545,8 @@ func TestManyOperationsAcrossRelayCutsAndClose(t *testing.T) {
 			}
 		}
 	}
-	if unknownWrites == 0 {
-		t.Error("no relay-cut write had OutcomeUnknown")
-	}
-	if successfulWrites == 0 {
-		t.Error("no workload write succeeded during the relay-cut waves")
+	if counts[recoveredMarker] != 1 {
+		t.Errorf("write after the second cut is stored %d times, want once", counts[recoveredMarker])
 	}
 	if counts[responseMarker] != 1 {
 		t.Errorf("response-gated insert is stored %d times, want once", counts[responseMarker])

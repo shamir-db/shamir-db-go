@@ -46,7 +46,8 @@ const (
 	ErrProtocol Code = "protocol_violation"
 	// ErrDecode: a result does not fit the Go type it is decoded into.
 	ErrDecode Code = "decode_failed"
-	// ErrLoginRefused: a password proof was judged wrong, or a key may have all its sessions in use.
+	// ErrLoginRefused: a password proof was judged wrong, or a key is unknown, wrong or revoked,
+	// or has all its sessions in use.
 	// A silent close before judgment is ErrLoginSilent; a close after acceptance is ErrLoginFull.
 	ErrLoginRefused Code = "login_refused"
 	// ErrLoginSilent: no proof was judged and the login may be retried. It can still mean a
@@ -65,9 +66,11 @@ const (
 	ErrEnvironment Code = "environment"
 	// ErrSigner: the login-key signer failed.
 	ErrSigner Code = "signer_failed"
-	// ErrFrameTooLarge: a frame exceeded the client's limit.
+	// ErrFrameTooLarge: a request of this program is larger than a frame. A server that sends such a
+	// frame breaks the protocol: ErrProtocol.
 	ErrFrameTooLarge Code = "frame_too_large"
-	// ErrChallengeExpired: a signed short-lived challenge expired; the login may be retried.
+	// ErrChallengeExpired: a signed short-lived challenge expired. It is Retryable when the proof
+	// was late; else the clock of this computer is wrong.
 	ErrChallengeExpired Code = "challenge_expired"
 	// ErrQueryVersionIncompatible: client and server have no compatible query version.
 	ErrQueryVersionIncompatible Code = "query_version_incompatible"
@@ -84,7 +87,8 @@ const (
 	// another key than that of the pin, which has signed the change; TrustRotation follows
 	// it. ErrPinMismatch: it is another server, or somebody in its place. Treat either
 	// ErrIdentitySignature or ErrPinMismatch as a possible attack; Error.ServerPin has the
-	// pin that the server has shown.
+	// pin that the server has shown, and is nil when the store has another pin than WithPin
+	// and nothing was asked of the server.
 	ErrUnknownServer Code = "unknown_server"
 	ErrPinRotated    Code = "pin_rotated"
 	ErrPinMismatch   Code = "pin_mismatch"
@@ -543,10 +547,8 @@ func (e *Error) take(cause *fault.Error) {
 		e.Code, e.Retryable = ErrConnection, e.Outcome == NotApplied
 	case fault.Protocol:
 		switch cause.Code {
-		case fault.CodeTooLarge:
-			e.Code = ErrFrameTooLarge
 		case fault.CodeExpired:
-			e.Code, e.Retryable = ErrChallengeExpired, e.Outcome == NotApplied
+			e.Code, e.Retryable = ErrChallengeExpired, cause.Late && e.Outcome == NotApplied
 		case fault.CodeQueryVersion:
 			e.Code = ErrQueryVersionIncompatible
 		default:
@@ -571,9 +573,6 @@ func (e *Error) take(cause *fault.Error) {
 		if cause.Err != nil {
 			e.Message += ": " + cause.Err.Error()
 		}
-	}
-	if cause.Code == fault.CodeExpired {
-		e.Message += "; if the local clock is more than 15 seconds ahead of the server, correct it and try again"
 	}
 	if cause.Server != nil {
 		pin := Pin(cause.Server.PresentedPin)

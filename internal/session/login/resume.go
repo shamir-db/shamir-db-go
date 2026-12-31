@@ -335,7 +335,7 @@ func (r *resume) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 		return nil, fault.New(fault.Protocol, fault.CodeMismatch, step, "the challenge answers another request")
 	}
 	if now > c.ExpiresAtNS {
-		return nil, expired(step)
+		return nil, ahead(step)
 	}
 	offered := identity.Binding{
 		Listener: c.Listener, Transport: identity.Transport(c.Transport), Mode: identity.Mode(c.Mode), Exporter: c.Exporter,

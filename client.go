@@ -88,7 +88,7 @@ func Open(ctx context.Context, addr string, credentials Credentials, opts ...Opt
 	if account == "" {
 		account = credentials.account
 	}
-	trust, err := o.trust(ctx, target)
+	trust, err := o.trust(target)
 	if err != nil {
 		wipe()
 		return nil, failed(err, outcome.Effects{}, NotApplied)

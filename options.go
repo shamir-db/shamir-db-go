@@ -4,13 +4,12 @@ import (
 	"context"
 	"crypto/x509"
 	"fmt"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	username "github.com/shamir-db/shamir-db-go/internal/session/account"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
-	"github.com/shamir-db/shamir-db-go/internal/session/fault"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/internal/transport/channel"
@@ -248,7 +247,8 @@ func WithLimits(limits Limits) Option {
 //
 // Beside WithPinFile or WithPins it is the expected pin when the store has none. The store gets
 // the pin the login proves: this one, or its verified rotation with TrustRotation. Another pin
-// in the store is ErrPinMismatch, and nothing is changed there.
+// in the store is ErrPinMismatch, and nothing is changed there; with TrustRotation it is
+// accepted when the server shows it with a change that this pin has signed.
 func WithPin(pin Pin) Option {
 	return func(o *options) {
 		o.pin = &pin
@@ -301,8 +301,8 @@ func TrustNewServer() Option { return func(o *options) { o.acceptNew = true } }
 
 // TrustRotation follows a change of the key of the server that its old key has signed, and
 // saves the new pin where WithPinFile or WithPins keep it; without one of them it is
-// forgotten when the program ends. After a persistent store follows a rotation, remove the old
-// WithPin for later starts.
+// forgotten when the program ends. After a persistent store follows a rotation, replace the old
+// WithPin: the server tells of the change for some days only.
 // Whoever has stolen the old key can sign such a change too. Without this option such a
 // change is ErrPinRotated.
 func TrustRotation() Option { return func(o *options) { o.acceptRotation = true } }
@@ -315,7 +315,7 @@ func WithRoots(roots *x509.CertPool) Option { return func(o *options) { o.roots 
 func WithServerName(name string) Option { return func(o *options) { o.serverName = name } }
 
 // trust decides which server is accepted.
-func (o *options) trust(ctx context.Context, target address.Target) (link.Trust, error) {
+func (o *options) trust(target address.Target) (link.Trust, error) {
 	trust := link.Trust{AcceptNew: o.acceptNew || target.AcceptNew, AcceptRotation: o.acceptRotation, Pins: o.store}
 	pin := (*identity.Pin)(o.pin)
 	if target.Pin != nil {
@@ -325,7 +325,8 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 	if o.stores > 1 || o.pins > 1 {
 		return trust, invalid("the pin of the server, or the store for it, is given more than once", nil)
 	}
-	if _, isFunction := o.store.(asked); isFunction && (trust.AcceptNew || trust.AcceptRotation || pin != nil) {
+	_, isFunction := o.store.(asked)
+	if isFunction && (trust.AcceptNew || trust.AcceptRotation || pin != nil) {
 		return trust, invalid("a function can not keep a new pin: use WithPins or WithPinFile", nil)
 	}
 	if trust.AcceptNew && trust.Pins == nil {
@@ -336,111 +337,10 @@ func (o *options) trust(ctx context.Context, target address.Target) (link.Trust,
 		// It lasts as long as the client: after a reconnect it is the same server.
 		trust.Pins = identity.NewMemoryStore()
 	}
-	server := target.Endpoint.Authority()
-	if pin == nil {
-		if _, isFunction := o.store.(asked); !isFunction {
-			trust.Pins = &pinBoundStore{
-				store: trust.Pins, acceptNew: trust.AcceptNew, rotation: trust.AcceptRotation,
-			}
-		}
-		return trust, nil
-	}
 	trust.First = pin
-	stored, err := trust.Pins.Pin(ctx, server)
-	if err != nil {
-		return trust, fault.Wrap(fault.Local, fault.CodeEnvironment, "pin", "the pin of the server can not be read", err)
-	} else if stored != nil && !stored.Equal(*pin) {
-		return trust, &Error{Code: ErrPinMismatch, Message: fmt.Sprintf("the store has the pin %s of the server %s, and the program expects %s: "+
-			"when the server has changed its key, leave out the older one", stored, server, pin), Outcome: NotApplied}
-	}
-	initial := (*identity.Pin)(nil)
-	if stored != nil {
-		copy := *stored
-		initial = &copy
-	}
-	trust.Pins = &pinBoundStore{
-		store: trust.Pins, pin: *pin, bound: true, remember: stored != nil,
-		rotation: trust.AcceptRotation, initialRead: true, initial: initial,
+	if !isFunction {
+		// A function decides anew at every login, and a server it does not know is refused.
+		trust.Proved = new(atomic.Pointer[identity.Pin])
 	}
 	return trust, nil
-}
-
-type pinBoundStore struct {
-	mu          sync.Mutex
-	store       identity.Store
-	pin         identity.Pin
-	bound       bool
-	remember    bool
-	acceptNew   bool
-	rotation    bool
-	initialRead bool
-	initial     *identity.Pin
-	fallback    *identity.Pin
-	lostPins    map[*identity.Pin]struct{}
-}
-
-func (s *pinBoundStore) Pin(ctx context.Context, server string) (*identity.Pin, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	var stored *identity.Pin
-	if s.initialRead {
-		stored, s.initialRead, s.initial = s.initial, false, nil
-	} else {
-		var err error
-		stored, err = s.store.Pin(ctx, server)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if stored == nil {
-		if s.remember {
-			if s.fallback == nil || *s.fallback != s.pin {
-				pin := s.pin
-				s.fallback = &pin
-				if s.lostPins == nil {
-					s.lostPins = make(map[*identity.Pin]struct{})
-				}
-				s.lostPins[s.fallback] = struct{}{}
-			}
-			return s.fallback, nil
-		}
-		return nil, nil
-	}
-	if s.bound && !stored.Equal(s.pin) {
-		return nil, fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin or its verified rotation")
-	}
-	s.pin, s.bound, s.remember = *stored, true, true
-	copy := *stored
-	return &copy, nil
-}
-
-func (s *pinBoundStore) Save(ctx context.Context, server string, previous *identity.Pin, pin identity.Pin) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.bound {
-		if !pin.Equal(s.pin) && !s.rotation {
-			return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server no longer matches WithPin or its verified rotation")
-		}
-	} else if !s.acceptNew && !s.rotation {
-		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the server has no proven previous pin for a rotation")
-	}
-	if previous != nil && (!s.bound || !previous.Equal(s.pin)) {
-		return fault.New(fault.Identity, fault.CodePinMismatch, "pin", "the stored pin no longer matches WithPin")
-	}
-	actual := previous
-	var lostPin *identity.Pin
-	if previous != nil {
-		if _, lost := s.lostPins[previous]; lost {
-			actual, lostPin = nil, previous
-		}
-	}
-	if err := s.store.Save(ctx, server, actual, pin); err != nil {
-		return err
-	}
-	if lostPin != nil {
-		delete(s.lostPins, lostPin)
-	}
-	s.pin, s.bound, s.remember = pin, true, true
-	s.fallback = nil
-	return nil
 }

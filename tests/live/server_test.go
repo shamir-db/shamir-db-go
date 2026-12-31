@@ -87,12 +87,7 @@ func newRelay(t *testing.T, to address.Endpoint) *relay {
 				way := way
 				responseTraffic := i == 0
 				r.work.Go(func() {
-					reader := io.Reader(way[1])
-					if responseTraffic {
-						reader = gatedRelayReader{relay: r, source: way[1], response: true}
-					} else {
-						reader = gatedRelayReader{relay: r, source: way[1]}
-					}
+					reader := gatedRelayReader{relay: r, source: way[1], response: responseTraffic}
 					_, _ = io.Copy(way[0], reader)
 					_ = way[0].Close()
 					if remaining.Add(-1) == 0 {

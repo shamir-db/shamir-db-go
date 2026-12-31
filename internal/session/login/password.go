@@ -25,8 +25,6 @@ type PasswordConfig struct {
 	Random io.Reader
 }
 
-const passwordChallengeWindowNS uint64 = 15 * 1_000_000_000
-
 type passwordLogin struct {
 	*Handshake
 	account  string
@@ -34,6 +32,7 @@ type passwordLogin struct {
 	binding  identity.Binding
 	trust    identity.Trust
 	now      clock
+	since    stopwatch
 	random   io.Reader
 
 	nonce     [32]byte
@@ -91,6 +90,7 @@ func (p *passwordLogin) start() ([]byte, error) {
 // onChallenge proves the password only to a server that has passed the check.
 func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, error) {
 	const step = "challenge"
+	began := time.Now()
 	c, err := frame.ReadChallenge(in)
 	if err != nil {
 		return nil, err
@@ -112,27 +112,29 @@ func (p *passwordLogin) onChallenge(ctx context.Context, in []byte) ([]byte, err
 		return nil, at(step, err)
 	}
 	p.password.Wipe()
-	// Argon2id does not look at ctx: no proof leaves after the deadline.
-	now, err = p.now.nowNS()
-	if err != nil {
-		return nil, at(step, err)
+	// Argon2id does not look at ctx: no proof leaves after the deadline. The wall clock may be
+	// set, so the time is measured too.
+	window := passwordWindow(c.KDF.Time)
+	inTime := func() error {
+		now, err := p.now.nowNS()
+		if err != nil {
+			return at(step, err)
+		}
+		if p.since.of(began) >= window {
+			return expired(step)
+		}
+		if now >= p.challengeAtNS && now-p.challengeAtNS >= uint64(window) {
+			return ahead(step)
+		}
+		return nil
 	}
-	if now >= p.challengeAtNS && now-p.challengeAtNS >= passwordChallengeWindowNS {
-		return nil, expired(step)
+	if err := inTime(); err != nil {
+		return nil, err
 	}
 	if err := p.stopped(ctx); err != nil {
 		return nil, at(step, err)
 	}
-	p.Handshake.setProofCheck(func() error {
-		proofNow, err := p.now.nowNS()
-		if err != nil {
-			return at(step, err)
-		}
-		if proofNow >= p.challengeAtNS && proofNow-p.challengeAtNS >= passwordChallengeWindowNS {
-			return expired(step)
-		}
-		return nil
-	})
+	p.Handshake.setProofCheck(inTime)
 	p.serverKey = c.ServerKey
 	p.message = identity.AuthMessage(p.account, c, p.nonce, p.binding, frame.LoginVersion)
 	p.await(p.onAuthOK, frame.MaxBeforeLogin, loginRefused("auth_ok",
@@ -186,7 +188,7 @@ func (p *passwordLogin) onActivation(_ context.Context, in []byte) ([]byte, erro
 		return nil, at(step, err)
 	}
 	if now > c.ExpiresAtNS {
-		return nil, expired(step)
+		return nil, ahead(step)
 	}
 	key, err := ActivationKey(p.keys.Client, p.message)
 	if err != nil {

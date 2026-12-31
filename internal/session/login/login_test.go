@@ -559,3 +559,94 @@ func fuzzState(t testing.TB, state uint8) (h *Handshake, unsigned bool) {
 	k.await([]func(context.Context, []byte) ([]byte, error){k.onChallenge, k.onGrant}[state-4], frame.MaxAfterLogin, nil)
 	return k.Handshake, false
 }
+
+// The window of a password proof is that of the server for the Argon2id time, and the time is
+// measured beside the wall clock.
+func TestPasswordWindow(t *testing.T) {
+	for name, test := range map[string]struct {
+		wall, measured time.Duration
+		sent, late     bool
+	}{
+		"inside the window of a slow account": {wall: 17 * time.Second, measured: 17 * time.Second, sent: true},
+		"late, and the clock was set back":    {wall: -time.Hour, measured: 19 * time.Second, late: true},
+		"the clock has jumped forward":        {wall: time.Hour},
+	} {
+		p := fuzzPassword()
+		base, calls := testClock(), 0
+		p.now = func() time.Time {
+			if calls++; calls == 1 {
+				return base
+			}
+			return base.Add(test.wall)
+		}
+		p.since = func(time.Time) time.Duration { return test.measured }
+		p.keys = nil
+		private := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, 32))
+		c := frame.Challenge{
+			Salt: [crypto.SaltBytes]byte{1}, ServerNonce: [32]byte{2}, ServerKey: [32]byte(private[32:]),
+			KDF: crypto.KDFParams{MemoryKB: crypto.MinMemoryKB, Time: 4, Parallelism: 1, Version: crypto.Argon2Version},
+		}
+		in, err := msgpack.Encode([]any{
+			c.Salt[:], uint64(c.KDF.MemoryKB), uint64(c.KDF.Time), uint64(c.KDF.Parallelism), uint64(c.KDF.Version),
+			c.ServerNonce[:], c.ServerKey[:], ed25519.Sign(private, identity.ChallengeTranscript(c, p.nonce, p.binding)), []byte{},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.await(p.onChallenge, frame.MaxBeforeLogin, nil)
+		out, err := p.Next(context.Background(), in)
+		var got *fault.Error
+		switch {
+		case test.sent:
+			if err != nil || out == nil {
+				t.Errorf("%s: %v", name, err)
+			}
+		case out != nil || !errors.As(err, &got) || got.Code != fault.CodeExpired || got.Late != test.late:
+			t.Errorf("%s: %d bytes, %+v", name, len(out), got)
+		}
+	}
+}
+
+// A key proof is late by the measured time although the clock stands still, and a challenge that is
+// over on arrival is a matter of the clock.
+func TestKeyWindow(t *testing.T) {
+	serverKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, 32))
+	loginKey := ed25519.NewKeyFromSeed(bytes.Repeat([]byte{9}, 32))
+	for name, test := range map[string]struct {
+		expires, measured time.Duration
+		late              bool
+	}{
+		"a slow signer, and a clock that is behind": {expires: time.Hour, measured: 20 * time.Second, late: true},
+		"expired on arrival":                        {expires: -time.Second},
+	} {
+		holder, sessionKey, err := credential.NewSessionKey(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		k := &keyLogin{
+			hello:   frame.KeyHello{Account: "alice", KeyID: "kid-1", Audience: Audience, SessionKey: sessionKey, Authority: "db:1"},
+			signer:  advancingSigner{private: loginKey, advance: func() {}},
+			binding: identity.LocalSocket(), trust: identity.Trust{Pin: ptrPin(identity.PinOf([32]byte(serverKey[32:])))},
+			now: testClock, since: func(time.Time) time.Duration { return test.measured }, holder: holder,
+		}
+		k.Handshake = &Handshake{wipe: k.forget}
+		k.await(k.onChallenge, frame.MaxBeforeLogin, nil)
+		c := frame.KeyChallenge{
+			ConnectionNonce: [32]byte{1}, ServerNonce: [32]byte{2}, ChallengeID: [16]byte{3},
+			ExpiresAtNS: uint64(testClock().Add(test.expires).UnixNano()), ServerKey: [32]byte(serverKey[32:]), ServerVersion: 1,
+		}
+		signature := ed25519.Sign(serverKey, KeyChallengeTranscript(KeyHelloTranscript(k.hello, c, frame.Origin{}, k.binding), c))
+		in, err := msgpack.Encode([]any{
+			uint64(0x11), c.ConnectionNonce[:], c.ServerNonce[:], c.ChallengeID[:], c.ExpiresAtNS,
+			c.ServerKey[:], c.ServerVersion, nil, signature,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := k.Next(context.Background(), in)
+		var got *fault.Error
+		if out != nil || !errors.As(err, &got) || got.Code != fault.CodeExpired || got.Late != test.late {
+			t.Errorf("%s: %d bytes, %+v", name, len(out), got)
+		}
+	}
+}

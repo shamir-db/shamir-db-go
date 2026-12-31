@@ -42,27 +42,11 @@ type transactionOutcome struct {
 	state atomic.Uint32
 }
 
-func (state *transactionOutcome) store(result Outcome) {
-	value := uint32(0)
-	switch result {
-	case OutcomeUnknown:
-		value = 1
-	case Applied:
-		value = 2
-	}
-	state.state.Store(value)
-}
+// The zero value is OutcomeUnknown, and only a Tx sets another: nobody follows a
+// transaction that Client.Do has sent.
+func (state *transactionOutcome) store(result Outcome) { state.state.Store(uint32(result)) }
 
-func (state *transactionOutcome) load() Outcome {
-	switch state.state.Load() {
-	case 1:
-		return OutcomeUnknown
-	case 2:
-		return Applied
-	default:
-		return NotApplied
-	}
-}
+func (state *transactionOutcome) load() Outcome { return Outcome(state.state.Load()) }
 
 // Results are those of a batch, by the aliases of its operations.
 type Results struct {

@@ -95,9 +95,22 @@ func (c *Client) Do(ctx context.Context, request Request) (*Reply, error) {
 	}
 	got, err := c.run(ctx, lowered, naming.Values)
 	if err != nil {
-		return nil, err
+		return nil, uncommittedYet(lowered, err)
 	}
 	return replyOf(got.reply, lowered, got.scope), nil
+}
+
+// uncommittedYet corrects the error of a batch of a transaction: its writes are not in effect
+// because the server has carried it out. Only what is administrative is.
+func uncommittedYet(request *named.Request, err error) error {
+	var failure *Error
+	if request.Op() != "tx_execute" || !errors.As(err, &failure) || failure.Outcome != Applied {
+		return err
+	}
+	if effects := outcome.Of(request); !effects.Administers() || effects.Writes() {
+		failure.Outcome = OutcomeUnknown
+	}
+	return err
 }
 
 // maxText bounds the named text of a reply. The server sends at most 16 MiB of numbers.
@@ -114,12 +127,13 @@ func (c *Client) DoNamed(ctx context.Context, request []byte) ([]byte, error) {
 		return nil, err
 	}
 	got, err := c.run(ctx, lowered, naming.Tree)
+	err = uncommittedYet(lowered, err)
 	if got.reply == nil {
 		return nil, err
 	}
 	text, tooLarge := got.reply.Text(maxText)
 	if tooLarge != nil && err == nil {
-		return nil, &Error{Code: ErrResultTooLarge, Message: tooLarge.Error(), Outcome: Applied, Err: tooLarge}
+		return nil, uncommittedYet(lowered, &Error{Code: ErrResultTooLarge, Message: tooLarge.Error(), Outcome: Applied, Err: tooLarge})
 	}
 	return text, err
 }

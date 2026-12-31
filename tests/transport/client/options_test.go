@@ -425,3 +425,88 @@ func TestAPasswordThatFails(t *testing.T) {
 		t.Errorf("with the right password: %v", err)
 	}
 }
+
+// The store has the pin of the server, the client has proved one: each client of a store goes on
+// after what another one, or an administrator, has written there.
+func TestPinsOfASharedStore(t *testing.T) {
+	d := newDatabase()
+	server, addr := serve(t, d)
+	password := shamir.Password(peer.Account, peer.Password)
+	first := shamir.Pin(server.Pin())
+	store := &memory{pins: map[string]shamir.Pin{}}
+	open := func(options ...shamir.Option) *shamir.Client {
+		t.Helper()
+		client, err := shamir.Open(patient(t), addr, password, append(options, shamir.WithPins(store))...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = client.Close(patient(t)) })
+		return client
+	}
+	again := func(what string, client *shamir.Client) {
+		t.Helper()
+		d.swap(func(a *asked) error {
+			d.swap(nil)
+			server.ForgetSession()
+			return errors.Join(a.Refuse(a.id, "session_expired"), errCut)
+		})
+		_, err := client.Execute(patient(t), "app", inBatch["write"])
+		wantError(t, "the peer ends the session", err, shamir.ErrSessionExpired, shamir.NotApplied)
+		if err := client.Ping(patient(t)); err != nil {
+			t.Errorf("%s: %v", what, err)
+		}
+	}
+	stored := func() (name string, pin shamir.Pin) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for name, pin = range store.pins {
+		}
+		return name, pin
+	}
+	write := func(name string, pin *shamir.Pin) {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		if pin == nil {
+			delete(store.pins, name)
+		} else {
+			store.pins[name] = *pin
+		}
+	}
+
+	follows := open(shamir.TrustNewServer(), shamir.TrustRotation())
+	decides := open()
+	server.Rotate(t)
+	open(shamir.TrustRotation())
+	name, rotated := stored()
+	if rotated != shamir.Pin(server.Pin()) {
+		t.Fatalf("the store has %v", rotated)
+	}
+	again("a rotation that another client has followed", follows)
+	again("the same without TrustRotation", decides)
+
+	// The old pin beside the store that has the new one.
+	open(shamir.WithPin(first), shamir.TrustRotation())
+	_, err := shamir.Open(patient(t), addr, password, shamir.WithPins(store), shamir.WithPin(first))
+	wantError(t, "the old pin without TrustRotation", err, shamir.ErrPinMismatch, shamir.NotApplied)
+	// The server shows the pin of the program, and the store has another one.
+	foreign := rotated
+	foreign[0]++
+	write(name, &foreign)
+	_, err = shamir.Open(patient(t), addr, password, shamir.WithPins(store), shamir.WithPin(rotated), shamir.TrustRotation())
+	wantError(t, "a store pin that the server does not show", err, shamir.ErrPinMismatch, shamir.NotApplied)
+	if _, pin := stored(); pin != foreign {
+		t.Errorf("the store was changed to %v", pin)
+	}
+
+	// The key is replaced, and an administrator puts the file right.
+	server.ReplaceKey(t)
+	replaced := shamir.Pin(server.Pin())
+	write(name, &replaced)
+	again("a file that was put right", decides)
+
+	write(name, nil)
+	again("an entry that is lost", decides)
+	if _, pin := stored(); pin != replaced {
+		t.Errorf("the lost entry is not written again: %v", pin)
+	}
+}
