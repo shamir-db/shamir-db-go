@@ -13,6 +13,7 @@ import (
 const (
 	schemeTCP       = "shamir+tcp"
 	schemeWebSocket = "shamir+ws"
+	schemeQUIC      = "shamir+quic"
 	schemeUnix      = "shamir+unix"
 )
 
@@ -27,11 +28,13 @@ type Target struct {
 	AcceptNew bool
 }
 
-// Parse reads the forms of the protocol documents:
+// Parse reads the forms of the protocol documents, and that of QUIC, for which they have
+// none, after their pattern:
 //
 //	shamir+tcp://alice@db.example.com:7331?pin=...
 //	shamir+tcp://127.0.0.1:7334?plain=1
 //	shamir+ws://[2001:db8::1]:7332?accept_new_host=1
+//	shamir+quic://db.example.com:7331
 //	/run/shamir.sock
 //	\\.\pipe\shamir
 //
@@ -53,10 +56,12 @@ func Parse(text string) (Target, error) {
 	case schemeTCP:
 	case schemeWebSocket:
 		kind, port = WebSocket, DefaultWebSocketPort
+	case schemeQUIC:
+		kind, port = QUIC, DefaultQUICPort
 	case schemeUnix:
 		return Target{}, bad("a local address is written alone, without a scheme")
 	default:
-		return Target{}, bad("the scheme is not shamir+tcp or shamir+ws")
+		return Target{}, bad("the scheme is not shamir+tcp, shamir+ws or shamir+quic")
 	}
 	if u.Opaque != "" || u.Path != "" && u.Path != "/" || u.Fragment != "" {
 		return Target{}, bad("an address has no path and no fragment")
@@ -114,7 +119,7 @@ func (t *Target) query(u *url.URL, kind *Kind) error {
 				t.AcceptNew = on
 			} else if on {
 				if *kind != TLS {
-					return bad("a WebSocket without TLS does not exist here")
+					return bad("only shamir+tcp is possible without TLS")
 				}
 				*kind = Plain
 			}

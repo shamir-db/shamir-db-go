@@ -122,6 +122,31 @@ backup, err := client.WaitBackup(ctx, "app", started.Payload.ID)
 | `migrate` | what applies them at the start of a program, and compares a database with them |
 | `receipt` | the answers of administrative operations as Go types |
 | `value` | record ids, exact decimals and other values that Go has no type for |
+| `quic` | the way to a server over QUIC, a module of its own |
+
+The address says how the server is reached:
+
+| Address | Way |
+|---|---|
+| `shamir+tcp://db.example.com:7331` | TCP with TLS 1.3 |
+| `shamir+ws://db.example.com:7332` | WebSocket with TLS 1.3 |
+| `shamir+quic://db.example.com:7331` | QUIC, over a port of UDP; needs `quic.Transport()` |
+| `shamir+tcp://127.0.0.1:7334?plain=1` | TCP without TLS, on loopback only |
+| `/run/shamir.sock`, `\\.\pipe\shamir` | a Unix socket, or a named pipe on Windows |
+
+QUIC is the module `github.com/shamir-db/shamir-db-go/quic`: a program without it downloads and
+builds no QUIC library.
+
+```go
+client, err := shamir.Open(ctx, "shamir+quic://db.example.com:7331",
+	shamir.Password("alice", password), shamir.WithPinFile("pins.json"), quic.Transport())
+```
+
+There is no way back to TCP by itself when UDP is blocked on the way. On Linux the library
+writes one line to the log of the program when the system gives a UDP socket less memory than it
+would like: raise `net.core.rmem_max` and `net.core.wmem_max`, or set
+`QUIC_GO_DISABLE_RECEIVE_BUFFER_WARNING=true`. The module can be used from outside of this
+repository once the main module has a release.
 
 The first login needs the pin of the server, SHA-256 of its public key: ask its
 administrator, and give it with `shamir.WithPin` beside `WithPinFile`: the file keeps it once

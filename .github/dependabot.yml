@@ -4,7 +4,17 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+  # In one pull request: the module quic is built with the libraries of the main one, so
+  # neither go.mod is right without the other.
   - package-ecosystem: "gomod"
-    directory: "/"
+    directories:
+      - "/"
+      - "/quic"
     schedule:
       interval: "weekly"
+    # In quic/go.mod the libraries of the main module are indirect.
+    allow:
+      - dependency-type: "all"
+    groups:
+      go:
+        patterns: ["*"]

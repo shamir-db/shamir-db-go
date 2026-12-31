@@ -25,11 +25,57 @@ All other checks, including tests and `govulncheck`, run in CI only. Do not
 build or test locally. `gofmt -d .` reports formatting differences without
 editing files.
 
+## The module quic
+
+`quic/` is a module of its own with the dependency `github.com/quic-go/quic-go`, so that a
+program which does not use it downloads and builds no QUIC library. The Go commands of one
+module do not reach the other: run `go vet ./...` and `go mod tidy -diff` in both directories. In
+CI the job `quic` has all checks of the main module for it, the job `test` fails when the main
+module depends on `quic-go`, and `live` runs `tests/live` of both. The main module must never
+import `quic`, its tests neither, so the rows of QUIC are in `quic/tests`; they use the server
+within a test (`tests/transport/peer`) with the listener of `quic/tests/listen`, and the harness
+of the live tests (`tests/live/server`).
+
+The code that others build uses the public API of the main module only: `shamir.WithQUIC`,
+`QUICDialer` and `QUICConn`. Go would let it import `internal/` as well, but then a program with a
+newer main module could fail to build: Go takes the newest version that anybody asks for, and
+nothing promises that its `internal/` is still the same. The tests may import it, but only below
+`quic/tests`: `go mod tidy` of a program reads the tests beside the packages that it imports.
+`quic/tests/module` checks both rules. `QUICConn` gets no further methods; `config` or a new option
+has to do.
+
+The two are released one after the other. First the main module gets its tag `vX.Y.Z`. When
+`quic` needs something of it, `quic/go.mod` names that version, and then `quic` gets a tag
+of its own, `quic/vX.Y.Z`, with numbers that have nothing to do with the others. Until the main
+module has its first release the version in `quic/go.mod` does not exist, and only the `replace`
+there makes the module work, which holds in this repository and nowhere else: a program can not
+use the module yet without a `replace` of its own. The `replace` stays afterwards, so that both
+are always tested together. Before a tag `quic/vX.Y.Z` run the workflow `quic without replace` by
+hand: it builds and tests the module with the version that `quic/go.mod` names, as a program gets
+it. GitHub offers the workflow once it is on `master`.
+
+Both modules have to agree on the libraries of the main one, which are indirect in `quic/go.mod`.
+Dependabot has one group for both directories. When a pull request of it changes only one of them,
+or somebody changes a library by hand, run `go mod tidy` in `quic` too and commit the result.
+
+`quic/internal/native/tail.go` leans on the order in which the library writes its log and ends
+its streams, because the library throws away at a close what nobody has read. That is tested with
+v0.67.0; name the version there and in `quic/doc.go` when it changes. `TestNothingIsLostAtAClose`
+watches over the order: look at it first when a new version of `quic-go` fails. The bounds in `limits.go` are those of `crates/net/shamir-transport-quic` and
+`TRANSPORT_QUIC.md` of the server.
+
 ## Tests against a server
 
-`tests/live` runs against a real `shamir-server`. `SHAMIR_SERVER_BIN` names the
-program; the tests start it with a configuration and a data directory of their
-own. Without the variable they are skipped, which `go test -v` says.
+`tests/live` and `quic/tests/live` run against a real `shamir-server`, which package
+`tests/live/server` starts for both. `SHAMIR_SERVER_BIN` names the program; it gets a
+configuration and a data directory of its own. Without the variable the tests are
+skipped, which `go test -v` says.
+
+One test does nothing on Windows and passes, which CI does not notice:
+`TestReplyOfAServerThatStops` in `quic/tests/live` has to stop the server in
+order, and it hears only Ctrl+C there, which goes to every program of a console.
+Branch `g7-guide` has found a way, a console for the server alone
+(`internal/transport/livetest`). Once both are merged the test has to use it.
 
 The CI job `live` builds the server on Linux and Windows from the commit that
 `testdata/contract/manifest.json` records, keeps the program by that commit, and

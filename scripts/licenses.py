@@ -4,6 +4,9 @@
 The report is produced by the pinned ``go-licenses`` CLI. This checker is
 standard-library-only and intentionally keeps its allow-list in sync with the
 ``[licenses].allow`` entries in the parent repository's ``deny.toml``.
+
+It checks the module of the working directory. The repository has two of them,
+and the one below ``quic`` depends on the one at the top.
 """
 
 from __future__ import annotations
@@ -37,6 +40,15 @@ ALLOWED = frozenset(
 )
 
 
+# Modules of this repository are no dependencies, and all have its two licenses.
+REPOSITORY = "github.com/shamir-db/shamir-db-go"
+
+
+def is_own(module: str) -> bool:
+    """Whether a module belongs to this repository."""
+    return module == REPOSITORY or module.startswith(REPOSITORY + "/")
+
+
 def check_report(
     text: str,
     main_module: str | None = None,
@@ -51,7 +63,8 @@ def check_report(
     rows in the main module are excluded from the dependency policy check. When
     the module graph is supplied, each report package is assigned to its longest
     path-boundary module match and every external module must be represented, or
-    every required module when that list is supplied.
+    every required module when that list is supplied. Other modules of this
+    repository are treated like the main one.
     """
     violations = []
     external_rows = 0
@@ -84,7 +97,7 @@ def check_report(
                         f"{package}: does not match a module from go list -m all"
                     )
                     continue
-                if module == main_module:
+                if module == main_module or is_own(module):
                     continue
                 matched_modules.add(module)
             elif main_module and (
@@ -105,6 +118,8 @@ def check_report(
     if external_modules is not None:
         required = external_modules if required_modules is None else required_modules
         for module in sorted(set(required) - matched_modules):
+            if is_own(module):
+                continue
             violations.append(
                 f"{module}: no matching package row in go-licenses report"
             )

@@ -82,6 +82,12 @@
 // the address or by WithPin, and WithPinFile beside it keeps it for the next start; or
 // TrustNewServer takes that of the first connection and saves it in the file.
 //
+// # Ways to a server
+//
+// The address chooses TCP with TLS, WebSocket, a local socket, or TCP without TLS on loopback,
+// see Open. QUIC is the module github.com/shamir-db/shamir-db-go/quic, whose option
+// quic.Transport() makes addresses of the form shamir+quic:// work.
+//
 // # Field names
 //
 // The server stores numbers in the place of field names, which each repository gives itself.

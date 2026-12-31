@@ -11,6 +11,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/session/crypto"
 	"github.com/shamir-db/shamir-db-go/internal/session/identity"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
+	"github.com/shamir-db/shamir-db-go/internal/transport/channel"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/internal/transport/pinfile"
 )
@@ -201,6 +202,7 @@ type options struct {
 	acceptRotation bool
 	roots          *x509.CertPool
 	serverName     string
+	quic           channel.QUICDialer
 	err            error
 }
 

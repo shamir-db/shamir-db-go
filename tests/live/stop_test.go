@@ -1,9 +1,9 @@
+// Package live_test runs the client against a real shamir-server, see package server.
 package live_test
 
 import (
 	"context"
 	"os"
-	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -12,12 +12,27 @@ import (
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
+	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
+const (
+	superuser     = server.Superuser
+	adminPassword = server.Password
+	patience      = server.Patience
+)
+
+func TestMain(m *testing.M) { os.Exit(server.Main(m)) }
+
+// theServer is the one of all tests.
+func theServer(t *testing.T) *server.Server {
+	t.Helper()
+	return server.Shared(t)
+}
+
 // wayToStop ends a server.
 type wayToStop struct {
-	stop func(own *server) error
+	stop func(own *server.Server) error
 	// inOrder: the server has time to write down how far its journals are complete.
 	inOrder bool
 }
@@ -25,44 +40,20 @@ type wayToStop struct {
 func overWaysToStop(t *testing.T, test func(t *testing.T, way wayToStop)) {
 	theServer(t)
 	ways := map[string]wayToStop{
-		"killed": {stop: func(own *server) error { return own.command.Process.Kill() }},
+		"killed": {stop: (*server.Server).Kill},
 	}
-	if runtime.GOOS != "windows" {
-		// On Windows the server hears only Ctrl+C, which would go to every program of this
-		// console, the tests too.
-		ways["in order"] = wayToStop{stop: func(own *server) error { return own.command.Process.Signal(os.Interrupt) }, inOrder: true}
+	if server.CanInterrupt {
+		ways["in order"] = wayToStop{stop: (*server.Server).Interrupt, inOrder: true}
 	}
 	for name, way := range ways {
 		t.Run(name, func(t *testing.T) { test(t, way) })
 	}
 }
 
-// startOwn starts a server for this test alone.
-func startOwn(t *testing.T) *server {
-	t.Helper()
-	own, err := start(os.Getenv(programVariable))
-	if err != nil {
-		t.Fatal(err)
-	}
-	showLog(t, own)
-	t.Cleanup(own.stop)
-	return own
-}
-
-// showLog shows the end of the present log when the test fails.
-func showLog(t *testing.T, own *server) {
-	log := own.log
-	t.Cleanup(func() {
-		if t.Failed() {
-			t.Logf("the log of a server of this test:\n%s", log.tail())
-		}
-	})
-}
-
 // openOwn opens a client of a server that may not be there any more when the client closes.
-func openOwn(t *testing.T, own *server, transport string) *shamir.Client {
+func openOwn(t *testing.T, own *server.Server, transport string) *shamir.Client {
 	t.Helper()
-	client, err := shamir.Open(patient(t), own.endpoints[transport].String(), shamir.Password(superuser, adminPassword),
+	client, err := shamir.Open(patient(t), own.Endpoints[transport].String(), shamir.Password(superuser, adminPassword),
 		shamir.WithPins(&pinMemory{}), shamir.TrustNewServer())
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +75,7 @@ func endOf(t *testing.T, s *shamir.Subscription) (last error) {
 func TestServerThatStops(t *testing.T) { overWaysToStop(t, stopWhileOpen) }
 
 func stopWhileOpen(t *testing.T, way wayToStop) {
-	own := startOwn(t)
+	own := server.Own(t)
 	client := openOwn(t, own, "tls")
 	db := newDatabase(t, client, "users")
 	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada"}, map[string]any{"name": "Bo"}))
@@ -113,7 +104,7 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 	wantRefusal(t, "the subscription", endOf(t, users), shamir.ErrConnection, shamir.NotApplied)
 	_, err = tx.Commit(patient(t))
 	wantRefusal(t, "the transaction", err, shamir.ErrTransactionNotFound, shamir.NotApplied)
-	peer.Soon(t, "the end of the server", own.exited)
+	peer.Soon(t, "the end of the server", own.Exited)
 	// The client tries to connect as long as the context lets it.
 	soon, cancel := context.WithTimeout(patient(t), time.Second)
 	defer cancel()
@@ -135,7 +126,7 @@ func stopWhileOpen(t *testing.T, way wayToStop) {
 func TestServerThatStartsAgain(t *testing.T) { overWaysToStop(t, goOnAfterRestart) }
 
 func goOnAfterRestart(t *testing.T, way wayToStop) {
-	own := startOwn(t)
+	own := server.Own(t)
 	// The ports of the other listeners are new each time.
 	client := openOwn(t, own, "local")
 	db := newDatabase(t, client, "users")
@@ -169,12 +160,12 @@ func goOnAfterRestart(t *testing.T, way wayToStop) {
 	if err := way.stop(own); err != nil {
 		t.Fatal(err)
 	}
-	peer.Soon(t, "the end of the server", own.exited)
+	peer.Soon(t, "the end of the server", own.Exited)
 	wantRefusal(t, "the subscription", endOf(t, users), shamir.ErrConnection, shamir.NotApplied)
-	if err := own.run(); err != nil {
+	if err := own.Run(); err != nil {
 		t.Fatal(err)
 	}
-	showLog(t, own)
+	own.ShowLog(t)
 
 	insert("Kim")
 	want("the same journal", journalOf(t, journal, 1), "put Kim <nil>")

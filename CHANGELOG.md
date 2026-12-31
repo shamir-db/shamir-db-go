@@ -67,7 +67,12 @@
   `WaitExport`, `WaitIndex`, `WaitIndexChange`, `WaitReplica` and `WaitVisible`, and
   `shamir.Wait` for a question of the program. `WaitEvery` sets the pause, a second by default.
 - The codes `ErrInvalidPassword`, `ErrJobFailed` and `ErrResyncRequired`.
-
+- QUIC, for addresses of the form `shamir+quic://db.example.com:7331`, with the option
+  `quic.Transport()` of the new module `github.com/shamir-db/shamir-db-go/quic`. It is a module
+  of its own, so that `github.com/quic-go/quic-go` comes only to those who use it.
+  `shamir.WithQUIC` is what it registers its connections with: the client makes the TLS
+  configuration, takes the value that binds the login out of the TLS state itself, and refuses a
+  connection that asks less of the server.
 
 ### Fixed
 - After `admin.LogoutRequest`, `LogoutEverywhereRequest` or a `KickAllSessionsRequest` for the

@@ -17,6 +17,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
+	"github.com/shamir-db/shamir-db-go/tests/live/server"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -31,7 +32,7 @@ const (
 // overEveryTransport runs test for each listener of the server.
 func overEveryTransport(t *testing.T, test func(t *testing.T, c link.Config)) {
 	s := theServer(t)
-	for name, endpoint := range s.endpoints {
+	for name, endpoint := range s.Endpoints {
 		t.Run(name, func(t *testing.T) { test(t, trusting(endpoint)) })
 	}
 }
@@ -320,8 +321,8 @@ func TestLargeRequest(t *testing.T) {
 func TestReconnectAfterACut(t *testing.T) {
 	overEveryTransport(t, func(t *testing.T, c link.Config) {
 		endAll(t, c)
-		relay := newRelay(t, c.Endpoint)
-		k, err := keeper.New(keeper.Config{Link: trusting(relay.endpoint), Credentials: withPassword(adminPassword)})
+		relay := server.NewRelay(t, c.Endpoint)
+		k, err := keeper.New(keeper.Config{Link: trusting(relay.Endpoint), Credentials: withPassword(adminPassword)})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -331,7 +332,7 @@ func TestReconnectAfterACut(t *testing.T) {
 			t.Fatal(err)
 		}
 		mustPing(t, l)
-		relay.cut()
+		relay.Cut()
 		peer.Soon(t, "the end of the connection", l.Over())
 		next, err := k.Link(patient(t))
 		if err != nil {
