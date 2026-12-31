@@ -612,6 +612,58 @@ func TestTransactCallbackOutcomes(t *testing.T) {
 	}
 }
 
+// FetchTx decodes the result of an operation in the transaction it is given.
+func TestFetchTx(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	type user struct {
+		Name string `shamir:"name"`
+	}
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		got, err := shamir.FetchTx[user](ctx, tx, users("name"))
+		if err == nil && got.Name != "Ada" {
+			t.Errorf("got %+v", got)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "commit 1")
+}
+
+func TestFetchTxWithoutARecordInATransaction(t *testing.T) {
+	d := newDatabase("name")
+	l := playTransactions(d)
+	l.batch = func(*asked) (any, error) {
+		return m(replyInTx, m(0, m(0, 1, 1, m(0, m(1, []any{})), 2, []any{[]any{uint64(0)}}, 4, 5))), nil
+	}
+	client, _ := start(t, d)
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := shamir.FetchTx[struct {
+			Name string `shamir:"name"`
+		}](ctx, tx, users("name"))
+		return err
+	})
+	wantError(t, "a transaction fetch with no record", err, shamir.ErrNotFound, shamir.NotApplied)
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "rollback 1")
+}
+
+func TestFetchTxWithAMisfitInATransaction(t *testing.T) {
+	d := newDatabase("name")
+	playTransactions(d)
+	client, _ := start(t, d)
+	_, err := client.Transact(patient(t), "app", func(ctx context.Context, tx *shamir.Tx) error {
+		_, err := shamir.FetchTx[struct {
+			Name int `shamir:"name"`
+		}](ctx, tx, users("name"))
+		return err
+	})
+	wantError(t, "a transaction fetch with a misfit", err, shamir.ErrDecode, shamir.NotApplied)
+	wantSeen(t, d, "begin 1", "read main", "batch in 1", "rollback 1")
+}
+
 // A request about a transaction is refused, or the server fails over it, and mostly nobody waits
 // for that any more. What it proves decides how the next transaction begins, and there is a next
 // one in any case.
