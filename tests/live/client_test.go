@@ -19,6 +19,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/query"
 	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
@@ -56,9 +57,14 @@ func (m *pinMemory) Save(_ context.Context, server string, previous *shamir.Pin,
 // openClient opens the public client over one of the listeners. The test closes it.
 func openClient(t *testing.T, transport, account, password string) *shamir.Client {
 	t.Helper()
-	endpoint := theServer(t).Endpoints()[transport]
+	return openClientOf(t, theServer(t), &knownServers, transport, account, password)
+}
+
+func openClientOf(t *testing.T, server *livetest.Server, known *pinMemory, transport, account, password string) *shamir.Client {
+	t.Helper()
+	endpoint := server.Endpoints()[transport]
 	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
-		shamir.WithPins(&knownServers), shamir.TrustNewServer())
+		shamir.WithPins(known), shamir.TrustNewServer())
 	if err != nil {
 		t.Fatalf("%s opens over %v: %v", account, endpoint, err)
 	}
