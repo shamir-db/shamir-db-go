@@ -4,6 +4,7 @@
 package live_test
 
 import (
+	"fmt"
 	"io"
 	"net"
 	"runtime"
@@ -13,8 +14,13 @@ import (
 	"testing"
 	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
+	"github.com/shamir-db/shamir-db-go/admin"
+	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
+	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
 
@@ -250,5 +256,214 @@ func wantNoClientGoroutines(t testing.TB, baseline map[string]int) {
 			return
 		case <-ticker.C:
 		}
+	}
+}
+
+const replicationPassword = "replication test password"
+
+func replicationClient(t *testing.T, owner *shamir.Client, name string) *shamir.Client {
+	t.Helper()
+	if _, err := owner.Do(patient(t), admin.CreateScramUserRequest(name, replicationPassword).Confirm()); err != nil {
+		t.Fatalf("create replicator %q: %v", name, err)
+	}
+	if _, err := owner.Do(patient(t), admin.GrantReplicatorRequest(name).Confirm()); err != nil {
+		t.Fatalf("grant replicator %q: %v", name, err)
+	}
+	return openClient(t, "tls", name, replicationPassword)
+}
+
+func allowReplicationRead(t *testing.T, owner *shamir.Client, db string, tables ...string) {
+	t.Helper()
+	for _, resource := range []admin.Resource{admin.Database(db), admin.Repo(db, "main")} {
+		mustRun(t, owner, db, admin.Chmod(resource, 0o777).Confirm())
+	}
+	for _, table := range tables {
+		mustRun(t, owner, db, admin.Chmod(admin.Table(db, "main", table), 0o777).Confirm())
+	}
+}
+
+// A replicator can discover a repository and pull its journal from one server.
+func TestReplicationHelloAndPullAsReplicator(t *testing.T) {
+	owner := openAdmin(t)
+	db := newDatabase(t, owner, "items")
+	mustRun(t, owner, db, query.Insert("items", map[string]any{"name": "first"}))
+	allowReplicationRead(t, owner, db, "items")
+	replicator := replicationClient(t, owner, db+"_replicator")
+
+	helloReply, err := replicator.Do(patient(t), admin.ReplHelloRequest("go-live-node", "identity_fence"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hello, err := shamir.Decode[receipt.ReplHello](helloReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hello.Variant != "hello" {
+		t.Fatalf("hello variant is %q", hello.Variant)
+	}
+	found := false
+	for _, repo := range hello.Repos {
+		if repo.Database == db && repo.Repo == "main" {
+			found = true
+			if repo.CurrentVersion == 0 {
+				t.Errorf("the advertised repository has no committed version: %+v", repo)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("hello does not advertise %s/main: %+v", db, hello.Repos)
+	}
+
+	pullReply, err := replicator.Do(patient(t), admin.ReplPullRequest(
+		db, "main", 0, 100,
+		admin.WaitForChanges(patience), admin.Capabilities("identity_fence"),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pull, err := shamir.Decode[receipt.ReplPull](pullReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pull.Variant != "pull" || pull.CurrentVersion == 0 || len(pull.Events) == 0 || pull.GapAt != nil {
+		t.Errorf("pull is %+v; want events, a positive version, and no gap", pull)
+	}
+}
+
+func replicationServerConfig(base livetest.Config, user, password string) livetest.Config {
+	text := base.Text
+	base.Text = func(dir, local string) string {
+		return text(dir, local) + fmt.Sprintf(`
+replication: {
+    replicator_user: %q
+    replicator_password: %q
+    server_name: localhost
+}
+`, user, password)
+	}
+	return base
+}
+
+// A publication on the shared server backs a subscription on an owned server.
+func TestPublicationProfileAndPausedSubscriptionLifecycle(t *testing.T) {
+	upstream := openAdmin(t)
+	sourceDB := newDatabase(t, upstream, "items")
+	publication, profile := sourceDB+"_publication", sourceDB+"_profile"
+	mustRun(t, upstream, sourceDB, admin.CreatePublication(publication, admin.WholeRepo(sourceDB, "main")))
+	allowReplicationRead(t, upstream, sourceDB, "items")
+	replicatorName := sourceDB + "_replicator"
+	replicationClient(t, upstream, replicatorName)
+
+	follower := livetest.Own(t, replicationServerConfig(livetest.Standard, replicatorName, replicationPassword))
+	client := openClientOf(t, follower, new(pinMemory), "tls", superuser, adminPassword)
+	if _, err := client.Run(patient(t), "default", ddl.CreateDatabase(sourceDB)); err != nil {
+		t.Fatal(err)
+	}
+	newRepo(t, client, sourceDB, "main", "items")
+	db, subscription := sourceDB, sourceDB+"_subscription"
+	publications := fetch[receipt.Publications](t, upstream, sourceDB, admin.ListPublications())
+	foundPublication := false
+	for _, item := range publications.Publications {
+		if item.Name == publication {
+			foundPublication = len(item.Scopes) == 1 && item.Scopes[0].Database == sourceDB && item.Scopes[0].Repo == "main"
+		}
+	}
+	if !foundPublication {
+		t.Fatalf("publication %q is missing or has the wrong scope: %+v", publication, publications.Publications)
+	}
+	mustRun(t, client, db, admin.CreateReplicationProfile(profile, admin.StreamOf(admin.WholeRepo(db, "main"))))
+	mustRun(t, client, db, admin.CreateSubscription(subscription, admin.Subscription{
+		Upstream: "tls://" + theServer(t).Endpoints()["tls"].DialAddress(), Publication: publication, Profile: profile,
+	}))
+
+	listed := fetch[receipt.Subscriptions](t, client, db, admin.ListSubscriptions())
+	foundSubscription := false
+	for _, item := range listed.Subscriptions {
+		if item.Name == subscription {
+			foundSubscription = true
+			if item.Publication != publication || item.Profile != profile || item.State != "active" {
+				t.Errorf("subscription is %+v; want its publication, profile, and active state", item)
+			}
+		}
+	}
+	if !foundSubscription {
+		t.Fatalf("subscription %q is not listed: %+v", subscription, listed.Subscriptions)
+	}
+
+	written := mustRun(t, upstream, sourceDB, query.Insert("items", map[string]any{"name": "from-upstream"}))
+	if written.Transaction == nil || written.Transaction.CommitVersion == 0 {
+		t.Fatalf("upstream insert has no committed version: %+v", written.Transaction)
+	}
+	if _, err := client.WaitReplica(patient(t), db, "main", written.Transaction.CommitVersion, often); err != nil {
+		t.Fatalf("wait for replicated version %d: %v", written.Transaction.CommitVersion, err)
+	}
+	rows := mustRun(t, client, db, query.From("items"))
+	if len(rows.Rows) != 1 || rows.Rows[0].Fields["name"] != "from-upstream" {
+		t.Fatalf("follower rows are %+v; want the upstream row", rows.Rows)
+	}
+
+	mustRun(t, client, db, admin.PauseSubscription(subscription))
+	listed = fetch[receipt.Subscriptions](t, client, db, admin.ListSubscriptions())
+	foundSubscription = false
+	for _, item := range listed.Subscriptions {
+		if item.Name == subscription {
+			foundSubscription = true
+			if item.State != "paused" {
+				t.Errorf("paused subscription is %+v", item)
+			}
+		}
+	}
+	if !foundSubscription {
+		t.Errorf("paused subscription %q is missing from %+v", subscription, listed.Subscriptions)
+	}
+	mustRun(t, client, db, admin.DropSubscription(subscription).Confirm())
+	mustRun(t, client, db, admin.DropReplicationProfile(profile).Confirm())
+	mustRun(t, upstream, sourceDB, admin.DropPublication(publication).Confirm())
+	listed = fetch[receipt.Subscriptions](t, client, db, admin.ListSubscriptions())
+	for _, item := range listed.Subscriptions {
+		if item.Name == subscription {
+			t.Errorf("dropped subscription remains listed: %+v", item)
+		}
+	}
+	publications = fetch[receipt.Publications](t, upstream, sourceDB, admin.ListPublications())
+	for _, item := range publications.Publications {
+		if item.Name == publication {
+			t.Errorf("dropped publication remains listed: %+v", item)
+		}
+	}
+}
+
+// A follower's first pull creates a hold that an administrator can list and cancel.
+func TestJournalHoldIsListedAndCancelled(t *testing.T) {
+	owner := openAdmin(t)
+	db := newDatabase(t, owner, "items")
+	mustRun(t, owner, db, query.Insert("items", map[string]any{"name": "first"}))
+	allowReplicationRead(t, owner, db, "items")
+	replicator := replicationClient(t, owner, db+"_replicator")
+	const follower = "0123456789abcdef"
+
+	answer, err := replicator.Do(patient(t), admin.ReplPullRequest(
+		db, "main", 0, 100,
+		admin.WaitForChanges(patience), admin.Capabilities("identity_fence", "follower:"+follower+"@go-live-node"),
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shamir.Decode[receipt.ReplPull](answer); err != nil {
+		t.Fatal(err)
+	}
+
+	holds := fetch[receipt.JournalHolds](t, owner, db, admin.ListJournalHolds("main"))
+	if holds.Repo != "main" || len(holds.Holds) != 1 {
+		t.Fatalf("journal holds are %+v", holds)
+	}
+	hold := holds.Holds[0]
+	if hold.ID == "" || hold.Account != db+"_replicator" || hold.FollowerID != follower || hold.NodeID != "go-live-node" {
+		t.Fatalf("journal hold is %+v", hold)
+	}
+	mustRun(t, owner, db, admin.CancelJournalHold("main", hold.ID))
+	holds = fetch[receipt.JournalHolds](t, owner, db, admin.ListJournalHolds("main"))
+	if len(holds.Holds) != 0 {
+		t.Errorf("holds after cancellation are %+v", holds.Holds)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/named/form"
 	"github.com/shamir-db/shamir-db-go/internal/named/tree"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -59,6 +60,297 @@ func Rule(field query.FieldPath, kind FieldType) FieldRule {
 
 // Format shows the type only: a rule has values.
 func (r FieldRule) Format(state fmt.State, _ rune) { r.made.Show(state) }
+
+// RuleFromReceipt builds a rule from the constraints that the ddl builder can represent. It
+// refuses when a receipt lacks the path or type, or contains an invalid constraint or default.
+func RuleFromReceipt(read receipt.Rule) (FieldRule, error) {
+	if len(read.Path) == 0 || read.Type == "" {
+		return FieldRule{}, fmt.Errorf("receipt rule lacks path or type")
+	}
+	if !read.HasDefault && read.Default != nil {
+		return FieldRule{}, fmt.Errorf("receipt rule has a default value but does not mark it present")
+	}
+
+	kind := FieldType(read.Type)
+	switch kind {
+	case String, Int, Float, Bool, Bytes, List, Map, Null, Any:
+	default:
+		return FieldRule{}, fmt.Errorf("receipt rule type %q is not supported by ddl", read.Type)
+	}
+	rule := Rule(query.Path(read.Path...), kind)
+	if read.Required != nil {
+		rule = rule.set("required", *read.Required)
+	}
+	if read.Nullable != nil {
+		rule = rule.set("nullable", *read.Nullable)
+	}
+	if read.Unsigned != nil {
+		rule = rule.set("unsigned", *read.Unsigned)
+	}
+	var err error
+	if read.Min != nil {
+		rule, err = receiptBound(rule, "min", read.Min)
+		if err != nil {
+			return FieldRule{}, err
+		}
+	}
+	if read.Max != nil {
+		rule, err = receiptBound(rule, "max", read.Max)
+		if err != nil {
+			return FieldRule{}, err
+		}
+	}
+	if read.Length != nil {
+		rule = rule.set("len", *read.Length)
+	}
+	if read.MaxLength != nil {
+		rule = rule.set("max_len", *read.MaxLength)
+	}
+	if read.MinLength != nil {
+		rule = rule.set("min_len", *read.MinLength)
+	}
+	if read.OneOf != nil {
+		rule = rule.OneOf(read.OneOf...)
+	}
+	if read.HasDefault {
+		defaultValue, err := receiptDefault(read.Default)
+		if err != nil {
+			return FieldRule{}, fmt.Errorf("receipt rule default: %w", err)
+		}
+		rule = rule.Default(defaultValue)
+	}
+	if read.ArrayOf != "" {
+		rule = rule.ArrayOf(FieldType(read.ArrayOf))
+	}
+	if read.Scalar != "" {
+		rule = rule.Scalar(read.Scalar)
+	}
+	if read.Format != "" {
+		rule = rule.TextFormat(TextFormat(read.Format))
+	}
+	if read.Compare != nil {
+		rule = rule.Compare(Comparison(read.Compare.Op), query.Path(read.Compare.Other...))
+	}
+	if read.ForeignKey != nil {
+		options := []ReferenceOption{}
+		if read.ForeignKey.OnDelete != "" {
+			options = append(options, OnDelete(ReferenceAction(read.ForeignKey.OnDelete)))
+		}
+		if read.ForeignKey.OnUpdate != "" {
+			options = append(options, OnUpdate(ReferenceAction(read.ForeignKey.OnUpdate)))
+		}
+		rule = rule.ForeignKey(read.ForeignKey.Table, query.Field(read.ForeignKey.Field), options...)
+	}
+	if read.Unique != nil {
+		rule = rule.set("unique", *read.Unique)
+	}
+	if read.AutoNow {
+		rule = rule.AutoNow()
+	}
+	if read.AutoNowAdd {
+		rule = rule.AutoNowAdd()
+	}
+	if part := rule.part(); part.Err != nil {
+		return FieldRule{}, fmt.Errorf("receipt rule: %w", part.Err)
+	}
+	return rule, nil
+}
+
+func receiptBound(rule FieldRule, bound string, value any) (FieldRule, error) {
+	switch value := value.(type) {
+	case int64:
+		if bound == "min" {
+			return rule.Min(value), nil
+		}
+		return rule.Max(value), nil
+	case float64:
+		if bound == "min" {
+			return rule.MinFloat(value), nil
+		}
+		return rule.MaxFloat(value), nil
+	default:
+		return FieldRule{}, fmt.Errorf("receipt rule %s is not an int64 or float64", bound)
+	}
+}
+
+// Receipt defaults are converted with the same limits as request values. Functions go through
+// query.Fn and constants through FieldRule.Default, so their shape and meaning stay in one place.
+const receiptDefaultMaxDepth = 256
+
+type receiptDefaultWalk struct {
+	values int
+}
+
+func receiptDefault(given any) (any, error) {
+	walk := receiptDefaultWalk{}
+	return walk.value(given, 0)
+}
+
+func (walk *receiptDefaultWalk) value(given any, depth int) (any, error) {
+	return walk.valueCounted(given, depth, false)
+}
+
+func (walk *receiptDefaultWalk) valueCounted(given any, depth int, counted bool) (any, error) {
+	if depth > receiptDefaultMaxDepth {
+		return nil, fmt.Errorf("default is nested deeper than %d levels", receiptDefaultMaxDepth)
+	}
+	if !counted {
+		if err := walk.count(1); err != nil {
+			return nil, err
+		}
+	}
+	switch node := given.(type) {
+	case []any:
+		return walk.list(node, depth)
+	case value.List:
+		return walk.list([]any(node), depth)
+	case []map[string]any:
+		return nil, fmt.Errorf("a default is a constant that is no map, or a function of constants: the server works out nothing else")
+	case value.Object:
+		if err := walk.count(len(node)); err != nil {
+			return nil, err
+		}
+		return walk.object(node, depth)
+	case map[string]any:
+		if _, hasFunction := node["$fn"]; !hasFunction {
+			return nil, fmt.Errorf("a default is a constant that is no map, or a function of constants: the server works out nothing else")
+		}
+		if err := walk.count(len(node)); err != nil {
+			return nil, err
+		}
+		return walk.object(form.SortedMembers(node), depth)
+	default:
+		return given, nil
+	}
+}
+
+func (walk *receiptDefaultWalk) object(node value.Object, depth int) (any, error) {
+	function, hasFunction := receiptFunctionMember(node)
+	if !hasFunction {
+		return nil, fmt.Errorf("a default is a constant that is no map, or a function of constants: the server works out nothing else")
+	}
+	if len(node) != 1 {
+		return nil, fmt.Errorf("function expression is malformed")
+	}
+	if err := walk.count(1); err != nil {
+		return nil, err
+	}
+	return walk.function(function, depth+1)
+}
+
+func (walk *receiptDefaultWalk) list(node []any, depth int) (any, error) {
+	if err := walk.count(len(node)); err != nil {
+		return nil, err
+	}
+	items := make([]any, len(node))
+	for i, item := range node {
+		converted, err := walk.valueCounted(item, depth+1, true)
+		if err != nil {
+			return nil, fmt.Errorf("item %d: %w", i, err)
+		}
+		items[i] = converted
+	}
+	return items, nil
+}
+
+func (walk *receiptDefaultWalk) function(raw any, depth int) (any, error) {
+	if depth > receiptDefaultMaxDepth {
+		return nil, fmt.Errorf("default is nested deeper than %d levels", receiptDefaultMaxDepth)
+	}
+	name, isName := raw.(string)
+	if isName {
+		if err := walk.count(1); err != nil {
+			return nil, err
+		}
+		return query.Fn(name), nil
+	}
+	var members value.Object
+	switch call := raw.(type) {
+	case value.Object:
+		if err := walk.count(len(call)); err != nil {
+			return nil, err
+		}
+		members = call
+	case map[string]any:
+		if err := walk.count(len(call)); err != nil {
+			return nil, err
+		}
+		members = form.SortedMembers(call)
+	default:
+		return nil, fmt.Errorf("function expression payload is malformed")
+	}
+	var functionName string
+	var validName bool
+	var args []any
+	hasName, hasArgs := false, false
+	for _, member := range members {
+		switch member.Name {
+		case "name":
+			if hasName {
+				return nil, fmt.Errorf("function expression has duplicate name")
+			}
+			hasName = true
+			if err := walk.count(1); err != nil {
+				return nil, err
+			}
+			functionName, validName = member.Value.(string)
+			if !validName || functionName == "" {
+				return nil, fmt.Errorf("function expression has no name")
+			}
+		case "args":
+			if hasArgs {
+				return nil, fmt.Errorf("function expression has duplicate arguments")
+			}
+			hasArgs = true
+			var rawArgs []any
+			switch list := member.Value.(type) {
+			case []any:
+				rawArgs = list
+			case value.List:
+				rawArgs = []any(list)
+			default:
+				return nil, fmt.Errorf("function arguments are not a list")
+			}
+			if err := walk.count(1); err != nil {
+				return nil, err
+			}
+			if err := walk.count(len(rawArgs)); err != nil {
+				return nil, err
+			}
+			args = make([]any, len(rawArgs))
+			for i, argument := range rawArgs {
+				converted, err := walk.valueCounted(argument, depth+1, true)
+				if err != nil {
+					return nil, fmt.Errorf("argument %d: %w", i, err)
+				}
+				args[i] = converted
+			}
+		default:
+			return nil, fmt.Errorf("function expression has unknown member %q", member.Name)
+		}
+	}
+	if !hasName {
+		return nil, fmt.Errorf("function expression has no name")
+	}
+	return query.Fn(functionName, args...), nil
+}
+
+func (walk *receiptDefaultWalk) count(values int) error {
+	if values > tree.MaxValues-walk.values {
+		return fmt.Errorf("default has more than %d values", tree.MaxValues)
+	}
+	walk.values += values
+	return nil
+}
+
+func receiptFunctionMember(members value.Object) (any, bool) {
+	for _, member := range members {
+		if member.Name == "$fn" {
+			return member.Value, true
+		}
+	}
+	return nil, false
+}
 
 func (r FieldRule) set(name string, tree any) FieldRule {
 	r.made = r.made.Set(name, tree)

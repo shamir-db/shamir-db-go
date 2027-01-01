@@ -648,6 +648,59 @@ func TestARefusalWithoutAReason(t *testing.T) {
 	}
 }
 
+// Reading a schema, changing one rule, setting the complete schema, and reading it again.
+func TestSchemaRuleReadChangeSetRead(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "settings")
+	mustRun(t, client, db, ddl.SetTableSchema("settings",
+		ddl.Rule(query.Field("state"), ddl.String).Default("open"),
+		ddl.Rule(query.Field("note"), ddl.String).Nullable(),
+	))
+	before := fetch[receipt.Schema](t, client, db, ddl.GetTableSchema("settings"))
+	if len(before.Rules) != 2 {
+		t.Fatalf("initial schema rules: %+v", before.Rules)
+	}
+	rules := make([]ddl.FieldRule, len(before.Rules))
+	for i, read := range before.Rules {
+		rule, err := ddl.RuleFromReceipt(read)
+		if err != nil {
+			t.Fatalf("convert rule %d: %v", i, err)
+		}
+		if len(read.Path) == 1 && read.Path[0] == "note" {
+			rule = rule.Required()
+		}
+		rules[i] = rule
+	}
+	mustRun(t, client, db, ddl.SetTableSchema("settings", rules...).ExpectedVersion(before.SchemaVersion))
+	after := fetch[receipt.Schema](t, client, db, ddl.GetTableSchema("settings"))
+	if after.SchemaVersion <= before.SchemaVersion || len(after.Rules) != 2 {
+		t.Fatalf("updated schema: before=%+v after=%+v", before, after)
+	}
+	seen := map[string]bool{}
+	for _, read := range after.Rules {
+		if len(read.Path) != 1 {
+			continue
+		}
+		switch read.Path[0] {
+		case "state":
+			seen["state"] = true
+			if !read.HasDefault || read.Default != "open" {
+				t.Errorf("state default was not preserved: %+v", read)
+			}
+		case "note":
+			seen["note"] = true
+			if read.Required == nil || !*read.Required || read.Nullable == nil || !*read.Nullable {
+				t.Errorf("note nullability or required flag was not changed: %+v", read)
+			}
+		}
+	}
+	for _, path := range []string{"state", "note"} {
+		if !seen[path] {
+			t.Errorf("schema path %q was not encountered in %+v", path, after.Rules)
+		}
+	}
+}
+
 func TestLargeReply(t *testing.T) {
 	client := openAdmin(t)
 	db := newDatabase(t, client, "files")

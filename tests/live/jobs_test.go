@@ -3,6 +3,7 @@ package live_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -12,6 +13,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/admin"
 	"github.com/shamir-db/shamir-db-go/ddl"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/migrate"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
@@ -136,6 +138,77 @@ func TestBackupThatIsWaitedFor(t *testing.T) {
 	wantRefusal(t, "a backup before the last one", err, shamir.ErrNotFound, shamir.OutcomeUnknown)
 }
 
+func fillCancelJobWorkload(t *testing.T, client *shamir.Client, db string) {
+	t.Helper()
+	const batches, rows, bodySize = 16, 256, 8192
+	body := strings.Repeat("x", bodySize)
+	for batch := range batches {
+		records := make([]map[string]any, rows)
+		for i := range records {
+			number := batch*rows + i
+			records[i] = map[string]any{"name": fmt.Sprintf("user-%05d", number), "body": body}
+		}
+		mustRun(t, client, db, query.Insert("users", records...))
+	}
+}
+
+func TestCancelBackup(t *testing.T) {
+	own := startOwn(t)
+	client := openOwn(t, own, "tls")
+	db := newDatabase(t, client, "users")
+	fillCancelJobWorkload(t, client, db)
+
+	const attempts = 3
+	for attempt := range attempts {
+		destination := filepath.Join(own.Dir, fmt.Sprintf("cancelled-backup-%d", attempt))
+		started := fetch[receipt.BackupStarted](t, client, db, admin.StartBackup(destination))
+		cancelled := fetch[receipt.BackupCancelled](t, client, db, admin.CancelBackup())
+		backup, err := client.WaitBackup(patient(t), db, started.Payload.ID, often)
+		if backup == nil || backup.ID != started.Payload.ID || backup.Running {
+			t.Fatalf("attempt %d: waited backup is %+v, %v", attempt+1, backup, err)
+		}
+		if cancelled.Payload.Cancelled {
+			var failure *shamir.Error
+			if !backup.CancelRequested || !errors.As(err, &failure) || failure.Code != shamir.ErrJobFailed || failure.Message != "the backup was cancelled" {
+				t.Fatalf("attempt %d: cancellation receipt did not produce terminal cancellation: backup %+v, error %v", attempt+1, backup, err)
+			}
+			return
+		}
+		if err != nil || backup.Stage != "Done" || backup.Directory == "" {
+			t.Fatalf("attempt %d: cancel was not accepted and backup did not finish normally: %+v, %v", attempt+1, backup, err)
+		}
+	}
+	t.Fatalf("backup completed without an accepted cancellation in %d attempts", attempts)
+}
+
+func TestCancelExport(t *testing.T) {
+	own := livetest.Own(t, livetest.Exporting)
+	client := openOwn(t, own, "tls")
+	db := newDatabase(t, client, "users")
+	fillCancelJobWorkload(t, client, db)
+
+	const attempts = 3
+	for attempt := range attempts {
+		started := fetch[receipt.ExportStarted](t, client, db,
+			admin.StartExport(admin.OneTable(db, "main", "users")))
+		cancelled := fetch[receipt.ExportCancelled](t, client, db, admin.CancelExport())
+		export, err := client.WaitExport(patient(t), db, started.ID, often)
+		if export == nil || export.ID != started.ID {
+			t.Fatalf("attempt %d: waited export is %+v, %v", attempt+1, export, err)
+		}
+		if cancelled.Cancelled {
+			if !errors.Is(err, shamir.ErrJobFailed) || export.Phase != "cancelled" {
+				t.Fatalf("attempt %d: cancel receipt did not produce terminal cancellation: %+v, %v", attempt+1, export, err)
+			}
+			return
+		}
+		if err != nil || export.Phase != "done" || export.Artifact == "" {
+			t.Fatalf("attempt %d: cancel was not accepted and export did not finish normally: %+v, %v", attempt+1, export, err)
+		}
+	}
+	t.Fatalf("export completed without an accepted cancellation in %d attempts", attempts)
+}
+
 func TestWaitForAnIndex(t *testing.T) {
 	client := openAdmin(t)
 	db := newDatabase(t, client, "users")
@@ -187,50 +260,57 @@ func TestWaitForAVersion(t *testing.T) {
 // The server writes a line for each request that it refuses. A continuation leads to those that
 // were written since, and a loop follows them.
 func TestLogOfTheServer(t *testing.T) {
-	client := openAdmin(t)
+	own := startOwn(t)
+	client := openOwn(t, own, "tls")
 	db := newDatabase(t, client)
 	refuse := func() {
 		t.Helper()
 		_, err := client.Run(patient(t), db, query.From("nowhere"))
 		wantRefusal(t, "a read of no table", err, shamir.ErrUnknownTable, shamir.NotApplied)
 	}
-	lines := admin.ReadLog().MinLevel(admin.LogWarn).Containing("request refused").Since(time.Now())
+	lines := admin.ReadLog().MinLevel(admin.LogWarn).Containing("unknown_table")
 	refuse()
 	refuse()
-	newest := fetch[receipt.Log](t, client, db, lines.Limit(1))
-	if len(newest.Lines) != 1 || !newest.Truncated || newest.RingID == nil || newest.Continuation == "" || newest.Restarted || newest.Lost != 0 {
-		t.Fatalf("the newest line is %+v", newest)
+	first := fetch[receipt.Log](t, client, db, lines.Limit(1))
+	if len(first.Lines) != 1 || !first.Truncated || first.RingID == nil || first.Continuation == "" || first.Restarted || first.Lost != 0 {
+		t.Fatalf("the initial refusal line page is %+v", first)
 	}
-	last := newest.Lines[0]
+	last := first.Lines[0]
 	if last.Level != "warn" || last.Seq == nil || last.Time == nil || last.Offset != nil || last.Truncated ||
 		!strings.HasPrefix(last.Target, "shamir_server") || !strings.Contains(last.Message, "unknown_table") {
-		t.Fatalf("the newest line is %+v", last)
+		t.Fatalf("the first refusal line is %+v", last)
 	}
-
 	refuse()
 	refuse()
-	next := fetch[receipt.Log](t, client, db, lines.After(newest.Continuation))
-	if len(next.Lines) != 2 || next.Truncated || *next.RingID != *newest.RingID ||
+	next := fetch[receipt.Log](t, client, db, lines.After(first.Continuation))
+	if len(next.Lines) != 2 || next.Truncated || next.RingID == nil || *next.RingID != *first.RingID ||
+		next.Continuation == "" || next.Restarted || next.Lost != 0 ||
+		next.Lines[0].Seq == nil || next.Lines[1].Seq == nil ||
 		*next.Lines[0].Seq <= *last.Seq || *next.Lines[1].Seq <= *next.Lines[0].Seq {
 		t.Errorf("the lines after it are %+v", next)
 	}
 	var numbers []uint64
-	for page, err := range client.FollowLog(db, lines, often).Pages(patient(t)) {
+	for page, err := range client.FollowLog(db, lines.After(first.Continuation), often).Pages(patient(t)) {
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, line := range page.Lines {
+			if line.Seq == nil {
+				t.Fatalf("a ring line has no sequence: %+v", line)
+			}
 			numbers = append(numbers, *line.Seq)
 		}
-		if len(numbers) == 4 {
+		if len(numbers) == 2 {
+			refuse()
 			refuse()
 		}
-		if len(numbers) > 4 {
+		if len(numbers) >= 4 {
 			break
 		}
 	}
-	if len(numbers) != 5 || !slices.IsSorted(numbers) || numbers[1] != *last.Seq {
-		t.Errorf("the lines that were followed are %d, with %d among them", numbers, *last.Seq)
+	if len(numbers) != 4 || !slices.IsSorted(numbers) || numbers[0] != *next.Lines[0].Seq ||
+		numbers[1] != *next.Lines[1].Seq || numbers[2] <= numbers[1] || numbers[0] <= *last.Seq {
+		t.Errorf("the lines that were followed are %v, after %d and page %+v", numbers, *last.Seq, next)
 	}
 
 	_, err := client.Run(patient(t), db, lines.After("page-2"))
@@ -306,5 +386,219 @@ func TestMetricsOfTheServer(t *testing.T) {
 	}
 	if none := fetch[receipt.Metrics](t, client, "default", admin.ServerMetrics().NamePrefix("nothing_")); len(none.Samples) != 0 || none.Total != 0 || none.Truncated {
 		t.Errorf("a name that nobody has gives %+v", none)
+	}
+}
+
+type historyFixture struct {
+	client *shamir.Client
+	db     string
+	first  uint64
+	second uint64
+}
+
+func newHistoryFixture(t *testing.T) historyFixture {
+	t.Helper()
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, ddl.SetRetention("users", ddl.KeepAll()).Confirm())
+	first := mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada", "age": 31}))
+	if first.Transaction == nil || first.Transaction.CommitVersion == 0 || len(first.Rows) != 1 {
+		t.Fatalf("the insert is %+v", first)
+	}
+	second := mustRun(t, client, db, query.Update("users", map[string]any{"age": 32}, query.Field("name").Eq("Ada")))
+	if second.Transaction == nil || second.Transaction.CommitVersion <= first.Transaction.CommitVersion {
+		t.Fatalf("the update is %+v", second)
+	}
+	return historyFixture{client: client, db: db,
+		first: first.Transaction.CommitVersion, second: second.Transaction.CommitVersion}
+}
+
+func TestHistoryAsOfVersion(t *testing.T) {
+	fixture := newHistoryFixture(t)
+	rows := mustRun(t, fixture.client, fixture.db, query.From("users").AsOf(query.AtVersion(fixture.first))).Rows
+	if len(rows) != 1 || rows[0].Fields["name"] != "Ada" || rows[0].Fields["age"] != int64(31) {
+		t.Fatalf("the first-version read is %+v", rows)
+	}
+}
+
+func TestHistoryAsOfTime(t *testing.T) {
+	fixture := newHistoryFixture(t)
+	history := mustRun(t, fixture.client, fixture.db, query.From("users").History())
+	if len(history.Rows) != 2 {
+		t.Fatalf("the history is %+v", history.Rows)
+	}
+	first, firstOK := history.Rows[0].Fields["_ts"].(int64)
+	second, secondOK := history.Rows[1].Fields["_ts"].(int64)
+	if !firstOK || !secondOK || first <= 0 || second < first {
+		t.Fatalf("history timestamps are %v, %v", history.Rows[0].Fields["_ts"], history.Rows[1].Fields["_ts"])
+	}
+	wantFirstAge := int64(31)
+	if second == first {
+		wantFirstAge = 32
+	}
+	atFirst := mustRun(t, fixture.client, fixture.db,
+		query.From("users").AsOf(query.AtTime(time.UnixMilli(first)))).Rows
+	if len(atFirst) != 1 || atFirst[0].Fields["name"] != "Ada" || atFirst[0].Fields["age"] != wantFirstAge {
+		t.Errorf("as-of first history timestamp returns %+v, want age %d", atFirst, wantFirstAge)
+	}
+	atSecond := mustRun(t, fixture.client, fixture.db,
+		query.From("users").AsOf(query.AtTime(time.UnixMilli(second)))).Rows
+	if len(atSecond) != 1 || atSecond[0].Fields["name"] != "Ada" || atSecond[0].Fields["age"] != int64(32) {
+		t.Errorf("as-of second history timestamp returns %+v", atSecond)
+	}
+}
+
+func TestHistoryRowVersions(t *testing.T) {
+	fixture := newHistoryFixture(t)
+	current := mustRun(t, fixture.client, fixture.db, query.From("users").WithVersion())
+	if len(current.Rows) != 1 || current.Rows[0].Fields["name"] != "Ada" || current.Rows[0].Fields["age"] != int64(32) ||
+		len(current.Versions) != 1 || current.Versions[0] != fixture.second {
+		t.Fatalf("the current row version is %+v", current)
+	}
+	history := mustRun(t, fixture.client, fixture.db, query.From("users").History())
+	if len(history.Rows) != 2 {
+		t.Fatalf("the history is %+v", history.Rows)
+	}
+	for i, want := range []struct {
+		version uint64
+		age     int64
+	}{{fixture.first, 31}, {fixture.second, 32}} {
+		row := history.Rows[i]
+		if row.Fields["name"] != "Ada" || row.Fields["_version"] != int64(want.version) || row.Fields["age"] != want.age || row.Fields["_ts"] == nil {
+			t.Errorf("history row %d is %+v; want version %d and age %d", i, row, want.version, want.age)
+		}
+	}
+}
+
+func TestRetentionSetAndRead(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, ddl.SetRetention("users", ddl.Keep(ddl.MaxVersions(5), ddl.MinVersions(1))).Confirm())
+	got := fetch[receipt.Table](t, client, db, ddl.DescribeTable("users"))
+	if got.Retention == nil || got.Retention.MaxCount == nil || *got.Retention.MaxCount != 5 || got.Retention.MinCount == nil || *got.Retention.MinCount != 1 {
+		t.Fatalf("retention is %+v", got.Retention)
+	}
+}
+
+func TestConfirmedHistoryPurge(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, ddl.SetRetention("users", ddl.KeepAll()).Confirm())
+	name := query.Field("name")
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada", "age": 1}))
+	mustRun(t, client, db, query.Update("users", map[string]any{"age": 2}, name.Eq("Ada")))
+	mustRun(t, client, db, query.Update("users", map[string]any{"age": 3}, name.Eq("Ada")))
+	if history := mustRun(t, client, db, query.From("users").History()); len(history.Rows) != 3 {
+		t.Fatalf("before purge history has %d rows", len(history.Rows))
+	}
+	purged := fetch[receipt.Change](t, client, db, ddl.PurgeAllHistory("users").Confirm())
+	if purged.Purged == nil || *purged.Purged < 1 {
+		t.Fatalf("purge receipt is %+v", purged)
+	}
+	if history := mustRun(t, client, db, query.From("users").History()); len(history.Rows) == 0 || len(history.Rows) >= 3 {
+		t.Errorf("after purge history is %+v", history.Rows)
+	}
+	if live := mustRun(t, client, db, query.From("users")); len(live.Rows) != 1 || live.Rows[0].Fields["age"] != int64(3) {
+		t.Errorf("the current row after purge is %+v", live.Rows)
+	}
+}
+
+func TestTableBuffersRoundTrip(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, ddl.SetBufferConfig("users", ddl.MaxBytes(8192), ddl.MaxEntries(23), ddl.TTL(3*time.Second)))
+	buffer := fetch[receipt.Buffer](t, client, db, ddl.GetBufferConfig("users"))
+	if buffer.Repo != "main" || buffer.Config == nil || buffer.Config.MaxBytes != 8192 || buffer.Config.MaxEntries != 23 || buffer.Config.TTL == nil || *buffer.Config.TTL != 3*time.Second {
+		t.Fatalf("buffer is %+v", buffer)
+	}
+}
+
+func TestStatusRequest(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	statusReply, err := client.Do(patient(t), admin.StatusRequest())
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := shamir.Decode[receipt.Status](statusReply)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Status.ServerVersion == "" || status.Status.StampOutcome == "" {
+		t.Fatalf("status is %+v", status.Status)
+	}
+	found := false
+	for _, repo := range status.Status.Repositories {
+		if repo.Database == db && repo.Repo == "main" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("status does not list %s/main: %+v", db, status.Status.Repositories)
+	}
+}
+
+func TestShapeStats(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	field := query.Field("name")
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada"}))
+	mustRun(t, client, db, query.From("users").Where(field.Eq("Ada")))
+	shapes := fetch[receipt.Shapes](t, client, db, admin.ListShapeStats("main"))
+	if len(shapes.Page.Rows) == 0 {
+		t.Fatalf("shape stats are %+v", shapes.Page)
+	}
+	var executions uint64
+	for _, shape := range shapes.Page.Rows {
+		executions += shape.Executions
+		if len(shape.Shape) != 32 {
+			t.Errorf("shape key has %d hex characters", len(shape.Shape))
+		}
+	}
+	if shapes.Page.Tracked == 0 || executions < 1 {
+		t.Fatalf("shape stats do not contain the table read: %+v", shapes.Page)
+	}
+	mustRun(t, client, db, admin.ResetShapeStats("main"))
+	cleared := fetch[receipt.Shapes](t, client, db, admin.ListShapeStats("main"))
+	if len(cleared.Page.Rows) != 0 || cleared.Page.Tracked != 0 || cleared.Page.Truncated ||
+		cleared.Page.Other.Executions != 0 || cleared.Page.Other.Errors != 0 || cleared.Page.Other.Total != 0 {
+		t.Errorf("shape stats after reset are %+v", cleared.Page)
+	}
+}
+
+// Log file reads use a separate server whose configured file stays under its private temp root.
+func TestLogFromFile(t *testing.T) {
+	config := livetest.Standard
+	base := config.Text
+	logFile := func(dir string) string {
+		return filepath.ToSlash(filepath.Join(filepath.FromSlash(dir), "server.log"))
+	}
+	config.LogFile = logFile
+	config.Text = func(dir, local string) string {
+		return strings.Replace(base(dir, local), "    level: info", "    level: info\n    file: "+logFile(dir), 1)
+	}
+	own := livetest.Own(t, config)
+	client := openOwn(t, own, "tls")
+	db := newDatabase(t, client, "users")
+	_, err := client.Run(patient(t), db, query.From("missing_log_table"))
+	wantRefusal(t, "a read that writes the file log", err, shamir.ErrUnknownTable, shamir.NotApplied)
+	if err := client.Close(patient(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.Interrupt(); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.WaitExit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := own.Run(); err != nil {
+		t.Fatal(err)
+	}
+	reader := openOwn(t, own, "tls")
+	page := fetch[receipt.Log](t, reader, db,
+		admin.ReadLog().Source(admin.LogFile).MinLevel(admin.LogWarn).Containing("unknown_table"))
+	if len(page.Lines) == 0 || page.RingID != nil || page.FileChange != "" || page.Lines[0].Offset == nil || !strings.Contains(page.Lines[0].Message, "unknown_table") {
+		t.Fatalf("the file log is %+v", page)
 	}
 }
