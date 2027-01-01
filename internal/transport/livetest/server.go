@@ -5,6 +5,7 @@ package livetest
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,9 @@ type Config struct {
 	Listeners int
 	// Password is that of the first administrator.
 	Password string
+	// LogFile is where a configured file logger writes. Run reads it to discover listeners when
+	// logging.file replaces stdout.
+	LogFile func(dir string) string
 }
 
 // Standard has the four listeners that the main module can use. Exporting is the same with a
@@ -169,7 +173,8 @@ type Server struct {
 	program string
 	config  Config
 	// local is the address that stays when the server is started again.
-	local string
+	local   string
+	logFile string
 
 	// The rest belongs to the last start.
 	command   *exec.Cmd
@@ -188,7 +193,11 @@ func Start(program string, config Config) (*Server, error) {
 	if runtime.GOOS == "windows" {
 		local = `\\.\pipe\` + filepath.Base(dir)
 	}
-	s := &Server{Dir: dir, program: program, config: config, local: local}
+	logFile := ""
+	if config.LogFile != nil {
+		logFile = config.LogFile(dir)
+	}
+	s := &Server{Dir: dir, program: program, config: config, local: local, logFile: logFile}
 	text := config.Text(filepath.ToSlash(dir), local)
 	if err = os.WriteFile(filepath.Join(dir, configName), []byte(text), 0o600); err == nil {
 		err = s.Run()
@@ -203,6 +212,15 @@ func Start(program string, config Config) (*Server, error) {
 // Run starts the program in the directory of the server once more when it has ended. The ports
 // are others then. Only the first start gets the password; later ones find the account.
 func (s *Server) Run() (err error) {
+	var logOffset int64
+	if s.logFile != "" {
+		info, statErr := os.Stat(s.logFile)
+		if statErr == nil {
+			logOffset = info.Size()
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
+		}
+	}
 	command := exec.Command(s.program, "--config", filepath.Join(s.Dir, configName))
 	log, exited := &Log{changed: make(chan struct{}, 1)}, make(chan struct{})
 	if s.command == nil {
@@ -222,15 +240,28 @@ func (s *Server) Run() (err error) {
 		_ = command.Wait()
 	}()
 	s.command, s.log, s.exited = command, log, exited
+	var fileUpdates <-chan time.Time
+	if s.logFile != "" {
+		ticker := time.NewTicker(10 * time.Millisecond)
+		defer ticker.Stop()
+		fileUpdates = ticker.C
+	}
 	limit, silence := time.After(startLimit), time.NewTimer(Patience)
 	defer silence.Stop()
 	for err == nil {
+		if s.logFile != "" {
+			if err = log.readFile(s.logFile, &logOffset); err != nil {
+				break
+			}
+		}
 		if s.endpoints, err = log.endpoints(s.local); err != nil || len(s.endpoints) == s.config.Listeners {
 			break
 		}
 		select {
 		case <-log.changed:
 			silence.Reset(Patience)
+			continue
+		case <-fileUpdates:
 			continue
 		case <-exited:
 			err = errors.New("the server has ended")
@@ -247,6 +278,41 @@ func (s *Server) Run() (err error) {
 		return fmt.Errorf("%w; its log:\n%s", err, log.Tail())
 	}
 	return nil
+}
+
+// readFile appends bytes written by this run, leaving bytes from previous starts alone.
+func (l *Log) readFile(path string, offset *int64) error {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if info.Size() < *offset {
+		*offset = 0
+	}
+	if info.Size() == *offset {
+		return nil
+	}
+	const chunkSize = 64 * 1024
+	amount := min(info.Size()-*offset, chunkSize)
+	buffer := make([]byte, amount)
+	read, err := file.ReadAt(buffer, *offset)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return err
+	}
+	*offset += int64(read)
+	if read > 0 {
+		_, err = l.Write(buffer[:read])
+	}
+	return err
 }
 
 // Endpoints are the listeners by the names of their transports: tls, plain, websocket, local,

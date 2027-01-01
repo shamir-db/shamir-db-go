@@ -13,6 +13,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/named/draft"
 	"github.com/shamir-db/shamir-db-go/migration"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -28,7 +29,121 @@ const (
 	longFilter   = "the text has more than 1024 bytes"
 )
 
-// checkRefusal wants a *query.Error with this text and no value in it.
+func TestRuleFromReceiptConversion(t *testing.T) {
+	flag := func(value bool) *bool { return &value }
+	for _, row := range []struct {
+		name string
+		rule receipt.Rule
+		want []string
+		bad  []string
+	}{
+		{"no default", receipt.Rule{Path: []string{"value"}, Type: "any", Required: flag(false), Nullable: flag(false)}, []string{`"required":false`, `"nullable":false`}, []string{`"default"`}},
+		{"null default", receipt.Rule{Path: []string{"value"}, Type: "any", HasDefault: true, Nullable: flag(true)}, []string{`"default":null`, `"nullable":true`}, nil},
+		{"literal default", receipt.Rule{Path: []string{"value"}, Type: "any", HasDefault: true, Default: "ready"}, []string{`"default":"ready"`}, nil},
+		{"false default", receipt.Rule{Path: []string{"value"}, Type: "any", HasDefault: true, Default: false}, []string{`"default":false`}, nil},
+		{"list default", receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: []any{int64(1), "x"}}, []string{`"default":[1,"x"]`}, nil},
+		{"nested list default", receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: value.List{"x", value.List{int64(2)}}}, []string{`"default":["x",[2]]`}, nil},
+		{"expression default", receipt.Rule{Path: []string{"value"}, Type: "int", HasDefault: true, Default: map[string]any{"$fn": "datetime/now"}}, []string{`"default":{"$fn":"datetime/now"}`}, nil},
+		{"function arguments", receipt.Rule{Path: []string{"value"}, Type: "string", HasDefault: true, Default: map[string]any{"$fn": map[string]any{"name": "strings/concat", "args": []any{"a", map[string]any{"$fn": "strings/upper"}}}}}, []string{`"default":{"$fn":{"name":"strings/concat","args":["a",{"$fn":"strings/upper"}]}}`}, nil},
+		{"minimum and explicit unsigned false", receipt.Rule{Path: []string{"value"}, Type: "int", Min: int64(1), Unsigned: flag(false)}, []string{`"min":1`, `"unsigned":false`}, nil},
+		{"all representable constraints", receipt.Rule{
+			Path: []string{"value"}, Type: "any", Required: flag(false), Nullable: flag(false), Unsigned: flag(false),
+			Min: float64(-2.5), Max: int64(9), Length: uint64p(4), MaxLength: uint64p(7), MinLength: uint64p(2),
+			OneOf: []any{"ready", "done"}, HasDefault: true, Default: "ready", ArrayOf: "int", Scalar: "validate/is_ipv4",
+			Format: "email", Compare: &receipt.Comparison{Other: []string{"limit"}, Op: ">="},
+			ForeignKey: &receipt.ForeignKey{Table: "other", Field: "id", OnDelete: "cascade", OnUpdate: "set_null"},
+			Unique:     flag(false), AutoNow: true, AutoNowAdd: true,
+		}, []string{`"required":false`, `"nullable":false`, `"unsigned":false`, `"min":-2.5`, `"max":9`, `"len":4`, `"max_len":7`, `"min_len":2`, `"one_of":["ready","done"]`, `"default":"ready"`, `"array_of":"int"`, `"scalar":"validate/is_ipv4"`, `"format":"email"`, `"compare":{"other":["limit"],"op":">="}`, `"foreign_key":{"ref_table":"other","ref_field":"id","on_delete":"cascade","on_update":"set_null"}`, `"unique":false`, `"auto_now":true`, `"auto_now_add":true`}, nil},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			rule, err := ddl.RuleFromReceipt(row.rule)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := namedText(t, alone(ddl.SetTableSchema("settings", rule)))
+			for _, part := range row.want {
+				if !strings.Contains(text, part) {
+					t.Errorf("request %s does not contain %s", text, part)
+				}
+			}
+			for _, part := range row.bad {
+				if strings.Contains(text, part) {
+					t.Errorf("request %s unexpectedly contains %s", text, part)
+				}
+			}
+		})
+	}
+	for _, rule := range []receipt.Rule{
+		{Type: "any"},
+		{Path: []string{"value"}},
+		{Path: []string{"value"}, Type: "any", Default: "ready"},
+		{Path: []string{"value"}, Type: "int", Min: uint64(1)},
+		{Path: []string{"value"}, Type: "set"},
+		{Path: []string{"value"}, Type: "map", HasDefault: true, Default: map[string]any{"place": "Paris"}},
+		{Path: []string{"value"}, Type: "list", HasDefault: true, Default: []any{map[string]any{"$fn": "datetime/now"}}},
+	} {
+		if _, err := ddl.RuleFromReceipt(rule); err == nil {
+			t.Errorf("RuleFromReceipt(%+v) succeeded", rule)
+		}
+	}
+	for _, rule := range []receipt.Rule{
+		{Path: []string{"value"}, Type: "int", HasDefault: true, Default: map[string]any{"$fn": "NOW"}},
+		{Path: []string{"value"}, Type: "int", HasDefault: true, Default: map[string]any{"$fn": map[string]any{"args": []any{1}}}},
+		{Path: []string{"value"}, Type: "int", HasDefault: true, Default: map[string]any{"$fn": map[string]any{"name": "strings/upper", "args": "not a list"}}},
+		{Path: []string{"value"}, Type: "int", HasDefault: true, Default: map[string]any{"$fn": map[string]any{"name": "strings/upper", "args": []any{map[string]any{"$fn": map[string]any{"name": ""}}}}}},
+	} {
+		if _, err := ddl.RuleFromReceipt(rule); err == nil {
+			t.Errorf("RuleFromReceipt(%+v) unexpectedly succeeded", rule)
+		}
+	}
+
+	cycle := make([]any, 1)
+	cycle[0] = cycle
+	if _, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: cycle}); err == nil || !strings.Contains(err.Error(), "nested deeper") {
+		t.Errorf("cyclic receipt default error = %v, want bounded-depth refusal", err)
+	}
+	wideCycle := make([]any, 1<<20)
+	wideCycle[0] = wideCycle
+	if _, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: wideCycle}); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("wide cyclic receipt default error = %v, want value-count refusal", err)
+	}
+	selfMap := map[string]any{}
+	selfMap["self"] = selfMap
+	if _, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "map", HasDefault: true, Default: selfMap}); err == nil || !strings.Contains(err.Error(), "no map") {
+		t.Errorf("self-referential map default error = %v, want map refusal", err)
+	}
+	deep := any("end")
+	for range 257 {
+		deep = []any{deep}
+	}
+	if _, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: deep}); err == nil || !strings.Contains(err.Error(), "nested deeper") {
+		t.Errorf("deep receipt default error = %v, want depth refusal", err)
+	}
+	tooMany := make([]any, 1<<21)
+	if _, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "list", HasDefault: true, Default: tooMany}); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("large receipt default error = %v, want count refusal", err)
+	}
+}
+
+func TestRuleFromReceiptNestedMutationIsolation(t *testing.T) {
+	args := []any{"before", map[string]any{"$fn": "strings/upper"}}
+	call := map[string]any{"$fn": map[string]any{"name": "strings/concat", "args": args}}
+	rule, err := ddl.RuleFromReceipt(receipt.Rule{Path: []string{"value"}, Type: "string", HasDefault: true, Default: call})
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := namedText(t, alone(ddl.SetTableSchema("settings", rule)))
+	args[0] = "after"
+	args[1].(map[string]any)["$fn"] = "strings/lower"
+	call["extra"] = true
+	after := namedText(t, alone(ddl.SetTableSchema("settings", rule)))
+	if after != before {
+		t.Errorf("mutating receipt default changed the built rule:\nbefore %s\nafter  %s", before, after)
+	}
+}
+
+func uint64p(value uint64) *uint64 { return &value }
+
 func checkRefusal(t *testing.T, request request, want string) {
 	t.Helper()
 	text, err := request.Named()

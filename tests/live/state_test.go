@@ -11,6 +11,7 @@ import (
 	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/ddl"
 	"github.com/shamir-db/shamir-db-go/query"
+	"github.com/shamir-db/shamir-db-go/receipt"
 	"github.com/shamir-db/shamir-db-go/value"
 )
 
@@ -467,4 +468,278 @@ func TestSubscriptionToAnotherClient(t *testing.T) {
 		last = err
 	}
 	wantRefusal(t, "a subscription to a table that is dropped", last, shamir.ErrUnknownTable, shamir.NotApplied)
+}
+
+func TestStoredFunctionCallMixedValuesAndLifecycle(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "records")
+	mustRun(t, client, db, query.Insert("records", map[string]any{"total": int64(0), "label": "seed", "enabled": false}))
+
+	const name = "go_live_state_mixed"
+	const renamed = "go_live_state_mixed_renamed"
+	source := `@entry procedure mixed(total: i64, label: string, enabled: bool) -> { total: i64, label: string, enabled: bool } {
+	if (total == 0) { throw "server_busy"; }
+	return { total: total, label: label, enabled: enabled };
+}`
+	mustRun(t, client, db, ddl.CreateFunction(name, ddl.Source(source)))
+	mustRun(t, client, db, ddl.RenameFunction(name, renamed))
+
+	called := mustRun(t, client, db, query.Call(renamed, int64(37), "Ada", true))
+	got, err := shamir.Decode[struct {
+		Total   int64  `shamir:"total"`
+		Label   string `shamir:"label"`
+		Enabled bool   `shamir:"enabled"`
+	}](called)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Total != 37 || got.Label != "Ada" || !got.Enabled {
+		t.Errorf("the stored function returned %+v", got)
+	}
+
+	_, err = client.Run(patient(t), db, query.Call(renamed, int64(0), "no", false))
+	wantRefusal(t, "the guest-raised function error", err, shamir.ErrInvalidRequest, shamir.OutcomeUnknown)
+	if errors.Is(err, shamir.Code("server_busy")) {
+		t.Errorf("guest text was treated as a wire code: %v", err)
+	}
+
+	mustRun(t, client, db, ddl.DropFunction(renamed).Confirm())
+	functions := fetch[receipt.Functions](t, client, db, ddl.ListFunctions())
+	for _, function := range functions.Functions {
+		if function.Name == renamed {
+			t.Errorf("the dropped function remains listed: %+v", function)
+		}
+	}
+}
+
+func TestValidatorBindingRefusalAndUnbind(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	const validator = "go_live_state_guard"
+	source := `@entry validator guard(record: { name: string }?, old_record: { name: string }?) -> Validation {
+	if (is_null(record)) { return accept(); }
+	let current: { name: string } = unwrap(record);
+	if (current.name == "") { return reject("name", "too_short"); }
+	return accept();
+}`
+	mustRun(t, client, db, ddl.CreateValidator(validator, ddl.Source(source)))
+	mustRun(t, client, db, ddl.BindValidator(validator, db, "users", 1000, ddl.Inserts))
+	bindings := fetch[receipt.Bindings](t, client, db, ddl.ListValidatorsOf(db, "users"))
+	if len(bindings.Validators) != 1 {
+		t.Fatalf("the table has validator bindings %+v", bindings.Validators)
+	}
+
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "Ada"}))
+	_, err := client.Run(patient(t), db, query.Insert("users", map[string]any{"name": ""}))
+	wantRefusal(t, "the validator refusal", err, shamir.Code("too_short"), shamir.NotApplied)
+	var failure *shamir.Error
+	if errors.As(err, &failure) && failure.Place != `field "name"` {
+		t.Errorf("the validator refusal is at %q", failure.Place)
+	}
+	if left := count(t, client, db, "users"); left != 1 {
+		t.Errorf("the refused insert left %d rows", left)
+	}
+
+	mustRun(t, client, db, ddl.UnbindValidator(validator, db, "users"))
+	bindings = fetch[receipt.Bindings](t, client, db, ddl.ListValidatorsOf(db, "users"))
+	if len(bindings.Validators) != 0 {
+		t.Errorf("the table still has validator bindings %+v", bindings.Validators)
+	}
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": ""}))
+	if left := count(t, client, db, "users"); left != 2 {
+		t.Errorf("after unbinding, the table has %d rows", left)
+	}
+}
+
+func TestVectorIndexNearestOrderAndFilter(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "items")
+	mustRun(t, client, db, ddl.CreateIndex("items", "by_embedding", ddl.Vector(query.Field("embedding"), 2, ddl.Cosine)))
+	if err := client.WaitIndex(patient(t), db, "main", "items", "by_embedding", often); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, client, db, query.Insert("items",
+		map[string]any{"name": "nearest", "group": "keep", "embedding": []float32{1, 0}},
+		map[string]any{"name": "second", "group": "skip", "embedding": []float32{0.8, 0.6}},
+		map[string]any{"name": "third", "group": "keep", "embedding": []float32{0.6, 0.8}},
+		map[string]any{"name": "farthest", "group": "keep", "embedding": []float32{0, 1}}))
+	vector := query.Field("embedding").VectorSimilarity([]float32{1, 0}, 4, query.EfSearch(64))
+	names := func(result *shamir.Result) (got []string) {
+		for _, row := range result.Rows {
+			got = append(got, fmt.Sprint(row.Fields["name"]))
+		}
+		return got
+	}
+	if got, want := names(mustRun(t, client, db, query.From("items").Where(vector))), []string{"nearest", "second", "third", "farthest"}; !slices.Equal(got, want) {
+		t.Errorf("nearest-first results are %q, want %q", got, want)
+	}
+	filtered := query.From("items").Where(query.And(vector, query.Field("group").Eq("keep")))
+	if got, want := names(mustRun(t, client, db, filtered)), []string{"nearest", "third", "farthest"}; !slices.Equal(got, want) {
+		t.Errorf("filtered nearest-first results are %q, want %q", got, want)
+	}
+}
+
+func TestFullTextIndexSearch(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "documents")
+	mustRun(t, client, db, ddl.CreateIndex("documents", "by_body", ddl.FullText(query.Field("body"), ddl.Unicode)))
+	if err := client.WaitIndex(patient(t), db, "main", "documents", "by_body", often); err != nil {
+		t.Fatal(err)
+	}
+	mustRun(t, client, db, query.Insert("documents",
+		map[string]any{"name": "one", "body": "The quick brown fox"},
+		map[string]any{"name": "two", "body": "Brown foxes run"},
+		map[string]any{"name": "three", "body": "A red dog"}))
+	result := mustRun(t, client, db, query.From("documents").Where(query.Field("body").FTS("FOX")))
+	var got []string
+	for _, row := range result.Rows {
+		got = append(got, fmt.Sprint(row.Fields["name"]))
+	}
+	slices.Sort(got)
+	if want := []string{"one"}; !slices.Equal(got, want) {
+		t.Errorf("full-text results are %q, want %q", got, want)
+	}
+}
+
+func TestFullTextSearchBeforeIndex(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "documents")
+	mustRun(t, client, db, query.Insert("documents",
+		map[string]any{"name": "match", "body": "a fox in snow"},
+		map[string]any{"name": "miss", "body": "a dog in snow"}))
+	result := mustRun(t, client, db, query.From("documents").Where(query.Field("body").FTS("fox")))
+	if len(result.Rows) != 1 || result.Rows[0].Fields["name"] != "match" {
+		t.Errorf("full-text search before an index returned %+v", result.Rows)
+	}
+}
+
+func TestCursorChangesPageSize(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "numbers")
+	const rows = 7
+	records := make([]map[string]any, rows)
+	for n := range records {
+		records[n] = map[string]any{"n": n}
+	}
+	mustRun(t, client, db, query.Insert("numbers", records...))
+
+	number := query.Field("n")
+	first, err := client.Do(patient(t), query.CreateCursorRequest(db, query.From("numbers").OrderBy(number.Asc()), 2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exhausted bool
+	t.Cleanup(func() {
+		if exhausted {
+			return
+		}
+		if _, err := client.Do(context.Background(), query.CancelCursorRequest(first.Cursor)); err != nil {
+			t.Errorf("close cursor: %v", err)
+		}
+	})
+
+	var got []int64
+	checkPage := func(label string, reply *shamir.Reply, want []int64, more bool) {
+		t.Helper()
+		if reply.Page == nil {
+			t.Fatalf("%s has no page: %+v", label, reply)
+		}
+		if len(reply.Page.Rows) != len(want) || reply.More != more {
+			t.Fatalf("%s has %d rows and more=%t, want %d rows and more=%t", label, len(reply.Page.Rows), reply.More, len(want), more)
+		}
+		for i, row := range reply.Page.Rows {
+			n, ok := row.Fields["n"].(int64)
+			if !ok || n != want[i] {
+				t.Errorf("%s row %d is %v, want %d", label, i, row.Fields["n"], want[i])
+			}
+			got = append(got, n)
+		}
+	}
+	checkPage("first page", first, []int64{0, 1}, true)
+	for _, page := range []struct {
+		size uint32
+		want []int64
+		more bool
+	}{
+		{1, []int64{2}, true},
+		{3, []int64{3, 4, 5}, true},
+		{3, []int64{6}, false},
+	} {
+		reply, err := client.Do(patient(t), query.FetchNextRequest(first.Cursor, page.size))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exhausted = !reply.More
+		checkPage(fmt.Sprintf("page size %d", page.size), reply, page.want, page.more)
+	}
+	want := []int64{0, 1, 2, 3, 4, 5, 6}
+	if !slices.Equal(got, want) {
+		t.Errorf("rows across changing page sizes are %v, want %v", got, want)
+	}
+}
+
+func TestSubscriptionDeliveryUsesQueryEvent(t *testing.T) {
+	client, writer := openAdmin(t), openAdmin(t)
+	db := newDatabase(t, client, "users", "deliveries")
+	watch := query.Subscribe(query.Watch("users")).DeliverBatch(query.SubBatch(query.NewBatch().Add("seen",
+		query.Insert("deliveries", map[string]any{"version": query.Event(query.EventCommitVersion)}))))
+	s := subscribe(t, client, db, watch)
+	written := mustRun(t, writer, db, query.Insert("users", map[string]any{"name": "Ada"}))
+	if written.Transaction == nil {
+		t.Fatal("the watched insert has no commit")
+	}
+
+	for event, err := range s.Events(patient(t)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if event.Kind != shamir.EventDelivery {
+			continue
+		}
+		if event.Err != nil {
+			t.Fatal(event.Err)
+		}
+		break
+	}
+	rows := mustRun(t, client, db, query.From("deliveries")).Rows
+	if len(rows) != 1 || fmt.Sprint(rows[0].Fields["version"]) != fmt.Sprint(written.Transaction.CommitVersion) {
+		t.Errorf("the delivery stored %+v, want commit version %d", rows, written.Transaction.CommitVersion)
+	}
+}
+
+func TestChangesSinceTableIncarnations(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "users")
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "before"}))
+	mustRun(t, client, db, ddl.DropTable("users").Confirm())
+	mustRun(t, client, db, ddl.CreateTable("users"))
+	mustRun(t, client, db, query.Insert("users", map[string]any{"name": "after"}))
+
+	var incarnations [][16]byte
+	journal := client.ChangesSince(db, 0, shamir.ChangesIncarnations(), shamir.ChangesPage(1))
+	_, err := shamir.Wait(patient(t), func(ctx context.Context) (int, bool, error) {
+		for commit, err := range journal.Commits(ctx) {
+			if err != nil {
+				return len(incarnations), false, err
+			}
+			for _, change := range commit.Changes {
+				if change.Table == "users" && change.Kind == shamir.ChangePut {
+					incarnations = append(incarnations, change.Incarnation)
+				}
+			}
+		}
+		return len(incarnations), len(incarnations) >= 2, nil
+	}, often)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(incarnations) != 2 {
+		t.Fatalf("got %d user incarnations, want 2: %v", len(incarnations), incarnations)
+	}
+	if incarnations[0] == ([16]byte{}) || incarnations[1] == ([16]byte{}) {
+		t.Errorf("a requested table incarnation is empty: %v", incarnations)
+	}
+	if incarnations[0] == incarnations[1] {
+		t.Errorf("recreated users table has the same incarnation %v", incarnations[0])
+	}
 }

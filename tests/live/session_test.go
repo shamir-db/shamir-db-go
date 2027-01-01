@@ -3,9 +3,21 @@ package live_test
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
+	shamir "github.com/shamir-db/shamir-db-go"
 	"github.com/shamir-db/shamir-db-go/internal/msgpack"
 	"github.com/shamir-db/shamir-db-go/internal/named"
 	"github.com/shamir-db/shamir-db-go/internal/session/credential"
@@ -16,6 +28,7 @@ import (
 	"github.com/shamir-db/shamir-db-go/internal/transport/address"
 	"github.com/shamir-db/shamir-db-go/internal/transport/keeper"
 	"github.com/shamir-db/shamir-db-go/internal/transport/link"
+	"github.com/shamir-db/shamir-db-go/internal/transport/livetest"
 	"github.com/shamir-db/shamir-db-go/internal/wire"
 	"github.com/shamir-db/shamir-db-go/tests/transport/peer"
 )
@@ -299,6 +312,206 @@ func TestRevokedSession(t *testing.T) {
 		state.Forget()
 		logOut(t, mustOpen(t, c, withPassword(adminPassword)))
 	})
+}
+
+// The public session reports the account that logged in.
+func TestSessionAccount(t *testing.T) {
+	if got := openAdmin(t).Session().Account; got != superuser {
+		t.Errorf("session account is %q, want %q", got, superuser)
+	}
+}
+
+// The public session reports the pin proved by the shared live server.
+func TestSessionPin(t *testing.T) {
+	server := theServer(t)
+	want, err := shamir.ParsePin(server.Pin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := openAdmin(t).Session().Pin; got != want {
+		t.Errorf("session pin is %v, want %v", got, want)
+	}
+}
+
+// An unchanged server key has no pending, signed change in the session.
+func TestSessionChange(t *testing.T) {
+	if change := openAdmin(t).Session().Change; change != nil {
+		t.Errorf("session unexpectedly reports a key change: %+v", change)
+	}
+}
+
+// The session reports the query-language version negotiated with the live server.
+func TestSessionQueryVersion(t *testing.T) {
+	if got := openAdmin(t).Session().QueryVersion; got != login.QueryVersion {
+		t.Errorf("session query version is %d, want %d", got, login.QueryVersion)
+	}
+}
+
+type callerSigner struct {
+	credential.Signer
+	signs int
+}
+
+func (s *callerSigner) Sign(ctx context.Context, message []byte) ([]byte, error) {
+	s.signs++
+	return s.Signer.Sign(ctx, message)
+}
+
+// Key login calls the Sign method of the signer supplied by the caller.
+func TestCallerSignerWrappingKey(t *testing.T) {
+	owner := openAdmin(t)
+	base, seed, err := shamir.GenerateSigner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(seed)
+	key, err := owner.EnrollKey(patient(t), base, "caller signer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapped := &callerSigner{Signer: base}
+	byKey, err := openWith(t, "tls", shamir.Key(superuser, key.ID, wrapped))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wrapped.signs != 1 {
+		t.Errorf("the caller's signer was called %d times, want once", wrapped.signs)
+	}
+	mustPingClient(t, byKey)
+}
+
+// WithRoots accepts a leaf signed by a generated test CA on an isolated live server.
+func TestWithRootsTestCA(t *testing.T) {
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	caTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "go live test CA"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore: now.Add(-time.Minute), NotAfter: now.Add(time.Hour),
+		BasicConstraintsValid: true, KeyUsage: x509.KeyUsageDigitalSignature,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:    []string{"localhost"}, IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, ca, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(leafDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(leafKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificatePEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leafDER})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+
+	config := livetest.Standard
+	var provisionErr error
+	config.Text = func(dir, local string) string {
+		if err := os.WriteFile(filepath.Join(dir, "cert.pem"), certificatePEM, 0o600); err != nil {
+			provisionErr = err
+		} else if err := os.WriteFile(filepath.Join(dir, "key.pem"), keyPEM, 0o600); err != nil {
+			provisionErr = err
+		}
+		return livetest.Standard.Text(dir, local)
+	}
+	server := livetest.Own(t, config)
+	if provisionErr != nil {
+		t.Fatal(provisionErr)
+	}
+	endpoint := server.Endpoints()["tls"]
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, DNSName: endpoint.Host()}); err != nil {
+		t.Fatalf("the generated CA does not verify the endpoint certificate: %v", err)
+	}
+
+	credentials := shamir.Password(superuser, adminPassword)
+	_, err = shamir.Open(patient(t), endpoint.String(), credentials,
+		shamir.WithPins(new(pinMemory)), shamir.TrustNewServer(), shamir.WithRoots(x509.NewCertPool()))
+	if !errors.Is(err, shamir.ErrCertificate) {
+		t.Fatalf("empty roots: got %v, want ErrCertificate", err)
+	}
+
+	client, err := shamir.Open(patient(t), endpoint.String(), credentials,
+		shamir.WithPins(new(pinMemory)), shamir.TrustNewServer(), shamir.WithRoots(roots))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil {
+			t.Errorf("close client: %v", err)
+		}
+	})
+	mustPingClient(t, client)
+}
+
+// A caller's empty pin store refuses the shared server until TrustNewServer saves its pin.
+func TestUnknownServerTrustNewServer(t *testing.T) {
+	server := theServer(t)
+	endpoint := server.Endpoints()["tls"]
+	store := new(pinMemory)
+	credentials := shamir.Password(superuser, adminPassword)
+	_, err := shamir.Open(patient(t), endpoint.String(), credentials, shamir.WithPins(store))
+	var failure *shamir.Error
+	if !errors.As(err, &failure) || !errors.Is(err, shamir.ErrUnknownServer) || failure.Outcome != shamir.NotApplied {
+		t.Fatalf("an unknown server: got %v, want ErrUnknownServer and NotApplied", err)
+	}
+	wantPin, err := shamir.ParsePin(server.Pin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if failure.ServerPin == nil || *failure.ServerPin != wantPin {
+		t.Errorf("unknown-server error pin is %v, want %v", failure.ServerPin, wantPin)
+	}
+
+	client, err := shamir.Open(patient(t), endpoint.String(), credentials, shamir.WithPins(store), shamir.TrustNewServer())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil {
+			t.Errorf("close trusted client: %v", err)
+		}
+	})
+	mustPingClient(t, client)
+	if pin, err := store.Pin(context.Background(), endpoint.Authority()); err != nil || pin == nil || *pin != wantPin {
+		t.Errorf("stored pin is %v, %v; want %v", pin, err, wantPin)
+	}
+
+	again, err := shamir.Open(patient(t), endpoint.String(), credentials, shamir.WithPins(store))
+	if err != nil {
+		t.Fatalf("open the remembered server: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := again.Close(context.Background()); err != nil {
+			t.Errorf("close remembered client: %v", err)
+		}
+	})
+	mustPingClient(t, again)
 }
 
 // TestLargeRequest: over WebSocket it is written in fragments. The body is no

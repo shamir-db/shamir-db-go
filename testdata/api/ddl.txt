@@ -169,6 +169,7 @@ ddl func RenameTable(from, to string) RenameTableOp
 ddl func RenameValidator(from, to string) RenameCodeOp
 ddl func ReplicationServe(serve Serve) DurabilityOption
 ddl func Rule(field query.FieldPath, kind FieldType) FieldRule
+ddl func RuleFromReceipt(read receipt.Rule) (FieldRule, error)
 ddl func SetBufferConfig(table string, options ...BufferOption) ScopedOp
 ddl func SetRetention(table string, retention Retention) SetRetentionOp
 ddl func SetTableSchema(table string, rules ...FieldRule) SetTableSchemaOp

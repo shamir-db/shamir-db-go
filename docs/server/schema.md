@@ -104,66 +104,32 @@ before are not looked at.
 
 ## Read rules back
 
-`receipt.Rule.HasDefault` is true when the rule has a default, including an explicit null.
-`Default == nil` alone cannot tell that from no default. The separate `settings` table below
-demonstrates reading rules back and restoring their `Required`, `Min`, nullability, and default
-information. It is not a complete schema clone: this reconstruction omits `Unsigned`, `Max`, `Len`,
-`MinLen`, `MaxLen`, `OneOf`, `ArrayOf`, `Scalar`, `TextFormat`, `Compare`, `Unique`, `ForeignKey`,
-`AutoNow`, and `AutoNowAdd`.
-
-`receipt.Rule.Required` is a `*bool`, and `Min` is `any`; the server may omit either. Apply
-`Required` only when its pointer is non-nil and true. Check `Min`'s concrete type before applying
-it: an integer minimum is `int64`, and a fractional minimum is `float64`. Call `Default` only when
-`HasDefault` is true, since `Default == nil` can mean an explicit null.
+`ddl.RuleFromReceipt` converts path, type, the optional required and nullable flags, and every
+constraint carried by a `receipt.Rule` that the `ddl.FieldRule` builder can express, including
+explicit false flags, numeric and length bounds, allowed values, formats, comparisons, and
+references. It preserves explicit null and literal or function defaults. It refuses when path or
+type is missing, a type is unknown, or a default cannot be represented; malformed constraint
+values are refused by the existing rule builder.
 
 ```go
 if _, err := client.Run(ctx, db, ddl.CreateTable("settings").Schema(
 	ddl.Rule(query.Field("missing"), ddl.Any),
 	ddl.Rule(query.Field("null"), ddl.Any).Nullable().Default(nil),
 	ddl.Rule(query.Field("set"), ddl.Any).Default("ready"),
-	ddl.Rule(query.Field("required"), ddl.Int).Required().Min(1),
+	ddl.Rule(query.Field("required"), ddl.Int).Required().Min(2),
 )); err != nil {
 	return err
-}
-
-checkRequired := func(label string, schema receipt.Schema) error {
-	for _, read := range schema.Rules {
-		if len(read.Path) != 1 || read.Path[0] != "required" {
-			continue
-		}
-		minimum, ok := read.Min.(int64)
-		if read.Required == nil || !*read.Required || !ok || minimum != 1 {
-			return fmt.Errorf("%s: required field rule is missing or changed", label)
-		}
-		fmt.Printf("%s required: %t, minimum: %d\n", label, *read.Required, minimum)
-		return nil
-	}
-	return fmt.Errorf("%s: required field rule was not found", label)
 }
 
 schema, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
 if err != nil {
 	return err
 }
-if err := checkRequired("before reconstruction", schema); err != nil {
-	return err
-}
 rules := make([]ddl.FieldRule, len(schema.Rules))
 for i, read := range schema.Rules {
-	rule := ddl.Rule(query.Path(read.Path...), ddl.FieldType(read.Type))
-	if read.Required != nil && *read.Required {
-		rule = rule.Required()
-	}
-	if minimum, ok := read.Min.(int64); ok {
-		rule = rule.Min(minimum)
-	} else if minimum, ok := read.Min.(float64); ok {
-		rule = rule.MinFloat(minimum)
-	}
-	if read.Nullable != nil && *read.Nullable {
-		rule = rule.Nullable()
-	}
-	if read.HasDefault {
-		rule = rule.Default(read.Default)
+	rule, err := ddl.RuleFromReceipt(read)
+	if err != nil {
+		return err
 	}
 	rules[i] = rule
 }
@@ -174,15 +140,30 @@ restored, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchem
 if err != nil {
 	return err
 }
-if err := checkRequired("after reconstruction", restored); err != nil {
-	return err
+if len(restored.Rules) != 4 {
+	return fmt.Errorf("got %d schema rules, want four", len(restored.Rules))
+}
+var gotNull, gotValue, gotRequired bool
+for _, read := range restored.Rules {
+	if len(read.Path) != 1 {
+		continue
+	}
+	switch read.Path[0] {
+	case "null":
+		gotNull = read.HasDefault && read.Default == nil && read.Nullable != nil && *read.Nullable
+	case "set":
+		gotValue = read.HasDefault && read.Default == "ready"
+	case "required":
+		gotRequired = read.Required != nil && *read.Required && read.Min == int64(2)
+	}
+}
+if !gotNull || !gotValue || !gotRequired {
+	return fmt.Errorf("restored schema lost nullability, default presence, or minimum")
 }
 fmt.Println("settings schema restored")
 ```
 
 ```text
-before reconstruction required: true, minimum: 1
-after reconstruction required: true, minimum: 1
 settings schema restored
 ```
 

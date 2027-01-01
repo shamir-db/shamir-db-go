@@ -62,17 +62,36 @@ func openClient(t *testing.T, transport, account, password string) *shamir.Clien
 
 func openClientOf(t *testing.T, server *livetest.Server, known *pinMemory, transport, account, password string) *shamir.Client {
 	t.Helper()
+	client := dial(t, server, known, transport, account, password)
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil {
+			t.Errorf("%s closes: %v", account, err)
+		}
+	})
+	return client
+}
+
+// openUntilRightsChange opens a client of an account whose rights the test changes: the server
+// then ends its sessions, so there may be none to close.
+func openUntilRightsChange(t *testing.T, account, password string) *shamir.Client {
+	t.Helper()
+	client := dial(t, theServer(t), &knownServers, "tls", account, password)
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil && !errors.Is(err, shamir.ErrConnection) {
+			t.Errorf("%s closes: %v", account, err)
+		}
+	})
+	return client
+}
+
+func dial(t *testing.T, server *livetest.Server, known *pinMemory, transport, account, password string) *shamir.Client {
+	t.Helper()
 	endpoint := server.Endpoints()[transport]
 	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
 		shamir.WithPins(known), shamir.TrustNewServer())
 	if err != nil {
 		t.Fatalf("%s opens over %v: %v", account, endpoint, err)
 	}
-	t.Cleanup(func() {
-		if err := client.Close(context.Background()); err != nil {
-			t.Errorf("%s closes: %v", account, err)
-		}
-	})
 	return client
 }
 
@@ -645,6 +664,59 @@ func TestARefusalWithoutAReason(t *testing.T) {
 	wantRefusal(t, "the same as text", err, shamir.ErrValidation, shamir.NotApplied)
 	if err == nil || !strings.Contains(err.Error(), "a field name that the server keeps for itself") || !strings.Contains(err.Error(), "its log") {
 		t.Errorf("the error does not help: %v", err)
+	}
+}
+
+// Reading a schema, changing one rule, setting the complete schema, and reading it again.
+func TestSchemaRuleReadChangeSetRead(t *testing.T) {
+	client := openAdmin(t)
+	db := newDatabase(t, client, "settings")
+	mustRun(t, client, db, ddl.SetTableSchema("settings",
+		ddl.Rule(query.Field("state"), ddl.String).Default("open"),
+		ddl.Rule(query.Field("note"), ddl.String).Nullable(),
+	))
+	before := fetch[receipt.Schema](t, client, db, ddl.GetTableSchema("settings"))
+	if len(before.Rules) != 2 {
+		t.Fatalf("initial schema rules: %+v", before.Rules)
+	}
+	rules := make([]ddl.FieldRule, len(before.Rules))
+	for i, read := range before.Rules {
+		rule, err := ddl.RuleFromReceipt(read)
+		if err != nil {
+			t.Fatalf("convert rule %d: %v", i, err)
+		}
+		if len(read.Path) == 1 && read.Path[0] == "note" {
+			rule = rule.Required()
+		}
+		rules[i] = rule
+	}
+	mustRun(t, client, db, ddl.SetTableSchema("settings", rules...).ExpectedVersion(before.SchemaVersion))
+	after := fetch[receipt.Schema](t, client, db, ddl.GetTableSchema("settings"))
+	if after.SchemaVersion <= before.SchemaVersion || len(after.Rules) != 2 {
+		t.Fatalf("updated schema: before=%+v after=%+v", before, after)
+	}
+	seen := map[string]bool{}
+	for _, read := range after.Rules {
+		if len(read.Path) != 1 {
+			continue
+		}
+		switch read.Path[0] {
+		case "state":
+			seen["state"] = true
+			if !read.HasDefault || read.Default != "open" {
+				t.Errorf("state default was not preserved: %+v", read)
+			}
+		case "note":
+			seen["note"] = true
+			if read.Required == nil || !*read.Required || read.Nullable == nil || !*read.Nullable {
+				t.Errorf("note nullability or required flag was not changed: %+v", read)
+			}
+		}
+	}
+	for _, path := range []string{"state", "note"} {
+		if !seen[path] {
+			t.Errorf("schema path %q was not encountered in %+v", path, after.Rules)
+		}
 	}
 }
 
