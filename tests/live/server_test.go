@@ -336,8 +336,8 @@ func replicationServerConfig(base livetest.Config, user, password string) livete
 	base.Text = func(dir, local string) string {
 		return text(dir, local) + fmt.Sprintf(`
 replication: {
-    replicator_user: %q
-    replicator_password: %q
+    replicator_user: %s
+    replicator_password: %s
     server_name: localhost
 }
 `, user, password)

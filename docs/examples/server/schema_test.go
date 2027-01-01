@@ -107,6 +107,7 @@ func Example_schema_round_trip() {
 		)); err != nil {
 			return err
 		}
+
 		schema, err := shamir.Fetch[receipt.Schema](ctx, client, db, ddl.GetTableSchema("settings"))
 		if err != nil {
 			return err

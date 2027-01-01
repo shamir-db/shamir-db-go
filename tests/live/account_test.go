@@ -303,7 +303,7 @@ func TestGrantedRoleChangesOtherUsersRights(t *testing.T) {
 	const name = "go_live_role"
 	owner := openAdmin(t)
 	newUser(t, owner, name)
-	user := openClient(t, "tls", name, firstPassword)
+	user := openUntilRightsChange(t, name, firstPassword)
 	db := newDatabase(t, owner, "secrets")
 	mustRun(t, owner, db, query.Insert("secrets", map[string]any{"value": "known"}))
 	mustRun(t, owner, db, admin.Chmod(admin.Database(db), 0o755).Confirm())
@@ -315,11 +315,11 @@ func TestGrantedRoleChangesOtherUsersRights(t *testing.T) {
 	if got := granted.Receipt; len(got) != 2 || got["granted_role"] != "reader" || got["user"] != name {
 		t.Errorf("GrantRole reply is %+v, want granted_role %q and user %q", got, "reader", name)
 	}
-	grantedUser := openClient(t, "tls", name, firstPassword)
+	grantedUser := openUntilRightsChange(t, name, firstPassword)
 	_, err = grantedUser.Run(patient(t), db, query.From("secrets"))
 	wantRefusal(t, "a role label does not grant table rights", err, shamir.ErrUnknownTable, shamir.NotApplied)
 	mustRun(t, owner, db, admin.Chown(admin.Table(db, "main", "secrets"), accountNumber(t, owner, name)).Confirm())
-	ownerUser := openClient(t, "tls", name, firstPassword)
+	ownerUser := openUntilRightsChange(t, name, firstPassword)
 	if rows := mustRun(t, ownerUser, db, query.From("secrets")).Rows; len(rows) != 1 || rows[0].Fields["value"] != "known" {
 		t.Errorf("the table owner reads %+v", rows)
 	}
@@ -337,7 +337,7 @@ func TestSuperuserRightIsSetAndRemoved(t *testing.T) {
 	const name = "go_live_superuser"
 	owner := openAdmin(t)
 	newUser(t, owner, name)
-	user := openClient(t, "tls", name, firstPassword)
+	user := openUntilRightsChange(t, name, firstPassword)
 	_, err := user.Do(patient(t), admin.StatusRequest())
 	wantRefusal(t, "status without superuser", err, shamir.ErrPermissionDenied, shamir.NotApplied)
 	_, err = user.Run(patient(t), "default", ddl.CreateDatabase("go_live_superuser_before"))
@@ -346,7 +346,7 @@ func TestSuperuserRightIsSetAndRemoved(t *testing.T) {
 	if _, err := owner.Do(patient(t), admin.GrantSuperuserRequest(name).Confirm()); err != nil {
 		t.Fatal(err)
 	}
-	elevated := openClient(t, "tls", name, firstPassword)
+	elevated := openUntilRightsChange(t, name, firstPassword)
 	if _, err := elevated.Do(patient(t), admin.StatusRequest()); err != nil {
 		t.Fatalf("status as granted superuser: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestReplicatorRightIsSetAndRemoved(t *testing.T) {
 	const name = "go_live_replicator"
 	owner := openAdmin(t)
 	newUser(t, owner, name)
-	user := openClient(t, "tls", name, firstPassword)
+	user := openUntilRightsChange(t, name, firstPassword)
 	db := newDatabase(t, owner, "items")
 	mustRun(t, owner, db, query.Insert("items", map[string]any{"value": "replicated"}))
 	allowReplicationRead(t, owner, db, "items")
@@ -390,7 +390,7 @@ func TestReplicatorRightIsSetAndRemoved(t *testing.T) {
 	if _, err := owner.Do(patient(t), admin.GrantReplicatorRequest(name).Confirm()); err != nil {
 		t.Fatal(err)
 	}
-	granted := openClient(t, "tls", name, firstPassword)
+	granted := openUntilRightsChange(t, name, firstPassword)
 	reply, err := granted.Do(patient(t), admin.ReplHelloRequest("go-live", "identity_fence"))
 	if err != nil {
 		t.Fatal(err)

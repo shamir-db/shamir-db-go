@@ -62,17 +62,36 @@ func openClient(t *testing.T, transport, account, password string) *shamir.Clien
 
 func openClientOf(t *testing.T, server *livetest.Server, known *pinMemory, transport, account, password string) *shamir.Client {
 	t.Helper()
+	client := dial(t, server, known, transport, account, password)
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil {
+			t.Errorf("%s closes: %v", account, err)
+		}
+	})
+	return client
+}
+
+// openUntilRightsChange opens a client of an account whose rights the test changes: the server
+// then ends its sessions, so there may be none to close.
+func openUntilRightsChange(t *testing.T, account, password string) *shamir.Client {
+	t.Helper()
+	client := dial(t, theServer(t), &knownServers, "tls", account, password)
+	t.Cleanup(func() {
+		if err := client.Close(context.Background()); err != nil && !errors.Is(err, shamir.ErrConnection) {
+			t.Errorf("%s closes: %v", account, err)
+		}
+	})
+	return client
+}
+
+func dial(t *testing.T, server *livetest.Server, known *pinMemory, transport, account, password string) *shamir.Client {
+	t.Helper()
 	endpoint := server.Endpoints()[transport]
 	client, err := shamir.Open(patient(t), endpoint.String(), shamir.Password(account, password),
 		shamir.WithPins(known), shamir.TrustNewServer())
 	if err != nil {
 		t.Fatalf("%s opens over %v: %v", account, endpoint, err)
 	}
-	t.Cleanup(func() {
-		if err := client.Close(context.Background()); err != nil {
-			t.Errorf("%s closes: %v", account, err)
-		}
-	})
 	return client
 }
 
