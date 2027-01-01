@@ -4,6 +4,7 @@
 package live_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -398,9 +399,14 @@ func TestPublicationProfileAndPausedSubscriptionLifecycle(t *testing.T) {
 	if _, err := client.WaitReplica(patient(t), db, "main", written.Transaction.CommitVersion, often); err != nil {
 		t.Fatalf("wait for replicated version %d: %v", written.Transaction.CommitVersion, err)
 	}
-	rows := mustRun(t, client, db, query.From("items"))
-	if len(rows.Rows) != 1 || rows.Rows[0].Fields["name"] != "from-upstream" {
-		t.Fatalf("follower rows are %+v; want the upstream row", rows.Rows)
+	// The server of this contract names the version a moment before its rows can be read; its
+	// next version does not (shamir-db #2878).
+	rows, err := shamir.Wait(patient(t), func(context.Context) (*shamir.Result, bool, error) {
+		rows := mustRun(t, client, db, query.From("items"))
+		return rows, len(rows.Rows) > 0, nil
+	}, often)
+	if err != nil || len(rows.Rows) != 1 || rows.Rows[0].Fields["name"] != "from-upstream" {
+		t.Fatalf("follower rows are %+v, %v; want the upstream row", rows, err)
 	}
 
 	mustRun(t, client, db, admin.PauseSubscription(subscription))
