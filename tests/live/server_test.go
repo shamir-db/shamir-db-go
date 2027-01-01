@@ -325,7 +325,8 @@ func TestReplicationHelloAndPullAsReplicator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pull.Variant != "pull" || pull.CurrentVersion == 0 || len(pull.Events) == 0 || pull.GapAt != nil {
+	// One byte is an empty list.
+	if pull.Variant != "pull" || pull.CurrentVersion == 0 || len(pull.Events) <= 1 || pull.GapAt != nil {
 		t.Errorf("pull is %+v; want events, a positive version, and no gap", pull)
 	}
 }

@@ -158,8 +158,12 @@ observability: {
 
 const configName = "server.ktav"
 
-// Patience bounds the start and the end of a server.
+// Patience bounds the end of a server, and at its start the time without a new line in its log.
 const Patience = time.Minute
+
+// startLimit bounds a whole start. On a slow disk the first one takes more than Patience, step by
+// step: storage 21 s and system tables 37 s on a Windows machine of the CI.
+const startLimit = 4 * Patience
 
 // Server is a server in a directory of its own.
 type Server struct {
@@ -242,7 +246,8 @@ func (s *Server) Run() (err error) {
 		defer ticker.Stop()
 		fileUpdates = ticker.C
 	}
-	limit := time.After(Patience)
+	limit, silence := time.After(startLimit), time.NewTimer(Patience)
+	defer silence.Stop()
 	for err == nil {
 		if s.logFile != "" {
 			if err = log.readFile(s.logFile, &logOffset); err != nil {
@@ -254,13 +259,16 @@ func (s *Server) Run() (err error) {
 		}
 		select {
 		case <-log.changed:
+			silence.Reset(Patience)
 			continue
 		case <-fileUpdates:
 			continue
 		case <-exited:
 			err = errors.New("the server has ended")
+		case <-silence.C:
+			err = fmt.Errorf("the server did not open its listeners and its log has been silent for %v", Patience)
 		case <-limit:
-			err = fmt.Errorf("the server did not open its listeners in %v", Patience)
+			err = fmt.Errorf("the server did not open its listeners in %v", startLimit)
 		}
 		break
 	}
